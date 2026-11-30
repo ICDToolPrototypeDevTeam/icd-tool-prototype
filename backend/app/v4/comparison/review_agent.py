@@ -198,7 +198,12 @@ def _call_review_api(
             content = _extract_json(response["content"])
             data = json.loads(content)
             consistent, divergent = _derive_consensus_details(data, model_results)
-            agreement = data.get("agreement_level", "split")
+            # Weak models sometimes capitalize the level ("Full"). The star
+            # mapper already lowercases, but the final-status branch below
+            # compares literally — normalize once so both paths agree.
+            agreement = str(
+                data.get("agreement_level", "split") or "split"
+            ).strip().lower()
             inconsistent_attributes = _parse_inconsistent_attributes(
                 data.get("inconsistent_attributes", [])
             )
@@ -206,9 +211,9 @@ def _call_review_api(
                 data.get("field_disagreements", [])
             )
             star = _map_star_rating(agreement, field_disagreements)
-            # 5★/4★/3★/2★ → 取 majority 的 coverage_status；1★ → 待确认
+            # 5★/4★/3★/2★ → 取多数 provider 的 coverage_status；1★ → 待确认
             if agreement in ("full", "majority") and star >= 2:
-                final_status = _majority_status(model_results, consistent)
+                final_status = _majority_status(model_results)
             else:
                 final_status = "待确认"
             return ConsensusResult(
@@ -276,13 +281,31 @@ def _parse_field_disagreements(raw: list) -> list[FieldDisagreement]:
     - strings: "Direction"  → converted to vague FieldDisagreement (legacy/edge case)
     Invalid entries are dropped silently.
     """
+    category_aliases = {
+        "key": "key",
+        "关键": "key",
+        "non_key": "non_key",
+        "nonkey": "non_key",
+        "非关键": "non_key",
+        "vague": "vague",
+        "模糊": "vague",
+    }
     out: list[FieldDisagreement] = []
     if not isinstance(raw, list):
         return out
     for item in raw:
         if isinstance(item, dict):
+            normalized = dict(item)
+            category = (
+                str(normalized.get("category", "") or "")
+                .strip()
+                .lower()
+                .replace("-", "_")
+            )
+            # Literal 校验会在 "Key" / "关键" 上抛错并静默丢条目；先归一。
+            normalized["category"] = category_aliases.get(category, "vague")
             try:
-                out.append(FieldDisagreement(**item))
+                out.append(FieldDisagreement(**normalized))
             except Exception:
                 # Skip malformed entries; do not fail the whole response
                 continue
@@ -317,21 +340,66 @@ def _map_star_rating(agreement: str, field_disagreements: list) -> int:
     return 1
 
 
-def _majority_status(
-    judgments: dict[str, dict],
-    consistent_agents: list[str],
-) -> str:
-    """Return the coverage_status that the majority of agents agree on."""
+_STATUS_ALIASES = {
+    "covered": "covered",
+    "已覆盖": "covered",
+    "一致": "covered",
+    "inconsistent": "inconsistent",
+    "不一致": "inconsistent",
+    "needs_review": "needs_review",
+    "needsreview": "needs_review",
+    "待确认": "needs_review",
+    "需确认": "needs_review",
+}
+
+
+def _normalize_coverage_status(value) -> str:
+    """Normalize provider status spellings to the three canonical values.
+
+    Weak models occasionally echo ``Covered`` / ``已覆盖`` / ``需确认`` or
+    use a hyphen/space instead of ``_``. Without normalization the same
+    semantic status is counted as separate votes and can flip the final
+    result. ``error`` and unknown values return "" (excluded from voting).
+    """
+    text = str(value or "").strip().lower()
+    # Weak models sometimes decorate the value ("covered.", "已覆盖。"）。
+    text = text.strip("。．.,，;；:：\"'“”‘’")
+    text = text.replace("-", "_").replace(" ", "_")
+    return _STATUS_ALIASES.get(text, "")
+
+
+def _majority_status(judgments: dict[str, dict]) -> str:
+    """Return the strict-majority coverage_status across valid providers.
+
+    The previous implementation returned the *first* agent listed in the
+    review LLM's ``consistent_agents``. The review prompt asks the model to
+    judge semantic agreement (not literal status equality), so on weaker
+    models a semantically-consistent case can list a provider whose literal
+    status differs first — flipping a 2-covered-1-inconsistent case to
+    ``inconsistent``. Voting on the actual provider statuses fixes that.
+
+    Ties (no strict majority) return ``needs_review``: the inputs disagree
+    at the status level, so the safe display value is 待确认, not an
+    arbitrary first vote. ``error`` votes are excluded.
+    """
     from collections import Counter
-    if consistent_agents:
-        for name in consistent_agents:
-            if name in judgments:
-                status = judgments[name].get("coverage_status", "")
-                if status:
-                    return status
-    statuses = [j.get("coverage_status", "") for j in judgments.values()]
-    counts = Counter([s for s in statuses if s])
-    return counts.most_common(1)[0][0] if counts else "needs_review"
+
+    statuses: list[str] = []
+    for judgment in judgments.values():
+        if not isinstance(judgment, dict):
+            continue
+        normalized = _normalize_coverage_status(
+            judgment.get("coverage_status")
+        )
+        if normalized:
+            statuses.append(normalized)
+    if not statuses:
+        return "needs_review"
+    counts = Counter(statuses)
+    top_status, top_count = counts.most_common(1)[0]
+    if top_count * 2 > len(statuses):
+        return top_status
+    return "needs_review"
 
 
 def _derive_consensus_details(

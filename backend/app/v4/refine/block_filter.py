@@ -22,6 +22,7 @@ import re
 from typing import Optional
 
 from app.v4.config import load_synonyms
+from app.v4.matching.internal_bus import is_internal_match_evidence
 
 # 方向/数据源前缀：比较前从 leaf 信号名与 HLR 信号名两侧剥离
 _LEAF_PREFIX_RE = re.compile(r"^(?:RX_|TX_|DS_?\d*_)+", re.IGNORECASE)
@@ -178,6 +179,10 @@ def filter_matched_blocks(
 
     results = match_data.get("results", [])
     for r in results:
+        # 内部接口（内部通道 / 内部总线）是有意判无匹配，不得被精确补采或
+        # 同义词补采重新拉入 Block。
+        if is_internal_match_evidence(r.get("match_evidence")):
+            continue
         content = r.get("hlr_content", "")
         label = _to_label_dict(labels.get(r.get("hlr_id", "")))
         names = hlr_signal_names(content, label)
