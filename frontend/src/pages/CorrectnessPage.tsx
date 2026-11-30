@@ -22,6 +22,7 @@ import {
 import type {
   FileItem,
   HlrSchemaPayload,
+  SecurityLevel,
   V4JobListItem,
   V4JobResultResponse,
 } from '../types'
@@ -66,6 +67,22 @@ export default function CorrectnessPage() {
     job.attach(item.job_id, (id) => getJobResultV4(id))
   }
 
+  /** 按文件 id 更新该文件的密级（单文件槽与多文件列表都查一遍） */
+  function handleFileSecurityLevelChange(fileId: string, level: SecurityLevel | '') {
+    const patch = (f: FileItem | null) =>
+      f && f.id === fileId ? { ...f, securityLevel: level } : f
+    setHlrWordFile(patch)
+    setPublisherFile(patch)
+    setSubscriberFile(patch)
+    setTraceabilityFiles((files) =>
+      files.map((f) => (f.id === fileId ? { ...f, securityLevel: level } : f)),
+    )
+    setAttachmentFiles((files) =>
+      files.map((f) => (f.id === fileId ? { ...f, securityLevel: level } : f)),
+    )
+    setSelectedPreviewFile(patch)
+  }
+
   function handleStart() {
     if (!hlrWordFile) {
       alert('请上传 SWHLR Word 文件')
@@ -73,6 +90,20 @@ export default function CorrectnessPage() {
     }
     if (!publisherFile && !subscriberFile) {
       alert('请至少上传 Publisher Excel 或 Subscriber Excel')
+      return
+    }
+    // 每个上传文件都必须单独选择密级（默认空值，不提供统一默认）
+    const missingLevel = [
+      hlrWordFile,
+      publisherFile,
+      subscriberFile,
+      ...traceabilityFiles,
+      ...attachmentFiles,
+    ]
+      .filter((f): f is FileItem => f !== null)
+      .find((f) => !f.securityLevel)
+    if (missingLevel) {
+      alert(`请为上传文件「${missingLevel.name}」选择密级`)
       return
     }
     if (hlrCustomActive && !v4ControllerProfile) {
@@ -93,17 +124,31 @@ export default function CorrectnessPage() {
     // 显式传值（而不是「不传即沿用容器配置」）：容器 .env 可能已开 mock，
     // 只有显式 false 才能让顶栏开关双向可用。
     formData.append('use_mock_llm', mockMode ? 'true' : 'false')
+    // 每个上传文件的密级（必选）：随任务保存，历史 / 结果页展示
+    formData.append('hlr_word_file_security_level', hlrWordFile.securityLevel || '')
+    if (publisherFile?.securityLevel) {
+      formData.append('eoicd_publisher_file_security_level', publisherFile.securityLevel)
+    }
+    if (subscriberFile?.securityLevel) {
+      formData.append('eoicd_subscriber_file_security_level', subscriberFile.securityLevel)
+    }
 
     if (traceabilityFiles.length > 0) {
       traceabilityFiles.forEach((f) => {
-        if (f.file) formData.append('traceability_files', f.file)
+        if (f.file) {
+          formData.append('traceability_files', f.file)
+          formData.append('traceability_files_security_levels', f.securityLevel || '')
+        }
       })
       formData.append('enable_traceability_prefilter', 'true')
     }
 
     // 附件只随任务保存，后端不会把它们交给管线。
     attachmentFiles.forEach((f) => {
-      if (f.file) formData.append('attachment_files', f.file)
+      if (f.file) {
+        formData.append('attachment_files', f.file)
+        formData.append('attachment_files_security_levels', f.securityLevel || '')
+      }
     })
 
     job.start(
@@ -167,6 +212,7 @@ export default function CorrectnessPage() {
         <>
           <InterruptedTasks taskType="correctness" onOpen={handleOpenTask} />
           <CorrectnessFileUpload
+            onFileSecurityLevelChange={handleFileSecurityLevelChange}
             hlrWordFile={hlrWordFile}
             eoicdPublisherFile={publisherFile}
             eoicdSubscriberFile={subscriberFile}

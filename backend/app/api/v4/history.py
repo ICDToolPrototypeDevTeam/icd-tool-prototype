@@ -37,14 +37,17 @@ from app.api.v4.runner import (
     FORWARD_OUTPUT_FILES,
     V4_INTERMEDIATE_JSON,
     V4_OUTPUT_FILES,
+    input_file_records,
     input_filenames_from_params,
 )
 from app.api.v4.schemas import (
+    V4FileSecurityLevel,
     V4HistoryAttachment,
     V4HistoryDeleteFailure,
     V4HistoryDeleteRequest,
     V4HistoryDeleteResponse,
     V4HistoryDeleteResult,
+    V4HistoryInput,
     V4HistoryItem,
     V4HistoryOutputs,
     V4TokenUsage,
@@ -55,6 +58,10 @@ from app.auth.access import is_valid_job_id, require_job_access
 from app.auth.deps import current_admin, current_user
 from app.auth.models import User
 from app.auth.roles import is_admin
+from app.auth.security_levels import (
+    normalize_file_security_levels,
+    security_levels_label,
+)
 from app.job_log import LOG_FILE_NAME, job_log_store
 from app.job_manager import MANIFEST_NAME, Job, JobStatus, job_manager
 from app.v4.config import get_output_root
@@ -187,8 +194,24 @@ def _attachment_items(params: object) -> list[V4HistoryAttachment]:
     return items
 
 
+def _security_names_by_slot(security_levels: list[dict]) -> dict[str, list[str]]:
+    """把密级清单整理成 ``slot -> [原始文件名, ...]``，供输入文件下载清单取名字。
+
+    同一个槽位可能有多份文件（``traceability_files`` / ``trace_files``），顺序
+    与上传 / manifest 记录一致；旧任务没有密级清单时返回空字典，调用方退回
+    保存时的文件名。
+    """
+    names: dict[str, list[str]] = {}
+    for entry in security_levels:
+        slot = entry.get('slot')
+        name = entry.get('name')
+        if isinstance(slot, str) and slot and isinstance(name, str) and name:
+            names.setdefault(slot, []).append(name)
+    return names
+
+
 def _history_item(
-    job_dir: Path, include_attachments: bool = True
+    job_dir: Path, include_admin_fields: bool = True
 ) -> tuple[V4HistoryItem, datetime, str | None]:
     """把一个任务目录组装成历史记录，返回「记录 / 排序时间 / 归属 owner_id」。
 
@@ -196,8 +219,9 @@ def _history_item(
     ``owner_username`` 仅用于展示。manifest 缺失 / 损坏时 owner_id 为 ``None``
     （未归属，仅管理员可见）。
 
-    ``include_attachments=False`` 时 ``attachments`` 置空：附件仅管理员可见，
-    普通用户即使拥有该任务也拿不到文件名（列表接口层面的信息隔离）。
+    ``include_admin_fields=False`` 时 ``attachments`` 与 ``inputs`` 均置空：
+    任务附件和输入文件下载都仅管理员可用，普通用户即使拥有该任务也拿不到
+    下载清单（列表接口层面的信息隔离）。
 
     manifest 缺失 / 损坏时退化为「只剩目录」的记录：上传失败会留下这类残留目录，
     它们不出现在任何列表里，却照样占磁盘 —— 只有在这里能看到并清理掉。
@@ -236,6 +260,25 @@ def _history_item(
     created = _parse_iso(data.get('created_at')) or fallback
     updated = _parse_iso(data.get('updated_at')) or created
     finished = _parse_iso(data.get('finished_at'))
+    # 上传文件密级：旧 manifest 没有该字段，或条目不在词汇表内时丢弃
+    params = data.get('params') if isinstance(data.get('params'), dict) else {}
+    security_levels = normalize_file_security_levels(params.get('security_levels'))
+    # 下载清单只列实际存在的文件；缺失文件仍保留在完整记录里占住 index，
+    # 供下载接口稳定定位（见 runner.input_file_records）。仅管理员需要。
+    input_items = []
+    if include_admin_fields:
+        input_items = [
+            V4HistoryInput(
+                index=record['index'],
+                kind=record['kind'],
+                name=record['name'],
+                size=record['size'],
+            )
+            for record in input_file_records(
+                job_dir, params, _security_names_by_slot(security_levels)
+            )
+            if record['exists']
+        ]
     return (
         V4HistoryItem(
             job_id=str(data.get('job_id') or job_dir.name),
@@ -253,11 +296,18 @@ def _history_item(
             has_reverse_matches=has_reverse_matches,
             mock=bool(data.get('mock', False)),
             token_usage=_parse_token_usage(data.get('token_usage')),
+            security_levels=[
+                V4FileSecurityLevel(**item) for item in security_levels
+            ],
+            security_level_label=security_levels_label(
+                item["security_level"] for item in security_levels
+            ),
             attachments=(
                 _attachment_items(data.get('params'))
-                if include_attachments
+                if include_admin_fields
                 else []
             ),
+            inputs=input_items,
         ),
         created,
         owner_id if isinstance(owner_id, str) else None,
@@ -295,7 +345,7 @@ def list_history(user: User = Depends(current_user)):
         return []
 
     entries = [
-        _history_item(child, include_attachments=is_admin(user))
+        _history_item(child, include_admin_fields=is_admin(user))
         for child in root.iterdir()
         if child.is_dir()
     ]
@@ -457,6 +507,61 @@ def download_attachment(
     return FileResponse(
         path=path,
         filename=filename,
+        media_type='application/octet-stream',
+    )
+
+
+@router.get('/jobs/{job_id}/inputs/{index}')
+def download_input(
+    job_id: str, index: int, user: User = Depends(current_admin)
+):
+    """下载任务上传的输入文件（HLR / EoICD 发布方 / 订阅方 / 追溯表），**仅管理员**。
+
+    历史列表的 ``inputs`` 与归档目录里的输入文件一一对应；本接口按 manifest
+    参数快照的完整顺序取第 ``index`` 项，不拼接用户传来的文件名。某个文件被删
+    后仍占住原下标（历史列表不展示它），因此不会出现「点 A 下到 B」。
+
+    resolved 后校验必须落在任务目录内，防止 manifest 被篡改后越界；文件不存在
+    （任务目录 / 输入文件已被删）→ 404。响应固定 ``application/octet-stream``
+    + ``Content-Disposition: attachment``，不在浏览器内联渲染。
+    """
+    job_dir = _resolve_job_dir(job_id)
+    data = _read_manifest(job_dir)
+    if data is None:
+        raise HTTPException(status_code=404, detail='job manifest not found')
+
+    params = data.get('params') if isinstance(data.get('params'), dict) else {}
+    security_levels = normalize_file_security_levels(params.get('security_levels'))
+    records = input_file_records(
+        job_dir, params, _security_names_by_slot(security_levels)
+    )
+    if index < 0 or index >= len(records):
+        raise HTTPException(status_code=404, detail='input file not found')
+
+    record = records[index]
+    rel = record.get('rel')
+    if not isinstance(rel, str) or not rel:
+        raise HTTPException(status_code=404, detail='input file not found')
+
+    root = job_dir.resolve()
+    path = Path(rel)
+    if not path.is_absolute():
+        path = job_dir / path
+    path = path.resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=404, detail='input file not found')
+
+    if not path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail='input file missing (job dir or file may have been deleted)',
+        )
+
+    return FileResponse(
+        path=path,
+        filename=record['name'],
         media_type='application/octet-stream',
     )
 

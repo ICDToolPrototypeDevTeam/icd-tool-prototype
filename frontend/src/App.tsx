@@ -50,7 +50,7 @@ function AppShell() {
         <div className="header__left">
           <img src="/logo1.png" alt="Logo" className="header__logo-img" />
           <div>
-            <div className="header__title">ICD工具平台</div>
+            <div className="header__title">ICD工具平台(受控)</div>
             <div className="header__subtitle">ICD Tool Platform</div>
           </div>
         </div>

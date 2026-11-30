@@ -27,13 +27,20 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
-from app.api.v4.coverage import _RequestBudget, _save_upload
+from app.api.v4.coverage import (
+    _RequestBudget,
+    _original_filename,
+    _require_security_level,
+    _require_security_levels,
+    _save_upload,
+)
 from app.api.v4.runner import launch_forward_pipeline
 from app.api.v4.schemas import V4AnalyzeResponse
 from app.audit import catalog
 from app.audit.service import elapsed_ms, record_event
 from app.auth.deps import current_user
 from app.auth.models import User
+from app.auth.security_levels import security_levels_label
 from app.execution import config as execution_config
 from app.job_manager import job_manager
 from app.v4.config import get_output_root
@@ -52,6 +59,11 @@ async def completeness_analysis(
     controller_profile: Optional[str] = Form(None),
     # Mock 仅由 .env 的 USE_MOCK_LLM 控制；此字段仅作显式覆盖（None = 不动 env）
     use_mock_llm: Optional[bool] = Form(None),
+    # 上传文件密级（每个文件必选）：public / commercial_secret
+    hlr_word_file_security_level: str = Form(""),
+    eoicd_publisher_file_security_level: str = Form(""),
+    eoicd_subscriber_file_security_level: str = Form(""),
+    trace_files_security_levels: list[str] = Form(default=[]),
     # 未登录由 fastapi-users 返回 401；归属写入创建的任务（后续任务按 owner_id 隔离）
     user: User = Depends(current_user),
     # 审计用；FastAPI 自动注入，直接调用（测试）时可省略
@@ -91,6 +103,24 @@ async def completeness_analysis(
     for ef in (eoicd_publisher_file, eoicd_subscriber_file):
         if ef is not None and not ef.filename.lower().endswith(".xlsx"):
             raise HTTPException(status_code=422, detail=f"{ef.filename} must be .xlsx")
+
+    _require_security_level(hlr_word_file_security_level, "hlr_word_file_security_level")
+    if eoicd_publisher_file is not None:
+        _require_security_level(
+            eoicd_publisher_file_security_level,
+            "eoicd_publisher_file_security_level",
+        )
+    if eoicd_subscriber_file is not None:
+        _require_security_level(
+            eoicd_subscriber_file_security_level,
+            "eoicd_subscriber_file_security_level",
+        )
+    if trace_files:
+        _require_security_levels(
+            trace_files_security_levels,
+            len(trace_files),
+            "trace_files_security_levels",
+        )
 
     # —— 正向缺陷修正 #5：按上传的追溯表自动判定分析模式（0 张 = 全量，≥1 张 = 追溯） ——
     analysis_mode = "trace" if trace_files else "full"
@@ -136,9 +166,39 @@ async def completeness_analysis(
     for tf in trace_files:
         trace_paths.append(await _save_upload(tf, input_dir, budget))
 
+    # —— 上传文件密级清单（顺序 = 上传顺序，随任务 manifest 保存供历史/结果展示） ——
+    security_level_entries: list[dict] = [
+        {
+            "slot": "hlr_word_file",
+            "name": _original_filename(hlr_word_file.filename or ""),
+            "security_level": hlr_word_file_security_level,
+        },
+    ]
+    if eoicd_publisher_file is not None:
+        security_level_entries.append({
+            "slot": "eoicd_publisher_file",
+            "name": _original_filename(eoicd_publisher_file.filename or ""),
+            "security_level": eoicd_publisher_file_security_level,
+        })
+    if eoicd_subscriber_file is not None:
+        security_level_entries.append({
+            "slot": "eoicd_subscriber_file",
+            "name": _original_filename(eoicd_subscriber_file.filename or ""),
+            "security_level": eoicd_subscriber_file_security_level,
+        })
+    for tf, level in zip(trace_files, trace_files_security_levels):
+        security_level_entries.append({
+            "slot": "trace_files",
+            "name": _original_filename(tf.filename or ""),
+            "security_level": level,
+        })
+
     audit_detail = {
         '任务编号': job.job_id,
         '任务类型': catalog.task_type_label('completeness'),
+        '密级': security_levels_label(
+            entry["security_level"] for entry in security_level_entries
+        ),
         '系统类型': (
             catalog.profile_label(controller_profile)
             if controller_profile
@@ -166,6 +226,7 @@ async def completeness_analysis(
             trace_files=tuple(trace_paths),
             use_mock_llm=use_mock_llm,
             controller_profile=controller_profile,
+            security_levels=security_level_entries,
         )
     except Exception as exc:  # noqa: BLE001
         record_event(

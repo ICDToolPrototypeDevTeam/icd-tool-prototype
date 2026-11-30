@@ -6,6 +6,15 @@ export interface FileItem {
   size: number;
   type: 'excel' | 'word';
   file?: File;
+  /** 该文件的密级（上传时手选）；空串 / 未设置 = 尚未选择 */
+  securityLevel?: SecurityLevel | '';
+}
+
+/** 单个上传文件的密级（随任务保存，用于历史 / 结果展示）。 */
+export interface V4FileSecurityLevel {
+  slot: string
+  name: string
+  security_level: SecurityLevel
 }
 
 // ========== V4 Types ==========
@@ -127,6 +136,10 @@ export interface V4JobResultResponse {
   errors: string[]
   /** 累计 token 用量；null = 该任务未统计（旧任务） */
   token_usage?: V4TokenUsage | null
+  /** 上传文件密级清单；旧任务为空数组 */
+  security_levels?: V4FileSecurityLevel[] | null
+  /** 密级汇总文案（去重）；未设置时为「未设置」 */
+  security_level_label?: string
 }
 
 // ========== V4 Forward (Completeness) Types ==========
@@ -159,6 +172,10 @@ export interface V4ForwardJobResultResponse {
   errors: string[]
   /** 累计 token 用量；null = 该任务未统计（旧任务） */
   token_usage?: V4TokenUsage | null
+  /** 上传文件密级清单；旧任务为空数组 */
+  security_levels?: V4FileSecurityLevel[] | null
+  /** 密级汇总文案（去重）；未设置时为「未设置」 */
+  security_level_label?: string
 }
 
 // ========== V4 History（服务器上保留的历史结果）==========
@@ -178,6 +195,18 @@ export interface V4HistoryOutputs {
 export interface V4HistoryAttachment {
   /** 在任务 manifest 附件清单中的下标，下载地址用它定位文件 */
   index: number
+  /** 上传时的原始文件名（下载时作为保存名） */
+  name: string
+  /** 字节数；仅用于展示 */
+  size: number
+}
+
+/** 历史结果里可下载的上传输入文件（HLR / EoICD / 追溯表）；后端只对管理员下发。 */
+export interface V4HistoryInput {
+  /** 在 manifest 参数快照完整顺序中的下标（缺失文件也占位），下载地址用它定位 */
+  index: number
+  /** hlr | publisher | subscriber | traceability */
+  kind: string
   /** 上传时的原始文件名（下载时作为保存名） */
   name: string
   /** 字节数；仅用于展示 */
@@ -211,8 +240,14 @@ export interface V4HistoryItem {
   mock: boolean
   /** 累计 token 用量；null = 旧任务（升级前未统计），前端不展示 */
   token_usage?: V4TokenUsage | null
+  /** 上传文件密级清单；旧任务为空数组 */
+  security_levels?: V4FileSecurityLevel[] | null
+  /** 密级汇总文案（去重）；未设置时为「未设置」 */
+  security_level_label?: string
   /** 任务附件（只存储、不参与分析）。普通用户恒为空数组（后端不下发文件名） */
   attachments: V4HistoryAttachment[]
+  /** 上传的输入文件下载清单。普通用户恒为空数组（后端不下发） */
+  inputs?: V4HistoryInput[] | null
 }
 
 export interface V4HistoryDeleteResponse {

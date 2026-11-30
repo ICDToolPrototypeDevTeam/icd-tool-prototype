@@ -17,16 +17,24 @@ import {
   getAttachmentDownloadUrlV4,
   getDownloadUrlV4,
   getForwardDownloadUrlV4,
+  getInputDownloadUrlV4,
   getJobLogDownloadUrlV4,
   getReverseMatchesViewUrlV4,
   listHistoryV4,
 } from '../api'
 import { useAuth } from '../auth/AuthContext'
-import type { V4HistoryAttachment, V4HistoryItem, V4HistoryOutputs } from '../types'
+import type { V4HistoryItem, V4HistoryOutputs } from '../types'
 
 const TASK_LABEL: Record<string, string> = {
   correctness: '正确性分析',
   completeness: '完整性分析',
+}
+
+const INPUT_KIND_LABEL: Record<string, string> = {
+  hlr: 'HLR',
+  publisher: '发布方',
+  subscriber: '订阅方',
+  traceability: '追溯表',
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -123,16 +131,27 @@ function formatSize(bytes: number): string {
   return `${unit === 0 || value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
 }
 
+interface FileMenuItem {
+  key: number
+  name: string
+  size: number
+  /** 文件类别（上传输入文件用；任务附件不传） */
+  kind?: string
+  href: string
+}
+
 /**
- * 管理员专用上传文件下载菜单：一个「上传文件」按钮 + 下拉清单。
- * 普通用户后端下发的 attachments 恒为空数组，因此这里也只按 isAdmin 渲染。
+ * 历史结果的文件下载下拉菜单：一个按钮 + 下拉清单，按 index 定位文件。
+ * 「上传文件」（输入文件）与「支撑材料」（任务附件）共用，两者均仅管理员可用。
  */
-function AttachmentMenu({
-  jobId,
-  attachments,
+function FileDownloadMenu({
+  label,
+  Icon,
+  items,
 }: {
-  jobId: string
-  attachments: V4HistoryAttachment[]
+  label: string
+  Icon: LucideIcon
+  items: FileMenuItem[]
 }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
@@ -155,23 +174,26 @@ function AttachmentMenu({
         aria-expanded={open}
         aria-haspopup="menu"
       >
-        <Paperclip size={14} />
-        上传文件
+        <Icon size={14} />
+        {label}
         <ChevronDown size={12} />
       </button>
       {open && (
         <div className="history__attach-menu" role="menu">
-          {attachments.map((a) => (
+          {items.map((item) => (
             <a
-              key={a.index}
+              key={item.key}
               className="history__attach-item"
-              href={getAttachmentDownloadUrlV4(jobId, a.index)}
+              href={item.href}
               download
               role="menuitem"
-              title={`下载 ${a.name}`}
+              title={`下载 ${item.name}`}
             >
-              <span className="history__attach-name">{a.name}</span>
-              <span className="history__attach-size">{formatSize(a.size)}</span>
+              {item.kind && (
+                <span className="history__attach-kind">{item.kind}</span>
+              )}
+              <span className="history__attach-name">{item.name}</span>
+              <span className="history__attach-size">{formatSize(item.size)}</span>
             </a>
           ))}
         </div>
@@ -316,7 +338,9 @@ export default function HistoryList() {
         {items.map((item) => {
           const locked = UNDELETABLE.has(item.status)
           const available = downloadsFor(item.task_type).filter((s) => item.outputs[s.key])
-          // 附件仅管理员可见（后端对普通用户已置空，双保险）
+          // 输入文件与任务附件均仅管理员可下载（后端对普通用户已置空，双保险）
+          const inputs = item.inputs ?? []
+          const showInputs = isAdmin && inputs.length > 0
           const showAttachments = isAdmin && item.attachments.length > 0
           return (
             <div key={item.job_id} className="history__item">
@@ -345,6 +369,9 @@ export default function HistoryList() {
                 </div>
                 <div className="history__meta">
                   {formatTime(item.finished_at || item.created_at)} · {formatSize(item.size_bytes)}
+                  {item.security_level_label && (
+                    <> · 密级：{item.security_level_label}</>
+                  )}
                   {item.token_usage != null && (
                     <> · Token {item.token_usage.total_tokens.toLocaleString()}</>
                   )}
@@ -362,7 +389,7 @@ export default function HistoryList() {
                     正是用户唯一能拿到、也唯一想看的东西（出错原因与执行过程）；
                     匹配中间产物（reverse_matches）是「查看」而非下载——新标签页
                     打开、浏览器直接按 JSON 渲染，排查匹配问题时不必先把文件下走。 */}
-                {available.length > 0 || item.has_reverse_matches || item.has_log || showAttachments ? (
+                {available.length > 0 || item.has_reverse_matches || item.has_log || showInputs || showAttachments ? (
                   <div className="history__downloads">
                     {available.map((spec) => (
                       <a key={spec.key} className="history__download" href={spec.url(item.job_id)} download>
@@ -388,8 +415,30 @@ export default function HistoryList() {
                         运行日志
                       </a>
                     )}
+                    {showInputs && (
+                      <FileDownloadMenu
+                        label="上传文件"
+                        Icon={FileText}
+                        items={inputs.map((f) => ({
+                          key: f.index,
+                          name: f.name,
+                          size: f.size,
+                          kind: INPUT_KIND_LABEL[f.kind] || f.kind,
+                          href: getInputDownloadUrlV4(item.job_id, f.index),
+                        }))}
+                      />
+                    )}
                     {showAttachments && (
-                      <AttachmentMenu jobId={item.job_id} attachments={item.attachments} />
+                      <FileDownloadMenu
+                        label="支撑材料"
+                        Icon={Paperclip}
+                        items={item.attachments.map((a) => ({
+                          key: a.index,
+                          name: a.name,
+                          size: a.size,
+                          href: getAttachmentDownloadUrlV4(item.job_id, a.index),
+                        }))}
+                      />
                     )}
                   </div>
                 ) : (

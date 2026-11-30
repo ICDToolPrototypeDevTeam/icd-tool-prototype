@@ -1,9 +1,12 @@
 import { useRef, type ReactNode } from 'react'
 import { Eye, FileSpreadsheet, FileText, FolderOpen, Paperclip, X } from 'lucide-react'
-import type { FileItem } from '../types'
+import type { FileItem, SecurityLevel } from '../types'
 import FilePreview from './FilePreview'
+import FileSecurityLevelSelect from './FileSecurityLevelSelect'
 
 interface Props {
+  /** 某个上传文件的密级变更（按文件 id 定位） */
+  onFileSecurityLevelChange: (fileId: string, level: SecurityLevel | '') => void
   hlrWordFile: FileItem | null
   eoicdPublisherFile: FileItem | null
   eoicdSubscriberFile: FileItem | null
@@ -37,6 +40,7 @@ function formatSize(bytes: number) {
 }
 
 export default function CorrectnessFileUpload({
+  onFileSecurityLevelChange,
   hlrWordFile,
   eoicdPublisherFile,
   eoicdSubscriberFile,
@@ -100,6 +104,10 @@ export default function CorrectnessFileUpload({
             <div className="file-item__name">{file.name}</div>
             <div className="file-item__meta">{formatSize(file.size)} · {file.type === 'excel' ? 'Excel' : 'Word'}</div>
           </div>
+          <FileSecurityLevelSelect
+            value={file.securityLevel}
+            onChange={(level) => onFileSecurityLevelChange(file.id, level)}
+          />
           <button
             className="file-item__remove"
             onClick={(ev) => {
@@ -204,6 +212,10 @@ export default function CorrectnessFileUpload({
                       <div className="file-item__name">{f.name}</div>
                       <div className="file-item__meta">{formatSize(f.size)} · Excel</div>
                     </div>
+                    <FileSecurityLevelSelect
+                      value={f.securityLevel}
+                      onChange={(level) => onFileSecurityLevelChange(f.id, level)}
+                    />
                     <button
                       className="file-item__remove"
                       onClick={(ev) => {
@@ -244,6 +256,10 @@ export default function CorrectnessFileUpload({
                       <div className="file-item__name">{f.name}</div>
                       <div className="file-item__meta">{formatSize(f.size)}</div>
                     </div>
+                    <FileSecurityLevelSelect
+                      value={f.securityLevel}
+                      onChange={(level) => onFileSecurityLevelChange(f.id, level)}
+                    />
                     <button
                       className="file-item__remove"
                       onClick={() =>

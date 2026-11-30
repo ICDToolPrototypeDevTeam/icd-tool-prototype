@@ -57,6 +57,14 @@ class V4TokenUsage(BaseModel):
     total_tokens: int = 0
 
 
+class V4FileSecurityLevel(BaseModel):
+    """单个上传文件的密级（创建任务时逐个手选，随 manifest 保存）。"""
+
+    slot: str = ""
+    name: str = ""
+    security_level: str
+
+
 class V4JobError(BaseModel):
     """结构化失败信息。
 
@@ -179,6 +187,10 @@ class V4JobResultResponse(BaseModel):
     errors: list[str]
     # 累计 token 用量；旧任务为 None
     token_usage: Optional[V4TokenUsage] = None
+    # 上传文件密级（创建任务时逐个手选）；旧任务为空列表
+    security_levels: list[V4FileSecurityLevel] = []
+    # 去重后的密级汇总文案（如「公开、普通商密」）；旧任务为「未设置」
+    security_level_label: str = "未设置"
 
 
 # ============================================================================
@@ -221,6 +233,9 @@ class V4ForwardJobResultResponse(BaseModel):
     errors: list[str]
     # 累计 token 用量；旧任务为 None
     token_usage: Optional[V4TokenUsage] = None
+    # 上传文件密级（创建任务时逐个手选）；旧任务为空列表
+    security_levels: list[V4FileSecurityLevel] = []
+    security_level_label: str = "未设置"
 
 
 # ============================================================================
@@ -249,6 +264,21 @@ class V4HistoryAttachment(BaseModel):
     """
 
     index: int
+    name: str
+    size: int = 0
+
+
+class V4HistoryInput(BaseModel):
+    """历史结果中可下载的上传输入文件（HLR / EoICD / 追溯表）。
+
+    ``index`` 为该文件在 manifest 参数快照中的完整顺序下标（缺失文件也占位，
+    不会让后续文件下标前移）；下载接口 ``GET /jobs/{job_id}/inputs/{index}``
+    用它定位。``kind`` 取 ``hlr`` / ``publisher`` / ``subscriber`` /
+    ``traceability``，前端据此显示文件类别。
+    """
+
+    index: int
+    kind: str
     name: str
     size: int = 0
 
@@ -287,9 +317,15 @@ class V4HistoryItem(BaseModel):
     mock: bool = False
     # 累计 token 用量；旧 manifest 无该字段时为 None
     token_usage: Optional[V4TokenUsage] = None
+    # 上传文件密级（创建任务时逐个手选）；旧 manifest 无该字段时为空列表 / 未设置
+    security_levels: list[V4FileSecurityLevel] = []
+    security_level_label: str = "未设置"
     # 任务附件（只存储、不参与分析）。**仅管理员可见**：普通用户的列表项由
     # 后端置为空数组，文件名也不下发（下载接口同样仅管理员可用）。
     attachments: list[V4HistoryAttachment] = []
+    # 上传的输入文件（HLR / EoICD 发布方 / 订阅方 / 追溯表）下载清单。
+    # **仅管理员可见**：与附件同一口径，普通用户拿到的列表项为空数组。
+    inputs: list[V4HistoryInput] = []
 
 
 class V4HistoryDeleteRequest(BaseModel):
