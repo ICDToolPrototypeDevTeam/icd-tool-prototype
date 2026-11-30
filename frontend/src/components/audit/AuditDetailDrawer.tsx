@@ -12,10 +12,12 @@ import {
 interface Props {
   logId: string | null
   onClose: () => void
+  /** 详情接口；授权管理员页面传入只读的审计管理员日志接口。 */
+  fetcher?: (id: string) => Promise<AuditLogDetail>
 }
 
 /** 日志详情：右侧抽屉展示完整字段、失败原因与业务明细。 */
-export function AuditDetailDrawer({ logId, onClose }: Props) {
+export function AuditDetailDrawer({ logId, onClose, fetcher }: Props) {
   const [detail, setDetail] = useState<AuditLogDetail | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -31,7 +33,8 @@ export function AuditDetailDrawer({ logId, onClose }: Props) {
     setLoading(true)
     setError('')
     setDetail(null)
-    getAuditLog(logId)
+    const loadDetail = fetcher ?? getAuditLog
+    loadDetail(logId)
       .then((data) => {
         if (!cancelled) setDetail(data)
       })
@@ -49,7 +52,7 @@ export function AuditDetailDrawer({ logId, onClose }: Props) {
     return () => {
       cancelled = true
     }
-  }, [logId])
+  }, [logId, fetcher])
 
   useEffect(() => {
     if (!logId) return

@@ -62,7 +62,29 @@ export function RequireAuditor({ children }: { children: ReactNode }) {
   return <>{children}</>
 }
 
-/** 业务页面守卫：审计管理员只能使用审计中心，访问业务页面时送回 /audit。 */
+/** 授权管理员守卫：未登录跳登录页；非授权管理员回到首页。 */
+export function RequireAuthorizer({ children }: { children: ReactNode }) {
+  const { user, loading } = useAuth()
+  const location = useLocation()
+
+  if (loading) return <AuthLoading />
+  if (!user) {
+    return (
+      <Navigate
+        to="/login"
+        replace
+        state={{ from: location.pathname + location.search }}
+      />
+    )
+  }
+  if (!user.is_authorizer) return <Navigate to="/" replace />
+  return <>{children}</>
+}
+
+/**
+ * 业务页面守卫：审计管理员只能使用审计中心，授权管理员只能使用授权审批，
+ * 访问业务页面时送回各自首页。
+ */
 export function RequireBusiness({ children }: { children: ReactNode }) {
   const { user, loading } = useAuth()
   const location = useLocation()
@@ -78,5 +100,6 @@ export function RequireBusiness({ children }: { children: ReactNode }) {
     )
   }
   if (user.is_auditor) return <Navigate to="/audit" replace />
+  if (user.is_authorizer) return <Navigate to="/approvals" replace />
   return <>{children}</>
 }

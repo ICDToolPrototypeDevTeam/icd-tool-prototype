@@ -27,6 +27,8 @@ class AuthSettings:
     cookie_secure: bool
     admin_username: str
     admin_password: str
+    authorizer_username: str
+    authorizer_password: str
     docs_enabled: bool
 
 
@@ -55,5 +57,7 @@ def get_auth_settings() -> AuthSettings:
         cookie_secure=_env_bool('AUTH_COOKIE_SECURE', '0'),
         admin_username=(os.getenv('ICD_ADMIN_USERNAME') or '').strip(),
         admin_password=os.getenv('ICD_ADMIN_PASSWORD') or '',
+        authorizer_username=(os.getenv('ICD_AUTHORIZER_USERNAME') or '').strip(),
+        authorizer_password=os.getenv('ICD_AUTHORIZER_PASSWORD') or '',
         docs_enabled=_env_bool('ICD_DOCS_ENABLED', '1'),
     )

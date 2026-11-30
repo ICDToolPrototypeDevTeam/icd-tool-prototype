@@ -21,10 +21,24 @@ API 设计应遵守以下原则：
 | `/api/v4/health`                               | `GET`  | 后端健康检查（含 MongoDB 可用性；未登录可访问） |
 | `/api/v4/auth/login`                           | `POST` | 用户名 + 密码登录，下发 HttpOnly Cookie |
 | `/api/v4/auth/logout`                          | `POST` | 退出登录并清除 Cookie |
-| `/api/v4/auth/me`                              | `GET`  | 当前登录用户（`id` / `username` / `is_admin` / `role` / `role_label` / `is_auditor`） |
-| `/api/v4/admin/users`                          | `GET`  | 管理员查询全部账号（含 `role` / `role_label` / `is_auditor`） |
-| `/api/v4/admin/users`                          | `POST`  | 管理员创建账号（三值角色 `role`；兼容旧字段 `is_admin`） |
-| `/api/v4/admin/users/{user_id}`                | `PATCH` | 管理员重置密码 / 禁用启用 / 修改角色（`role`；兼容旧字段 `is_superuser`） |
+| `/api/v4/auth/me`                              | `GET`  | 当前登录用户（`role` / `role_label` / `is_admin` / `is_authorizer` / `is_auditor` / 密级） |
+| `/api/v4/admin/roles`                          | `GET`  | 内置角色只读说明（系统内置，不提供运行期增删改或权限配置） |
+| `/api/v4/admin/users`                          | `GET`  | 管理员查询账号（`include_deleted` / `role` / `org_id` 筛选；含密级、组织、删除状态） |
+| `/api/v4/admin/users`                          | `POST`  | 管理员提交新建账号申请（**202** + 工单，需授权管理员审批） |
+| `/api/v4/admin/users/{user_id}`                | `PATCH` | 管理员提交单类账号变更申请（202；密码 / 状态 / 角色 / 密级 / 资料） |
+| `/api/v4/admin/users/{user_id}`                | `DELETE` | 管理员提交删除账号申请（202；软删除，信息保留） |
+| `/api/v4/admin/orgs`                           | `GET`  | 组织机构树（`include_deleted` 可查看已删除组织） |
+| `/api/v4/admin/orgs`                           | `POST` | 提交新建组织机构申请（202） |
+| `/api/v4/admin/orgs/{org_id}`                  | `PATCH` | 提交修改组织机构申请（202） |
+| `/api/v4/admin/orgs/{org_id}`                  | `DELETE` | 提交删除组织机构申请（202；软删除） |
+| `/api/v4/admin/change-requests`                | `GET`  | 管理员查看自己的变更申请 |
+| `/api/v4/admin/change-requests`                | `POST` | 提交任意已注册类型的变更申请（202，统一入口） |
+| `/api/v4/admin/change-requests/{id}/cancel`    | `POST` | 撤回待审批申请 |
+| `/api/v4/admin/change-requests/{id}/revoke`    | `POST` | 对已生效且可撤销的操作发起撤销申请（202） |
+| `/api/v4/approvals`                            | `GET`  | 授权管理员查看待审批 / 审批历史 |
+| `/api/v4/approvals/{id}/approve`               | `POST` | 授权管理员通过并执行 |
+| `/api/v4/approvals/{id}/reject`                | `POST` | 授权管理员驳回（意见必填） |
+| `/api/v4/authorizer/audit-logs`                | `GET`  | 授权管理员只读查看**审计管理员**的登录 / 操作日志 |
 | `/api/v4/coverage-analysis`                    | `POST` | 上传输入文件并创建 V4 反向管线任务               |
 | `/api/v4/completeness-analysis`                | `POST` | 上传输入文件并创建 V4 正向完整性分析任务（Celery 模式下 503，见第 18 节） |
 | `/api/v4/jobs`                                 | `GET`  | 查询未完成/中断任务列表（可选 `status`、`task_type` 过滤） |
@@ -60,7 +74,7 @@ API 设计应遵守以下原则：
 
 `{model}` ∈ `{deepseek, minimax, qwen}`。
 
-除 `GET /api/v4/health` 与 `POST /api/v4/auth/login` 外，本版所有接口都要求登录；任务级接口再按归属校验。审计中心接口（`/api/v4/audit/*`）仅审计管理员可用，系统管理员与业务用户返回 403。完整权限矩阵、Cookie 参数与 401/403/404/503 语义见第 17 节。
+除 `GET /api/v4/health` 与 `POST /api/v4/auth/login` 外，本版所有接口都要求登录；任务级接口再按归属校验。审计中心接口（`/api/v4/audit/*`）仅审计管理员可用；授权管理员仅可访问只读的 `/api/v4/authorizer/audit-logs*`。完整权限矩阵、Cookie 参数与 401/403/404/503 语义见第 17 节。
 
 任务执行模式由后端环境变量 `JOB_EXECUTOR` 决定（`celery` 为生产部署，`inline` 仅测试/回滚）。Celery 模式下同一套接口路径与请求/响应字段不变，但任务由独立 Worker 进程执行，新增的 503（控制面/队列不可用、正向未启用）与 409（Worker 仍在执行）语义见第 18 节。
 
@@ -1074,33 +1088,31 @@ Content-Type: multipart/form-data
 
 ### 17.1 权限矩阵
 
-角色三值：`user`（业务用户）、`admin`（系统管理员）、`auditor`（审计管理员）。系统管理员**不能**进入审计中心；审计管理员**只能**使用审计中心，业务接口一律 403。
+角色四值（互斥，一个账号只持有一个角色）：`user`（业务用户）、`admin`（系统管理员）、`authorizer`（授权管理员）、`auditor`（审计管理员）。系统管理员**不能**进入审计中心、也不能审批；授权管理员**只能**审批并查看审计管理员日志；审计管理员**只能**使用审计中心。
 
-| 资源 / 接口 | 未登录 | 业务用户 | 系统管理员 | 审计管理员 |
-| --- | --- | --- | --- | --- |
-| `GET /api/v4/health` | 允许 | 允许 | 允许 | 允许 |
-| `POST /api/v4/auth/login` | 允许 | 允许 | 允许 | 允许 |
-| `POST /api/v4/auth/logout`、`GET /api/v4/auth/me` | 拒绝（401） | 本人 | 本人 | 本人 |
-| `POST /api/v4/coverage-analysis`、`POST /api/v4/completeness-analysis` | 拒绝（401） | 允许 | 允许 | 拒绝（403） |
-| `GET /api/v4/jobs` | 拒绝（401） | 仅本人 | 全部 | 拒绝（403） |
-| `GET /api/v4/jobs/{job_id}`、`/result`、`/logs`、`/logs/download` | 拒绝（401） | 仅本人 | 全部 | 拒绝（403） |
-| `POST /api/v4/jobs/{job_id}/resume`、`/abandon`、`/cancel`、`/force-cancel` | 拒绝（401） | 仅本人 | 全部 | 拒绝（403） |
-| `/api/v4/jobs/{job_id}/outputs/*`、`/intermediates/reverse-matches` | 拒绝（401） | 仅本人 | 全部 | 拒绝（403） |
-| `GET /api/v4/history` | 拒绝（401） | 仅本人（`attachments` 恒为空） | 全部（含附件清单） | 拒绝（403） |
-| `GET /api/v4/jobs/{job_id}/attachments/{index}` | 拒绝（401） | 拒绝（403） | 允许 | 拒绝（403） |
-| `POST /api/v4/history/delete` | 拒绝（401） | 拒绝（403） | 允许 | 拒绝（403） |
-| `GET /api/v4/settings`、`PUT /api/v4/settings` | 拒绝（401） | 拒绝（403） | 允许 | 拒绝（403） |
-| `GET /api/v4/hlr-schemas`、`POST /api/v4/hlr-schemas/scan`、`POST /api/v4/hlr-schemas/preview` | 拒绝（401） | 允许 | 允许 | 拒绝（403） |
-| `POST /api/v4/hlr-schemas`、`PUT/DELETE /api/v4/hlr-schemas/{schema_id}` | 拒绝（401） | 拒绝（403） | 允许 | 拒绝（403） |
-| `/api/v4/admin/users*` | 拒绝（401） | 拒绝（403） | 允许 | 拒绝（403） |
-| `/api/v4/audit/logs*`、`/audit/meta`、`/audit/overview`、`/audit/system*` | 拒绝（401） | 拒绝（403） | 拒绝（403） | 允许 |
+| 资源 / 接口 | 未登录 | 业务用户 | 系统管理员 | 授权管理员 | 审计管理员 |
+| --- | --- | --- | --- | --- | --- |
+| `GET /api/v4/health` | 允许 | 允许 | 允许 | 允许 | 允许 |
+| `POST /api/v4/auth/login` | 允许 | 允许 | 允许 | 允许 | 允许 |
+| `POST /api/v4/auth/logout`、`GET /api/v4/auth/me` | 拒绝（401） | 本人 | 本人 | 本人 | 本人 |
+| 业务接口（创建任务、任务状态/结果/日志/下载/控制、历史、HLR 样式读取） | 拒绝（401） | 允许 | 允许 | 拒绝（403） | 拒绝（403） |
+| `GET /api/v4/history` | 拒绝（401） | 仅本人（`attachments` 恒为空） | 全部（含附件清单） | 拒绝（403） | 拒绝（403） |
+| `GET /api/v4/jobs/{job_id}/attachments/{index}` | 拒绝（401） | 拒绝（403） | 允许 | 拒绝（403） | 拒绝（403） |
+| `POST /api/v4/history/delete`、`GET/PUT /api/v4/settings`、HLR 样式写操作 | 拒绝（401） | 拒绝（403） | 允许（直接生效，不走审批） | 拒绝（403） | 拒绝（403） |
+| `/api/v4/admin/users*` | 拒绝（401） | 拒绝（403） | 允许（写操作提交待审批工单） | 拒绝（403） | 拒绝（403） |
+| `/api/v4/admin/roles`、`/api/v4/admin/orgs*`、`/api/v4/admin/change-requests*` | 拒绝（401） | 拒绝（403） | 允许（组织写操作提交待审批工单） | 拒绝（403） | 拒绝（403） |
+| `/api/v4/approvals*` | 拒绝（401） | 拒绝（403） | 拒绝（403） | 允许 | 拒绝（403） |
+| `/api/v4/authorizer/audit-logs*` | 拒绝（401） | 拒绝（403） | 拒绝（403） | 允许（服务端固定只返回审计管理员的日志） | 允许（等价于审计中心查询） |
+| `/api/v4/audit/logs*`、`/audit/meta`、`/audit/overview`、`/audit/system*` | 拒绝（401） | 拒绝（403） | 拒绝（403） | 拒绝（403） | 允许 |
 
 约定：
 
 - **任务归属**：`owner_id`（`str(User._id)`）是权限判断键；`owner_username` 仅用于展示。任务不存在、无归属或归属不是当前用户时统一返回 **404**，不区分“不存在”与“无权访问”。
 - **未归属任务**：升级前已存在的任务目录、CLI 任务与 manifest 损坏的目录只对系统管理员可见、可下载、可删除。
-- **系统管理员**：可访问全部账号的任务与历史，包括无归属任务；不能访问审计中心。
+- **系统管理员**：可访问全部账号的任务与历史，包括无归属任务；不能访问审计中心；不能审批，也不能直接执行三员范围内的账号 / 组织写操作。
+- **授权管理员**：严格独立账号，不能使用业务功能或管理系统；只能审批工单、查看审计管理员的登录 / 操作日志。
 - **审计管理员**：可查看全部登录日志、操作日志与系统运行状态；不能调用任何业务接口，也不能查看账号列表。
+- **审批范围**：账号管理与组织机构的所有写操作均需授权管理员审批后生效；模型设置、HLR 样式写入与历史结果删除仍为系统管理员直接操作（保留审计），不在本次三员审批范围内。
 - **审计日志查询**：只读接口，不记录查询行为本身；审计日志无删除接口，默认永久保留。
 - **MongoDB 不可用**：受保护接口返回 **503** `{"detail": "database unavailable"}`；`GET /health` 同样返回 503。
 
@@ -1115,7 +1127,7 @@ username=<用户名>&password=<密码>
 
 - 成功 → **204**，响应 `Set-Cookie` 下发登录 Cookie；
 - 用户名不存在或密码错误 → **400** `{"detail": "LOGIN_BAD_CREDENTIALS"}`；
-- 密码正确但账号被禁用 → **400** `{"detail": "LOGIN_USER_NOT_ACTIVE"}`，前端提示“账号已被禁用，请联系管理员”；
+- 密码正确但账号被禁用或被软删除 → **400** `{"detail": "LOGIN_USER_NOT_ACTIVE"}`；具体原因只写入服务端审计日志；
 - MongoDB 不可用 → **503** `{"detail": "database unavailable"}`；
 - 本接口不要求登录。
 
@@ -1149,40 +1161,85 @@ GET /api/v4/auth/me
   "id": "<user _id>",
   "username": "zhangsan",
   "is_admin": false,
+  "is_authorizer": false,
+  "is_auditor": false,
   "role": "user",
   "role_label": "业务用户",
-  "is_auditor": false
+  "security_level": "public",
+  "security_level_label": "公开"
 }
 ```
 
-- `role` ∈ `user` / `admin` / `auditor`；`role_label` 为对应中文标签；
-- `is_admin` 仅在 `role=admin` 时为 `true`；`is_auditor` 仅在 `role=auditor` 时为 `true`；
+- `role` ∈ `user` / `admin` / `authorizer` / `auditor`；`role_label` 为对应中文标签；
+- `is_admin` / `is_authorizer` / `is_auditor` 分别仅在对应角色时为 `true`；
+- `security_level` ∈ `public`（公开） / `commercial_secret`（普通商密）；
 - `username` 对应存储中的小写用户名；接口不暴露 `email`、密码哈希等内部字段；
 - 登录标识只支持用户名（大小写不敏感），不支持邮箱登录；
-- 账号被禁用后，下一次请求即被拒绝（401），不依赖 JWT 过期；
+- 账号被禁用或被软删除后，下一次请求即被拒绝（401），不依赖 JWT 过期；
 - 本阶段不提供刷新 Token；JWT 过期后需重新登录；
-- 管理员重置密码或禁用账号后，该账号所有已签发的 Cookie 在下一次请求时立即 401（Token 版本号校验），无需等待 8 小时过期；
+- 审批通过的密码重置 / 锁定会递增 `token_version`，该账号所有已签发的 Cookie 在下一次请求时立即 401，无需等待 8 小时过期；
 - 重新启用账号不会恢复旧 Cookie，用户必须重新登录。
 
-### 17.3 管理员账号管理
+### 17.3 内置角色（固定，不可配置）
 
-以下接口仅系统管理员可用；业务用户与审计管理员 → **403**，未登录 → **401**。
+| 角色 | 中文 | 可访问范围 |
+| --- | --- | --- |
+| `user` | 业务用户 | 正确性 / 完整性分析、本人历史结果 |
+| `admin` | 系统管理员 | 业务功能、账号管理、组织机构、模型设置；三员范围内的写操作需授权管理员审批 |
+| `authorizer` | 授权管理员 | 授权审批、审计管理员日志（只读）；不能使用业务功能或管理系统 |
+| `auditor` | 审计管理员 | 审计中心（登录日志、操作日志、系统运行） |
 
 ```text
-GET /api/v4/admin/users
+GET /api/v4/admin/roles
 ```
 
-按 `created_at` 升序返回全部账号（数组）。列表项字段：
+仅系统管理员可访问；返回四个内置角色的只读说明：
+
+```json
+{
+  "roles": [
+    {
+      "value": "user",
+      "label": "业务用户",
+      "description": "使用正确性 / 完整性分析，查看与下载本人任务与历史结果。",
+      "permissions": "正确性分析、完整性分析、历史结果（本人）"
+    }
+  ]
+}
+```
+
+角色为**系统内置**：不提供运行期新增、删除、修改，也不提供角色-权限、菜单权限配置。三员分立要求由四个固定角色与接口依赖保证。
+
+### 17.4 账号管理（所有写操作提交审批）
+
+以下接口仅系统管理员可用；业务用户、授权管理员与审计管理员 → **403**，未登录 → **401**。写操作不直接落库，而是创建待审批工单；审批通过后才生效（见 17.6）。
+
+```text
+GET /api/v4/admin/users?include_deleted=false&role=admin&org_id=<org_id>
+```
+
+- 按 `created_at` 升序返回账号数组；`include_deleted=true` 时包含已软删除账号（供查看保留信息）；
+- `role` 可选，取值同 17.3；`org_id` 可选，按所属组织过滤；
+- 列表项字段：
 
 ```json
 {
   "id": "<user _id>",
   "username": "zhangsan",
+  "display_name": "张三",
   "is_active": true,
   "is_superuser": false,
   "role": "user",
   "role_label": "业务用户",
+  "is_authorizer": false,
   "is_auditor": false,
+  "security_level": "public",
+  "security_level_label": "公开",
+  "org_id": "<org _id> | null",
+  "org_name": "研发部 | null",
+  "is_deleted": false,
+  "deleted_at": null,
+  "deleted_reason": null,
   "created_at": "ISO-8601"
 }
 ```
@@ -1191,40 +1248,210 @@ GET /api/v4/admin/users
 POST /api/v4/admin/users
 Content-Type: application/json
 
-{ "username": "zhangsan", "password": "<至少 8 位>", "role": "user" }
+{
+  "username": "zhangsan",
+  "password": "<至少 8 位>",
+  "role": "user",
+  "display_name": "张三",
+  "security_level": "public",
+  "org_id": "<org _id> | null"
+}
 ```
 
-- 成功 → **201** + 账号项（结构同上）；
-- `role` ∈ `user` / `admin` / `auditor`，省略时默认 `user`；创建审计管理员时传 `"role": "auditor"`；
-- 兼容旧前端：只传 `is_admin: true` 等价于 `role: "admin"`；同时传 `role` 与 `is_admin` 且含义冲突 → 422；
-- `username` 1–64 字符且不含空白，密码 8–128 字符；
-- 用户名重复（忽略大小写）→ **409**；
-- 用户名统一转小写存储；创建后不可修改。
+- 成功 → **202** + 工单（结构见 17.6），账号在审批通过前不会创建；
+- `role` ∈ `user` / `admin` / `authorizer` / `auditor`，省略时默认 `user`；
+- 兼容旧前端：只传 `is_admin: true` 等价于 `role: "admin"`；冲突 → 422；
+- `username` 1–64 字符且不含空白，密码 8–128 字符；用户名统一转小写；
+- 用户名重复（忽略大小写，**包含已删除账号**）→ **409**；
+- 密码只以哈希形式写入工单，接口响应与审批详情均脱敏。
 
 ```text
 PATCH /api/v4/admin/users/{user_id}
 Content-Type: application/json
 
-{ "password": "<新密码，可选>", "is_active": false, "role": "auditor" }
+{ "password": "<新密码>" } | { "is_active": false } | { "role": "auditor" } |
+{ "security_level": "commercial_secret" } | { "display_name": "张三", "org_id": null }
 ```
 
-- 三个字段均可选，只提交需要变更的字段；成功 → **200** + 账号项；
-- `role` 修改后即时生效，`is_superuser` 同步为 `role == "admin"`；
-- 兼容旧前端：`is_superuser: true` 等价于 `role: "admin"`；`is_superuser: false` 会把系统管理员降为业务用户，审计管理员保持 `auditor`；
-- 重置密码不需要旧密码；
-- 重置密码、或 `is_active` 由 true 改为 false 时，该账号所有已登录会话立即失效（下一次请求 401）；重新启用后旧会话仍无效，必须重新登录；
-- 用户不存在或 `user_id` 非法 → **404**；
-- 禁用 / 降级最后一个活跃管理员 → **409**（系统必须始终保留至少一个活跃管理员）；
-- 本阶段**不提供删除账号接口**，只支持禁用；禁用后保留其历史任务归属。
+- **每次只能提交一类变更**（密码 / 启用状态 / 角色 / 密级 / 资料）；混合提交 → **422**；
+- 成功 → **202** + 工单；目标账号在审批通过前不变；
+- 角色修改生效时同步 `is_superuser = (role == "admin")`；
+- 兼容旧前端：`is_superuser: true` 等价于 `role: "admin"`；`is_superuser: false` 时审计 / 授权管理员保持原角色，其余降为业务用户；
+- 重置密码不需要旧密码；生效时递增 `token_version`，旧会话立即失效；
+- 锁定（`is_active: false`）生效时同样递增 `token_version`；
+- 用户不存在、`user_id` 非法或已删除 → **404**；
+- 锁定 / 降级 / 删除最后一个活跃管理员或授权管理员 → **409**；
+- 密码重置**不可撤销**；角色、密级、资料、锁定 / 解锁、删除均可撤销。
 
-初始管理员：
+```text
+DELETE /api/v4/admin/users/{user_id}
+Content-Type: application/json
 
-- 首次启动且用户集合为空时，从 `ICD_ADMIN_USERNAME` / `ICD_ADMIN_PASSWORD` 创建初始管理员；
-- 未配置这两个变量且用户集合为空 → 后端启动失败并打印明确日志；不存在默认密码；
-- 用户集合非空时忽略初始化变量，不会重置已有账号；
+{ "reason": "离职" }
+```
+
+- 成功 → **202** + 工单；审批通过后执行**软删除**；
+- 删除后账号保留在库中（`deleted_at` / `deleted_by` / `deleted_reason`），默认列表隐藏，管理员可用 `include_deleted=true` 查看；
+- 删除后禁止登录，已有会话在下一次请求时 401；
+- **用户名不可复用**：软删除账号仍占用唯一索引；
+- 不能删除当前登录账号；最后一个活跃管理员 / 授权管理员不可删除；
+- 删除可通过撤销申请恢复。
+
+### 17.5 组织机构管理（写操作提交审批）
+
+以下接口仅系统管理员可用。组织树支持多级父子关系；写操作提交工单，审批通过后生效。
+
+```text
+GET /api/v4/admin/orgs?include_deleted=false
+```
+
+返回树形结构：
+
+```json
+{
+  "items": [
+    {
+      "id": "<org _id>",
+      "name": "研发部",
+      "code": "RD",
+      "parent_id": null,
+      "sort_order": 0,
+      "description": null,
+      "member_count": 3,
+      "is_deleted": false,
+      "deleted_at": null,
+      "deleted_reason": null,
+      "children": []
+    }
+  ],
+  "total": 1
+}
+```
+
+```text
+GET /api/v4/admin/orgs/{org_id}?include_deleted=true
+```
+
+返回单个组织的扁平信息（含 `member_count`）；不存在 → **404**。
+
+```text
+POST /api/v4/admin/orgs
+{ "name": "研发部", "code": "RD", "parent_id": null, "sort_order": 0, "description": "..." }
+
+PATCH /api/v4/admin/orgs/{org_id}
+{ "name": "研发部", "parent_id": "<org _id> | null" }
+
+DELETE /api/v4/admin/orgs/{org_id}
+{ "reason": "撤销部门" }
+```
+
+- 三个写接口成功均返回 **202** + 工单；
+- 同一上级组织下不允许重名；`code` 填写时全局唯一；
+- 不能把组织移动到自身或其子孙节点下（409）；
+- 存在未删除的子组织或未删除成员时不能删除（409），需先迁移；
+- 删除为软删除，信息保留；可通过撤销申请恢复；
+- 用户归属为单组织（`User.org_id`），可为空；存量用户暂不归属。
+
+### 17.6 授权审批
+
+管理员提交的工单由授权管理员审批；审批通过后立即执行。工单保留提交、审批、执行、撤销全链路信息。
+
+```text
+POST /api/v4/admin/change-requests
+Content-Type: application/json
+
+{ "op_type": "user_lock", "target_id": "<user _id>", "payload": {} }
+```
+
+- 统一提交入口；具体字段由操作注册表校验；成功 → **202** + 工单；
+- 前端通常走账号 / 组织专用接口（`/admin/users*`、`/admin/orgs*`），本接口用于测试或后续扩展操作类型。
+
+```text
+GET /api/v4/admin/change-requests?status=pending&page=1&page_size=20
+```
+
+系统管理员查看**自己**提交的工单；`status` ∈ `pending` / `applied` / `rejected` / `cancelled` / `failed` / `revoked`，省略为全部。
+
+```text
+GET /api/v4/admin/change-requests/{request_id}
+POST /api/v4/admin/change-requests/{request_id}/cancel
+POST /api/v4/admin/change-requests/{request_id}/revoke
+```
+
+- `cancel`：仅待审批工单可撤回；非本人 → **403**；
+- `revoke`：仅已生效且可撤销的工单可发起撤销申请；请求体 `{ "reason": "..." }`；成功 → **202**，仍需授权管理员审批。
+
+```text
+GET /api/v4/approvals?status=pending&page=1&page_size=20
+GET /api/v4/approvals/{request_id}
+POST /api/v4/approvals/{request_id}/approve
+POST /api/v4/approvals/{request_id}/reject
+```
+
+- `approve` 请求体可选 `{ "comment": "..." }`；通过后立即执行；
+- `reject` 请求体 `{ "comment": "..." }`，意见必填；
+- 申请人不能审批自己的申请 → **403**；工单不是待审批状态 → **409**；
+- 执行失败（如目标在审批期间被改动）不会回滚工单，而是把工单标记为 `failed` 并在 `apply_error` 中写明原因，HTTP 仍返回 **200**；
+- 同一目标同一操作存在待审批工单时，重复提交 → **409**。
+
+工单响应：
+
+```json
+{
+  "id": "<change_request _id>",
+  "op_type": "user_lock",
+  "op_label": "锁定账号",
+  "target_type": "user",
+  "target_id": "<user _id>",
+  "target_label": "zhangsan",
+  "summary": "锁定账号「zhangsan」",
+  "payload": {},
+  "before": { "is_active": true },
+  "status": "pending",
+  "status_label": "待审批",
+  "requested_by_id": "<admin _id>",
+  "requested_username": "admin",
+  "requested_at": "ISO-8601",
+  "reviewed_by_username": null,
+  "reviewed_at": null,
+  "review_comment": null,
+  "applied_at": null,
+  "apply_error": null,
+  "result": {},
+  "revertible": true,
+  "can_cancel": true,
+  "can_revoke": false,
+  "revoke_of": null,
+  "revoke_reason": null,
+  "revoked_at": null,
+  "revoked_by_username": null
+}
+```
+
+- `payload` / `before` / `result` 中的密码类字段统一返回「已设置（加密存储）」，不返回明文或哈希；
+- `can_cancel` / `can_revoke` 是后端计算的可操作标志；
+- 撤销工单 `op_type=revoke`，`revoke_of` 指向原工单；撤销生效后原工单状态变为 `revoked`。
+
+```text
+GET /api/v4/authorizer/audit-logs
+GET /api/v4/authorizer/audit-logs/{log_id}
+GET /api/v4/authorizer/audit-logs/meta
+```
+
+- 仅授权管理员可访问；服务端**强制**按 `actor_role=auditor` 过滤，客户端不能改写；
+- 查询参数与审计中心 `GET /audit/logs` 一致（时间、类别、模块、动作、结果、账号、IP、关键词、分页）；
+- 只读，不写审计日志。
+
+### 17.7 初始账号与冷启动
+
+- **初始管理员**：首次启动且用户集合为空时，从 `ICD_ADMIN_USERNAME` / `ICD_ADMIN_PASSWORD` 创建；未配置且集合为空 → 启动失败；
+- **初始授权管理员**：启动时若不存在活跃授权管理员，从 `ICD_AUTHORIZER_USERNAME` / `ICD_AUTHORIZER_PASSWORD` 创建；未配置只打印告警，不阻断启动（管理写操作会停在待审批）；
+- 对已有部署升级同样生效，用于打破「管理员提交申请需要授权管理员审批」的冷启动循环；
+- 系统必须始终保留至少一个活跃管理员与一个活跃授权管理员；锁定 / 降级 / 删除最后一个 → **409**；
+- 未配置初始授权管理员且没有其他授权管理员时，管理员无法完成任何需要审批的写操作；
 - 唯一管理员忘记密码时，按部署说明中的 `mongosh` 命令手工恢复。
 
-### 17.4 文档端点与静态兜底
+### 17.8 文档端点与静态兜底
 
 - `ICD_DOCS_ENABLED` 控制 `/docs`、`/redoc`、`/openapi.json`：开发默认开启；取值 `0` / `false` / `no` 时关闭。服务器编排设置 `ICD_DOCS_ENABLED=0`。
 - `/api/*` 未匹配路由返回 JSON 404，不回落为前端 `index.html`。
@@ -1275,7 +1502,7 @@ Celery 模式下正向完整性分析未接入 Worker：`POST /completeness-anal
 
 ## 19. 审计中心接口（审计管理员）
 
-以下接口仅审计管理员（`role=auditor`）可用；系统管理员、业务用户 → **403**，未登录 → **401**。设计背景见 `docs/decisions/ADR-010-审计管理员与审计日志.md`。
+以下接口仅审计管理员（`role=auditor`）可用；系统管理员、授权管理员、业务用户 → **403**，未登录 → **401**。授权管理员另有一组只读接口 `/api/v4/authorizer/audit-logs*`（见 17.6），仅能查看审计管理员自身的日志。设计背景见 `docs/decisions/ADR-010-审计管理员与审计日志.md`。
 
 审计日志写入 MongoDB `audit_logs` 集合，**永久保留、不提供删除接口**；查询接口本身不写审计日志（否则每看一次日志就多一条日志）。日志在落库时已把模块、动作、角色、结果等英文代码翻译成中文标签，前端直接展示。
 
@@ -1291,11 +1518,11 @@ GET /api/v4/audit/logs
 | --- | --- |
 | `start`、`end` | ISO-8601 时间范围；省略时默认最近 7 天 |
 | `category` | `login`（登录日志） / `operation`（操作日志） |
-| `module` | 操作模块（`auth` / `users` / `jobs` / `outputs` / `history` / `settings` / `hlr`） |
-| `action` | 操作动作（如 `task_create`、`history_delete`），词表见 `/audit/meta` |
+| `module` | 操作模块（`auth` / `users` / `orgs` / `approval` / `jobs` / `outputs` / `history` / `settings` / `hlr`） |
+| `action` | 操作动作（如 `task_create`、`history_delete`、`change_request_approve`），词表见 `/audit/meta` |
 | `result` | `success` / `failure` |
 | `actor` | 操作人账号，模糊匹配（忽略大小写） |
-| `role` | 操作人角色：`user` / `admin` / `auditor` / `anonymous` / `system` |
+| `role` | 操作人角色：`user` / `admin` / `authorizer` / `auditor` / `anonymous` / `system` |
 | `ip` | IP 地址，模糊匹配 |
 | `keyword` | 关键词，对日志所有可见内容做全文匹配 |
 | `page`、`page_size` | 服务端分页，默认 1 / 20，`page_size` 上限 100 |

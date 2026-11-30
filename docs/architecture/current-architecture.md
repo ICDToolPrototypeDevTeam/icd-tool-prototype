@@ -59,7 +59,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 8. 展示任务处理状态（六步进度）；
 9. 展示处理结果摘要（统计卡片 + 星级分布）；
 10. 提供输出文档预览与下载入口；管理员在任务 / 历史列表可看到“所属账号”列；
-11. 提供管理员用户管理页（创建账号、重置密码、禁用 / 启用、选择三值角色）；
+11. 提供管理员用户管理与组织机构页：提交新建 / 资料 / 密码 / 锁定 / 解锁 / 角色 / 密级 / 删除 / 组织变更申请，查看"我的申请"并可撤回或发起撤销；提供授权审批页（待审批 / 历史 / 字段级差异 / 通过 / 驳回）；角色为系统内置，页面只提供只读角色说明；
 12. 提供管理员模型设置页面，运行时修改三个模型名称与思考模式开关（无需重启服务）；非系统管理员隐藏该入口；
 13. 提供审计中心（`/audit`）：概览、登录日志、操作日志、系统运行状态四个标签页；日志支持按时间、结果、角色、模块、操作类型、账号、IP、关键词筛选与服务端分页，详情抽屉展示业务明细；系统运行页用纯 SVG / CSS 图表展示容器资源、任务进程与告警，5 秒轮询且在页面隐藏时暂停。
 
@@ -79,7 +79,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 后端主要职责包括：
 
 1. 接收前端上传的输入文件；
-2. 提供登录 / 登出 / 当前用户接口，系统管理员创建账号、重置密码、禁用 / 启用账号、修改三值角色（MongoDB 账号库）；
+2. 提供登录 / 登出 / 当前用户接口与四角色权限；系统管理员的账号与组织机构写操作创建审批工单，授权管理员审批后执行（MongoDB 账号库、组织集合、工单集合）；
 3. 创建并维护本地分析任务，创建时写入当前登录用户的归属；
 4. 解析 HLR Word 文件与 EoICD PubSub Excel；
 5. 用 DeepSeek 对每条 HLR 做 AI 标注；
@@ -97,8 +97,10 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | 模块             | 职责                            |
 | -------------- | ----------------------------- |
 | `main.py`      | FastAPI 应用入口：CORS + `/api/v4` 路由装载；lifespan 初始化 MongoDB / Beanie 并播种初始管理员、执行 Celery 自检、启动扫描与失联巡检；SPA 静态兜底限定在静态目录内（`unquote` + `resolve` + `relative_to`，拒绝 `..`）；`ICD_DOCS_ENABLED` 控制 `/docs` / `/redoc` / `/openapi.json` |
-| `auth/`        | 认证与账号模块：`config.py`（认证 env 读取与校验）、`db.py`（Motor + Beanie 初始化 / ping，`document_models` 含 User 与 AuditLog）、`models.py`（User 文档，`role` 三值与 `token_version`）、`roles.py`（角色常量、中文标签与 `effective_role` 兼容回退）、`schemas.py`（请求 / 响应模型，`role` 与旧字段兼容）、`manager.py`（用户名小写化、密码哈希、重复创建保护、角色与 `is_superuser` 同步）、`backend.py`（VersionedJWTStrategy + CookieTransport + FastAPIUsers）、`seed.py`（初始管理员播种 + 历史账号角色回填）、`deps.py`（`current_user` / `current_admin` / `current_auditor` / `require_business_access`）、`router.py`（`/auth/*`、`/admin/users*`，登录与账号变更写审计日志；重置密码 / 禁用递增 `token_version`）、`access.py`（任务归属统一访问校验） |
-| `audit/`       | 审计模块（ADR-010）：`catalog.py`（模块 / 动作 / 角色 / 结果中文词表、User-Agent 解析、检索文本拼接）、`models.py`（`audit_logs` 集合与索引）、`writer.py`（异步批量写入器，有界队列 + fail-open）、`schemas.py`（审计接口响应模型）、`service.py`（事件构造、查询、概览、词表）、`system.py`（容器级资源、任务进程、队列、依赖与健康判定）、`router.py`（`/audit/*`，仅审计管理员） |
+| `auth/`        | 认证与账号模块：`config.py`（认证 env 读取与校验，含 `ICD_AUTHORIZER_*`）、`db.py`（Motor + Beanie 初始化 / ping，`document_models` 含 User / AuditLog / Organization / ChangeRequest）、`models.py`（User 文档，`role` 四值、`security_level`、`org_id`、软删除字段与 `version` 乐观锁、`token_version`）、`roles.py`（角色常量、中文标签、只读角色说明与 `effective_role` 兼容回退）、`security_levels.py`（公开 / 普通商密）、`schemas.py`（请求 / 响应模型，`role` / 密级 / 组织 / 旧字段兼容）、`manager.py`（用户名小写化、密码哈希、重复创建保护、角色与 `is_superuser` 同步）、`change_ops.py`（8 类用户变更操作：校验 / 摘要 / 快照 / 执行 / 回滚，并注册到审批表）、`backend.py`（VersionedJWTStrategy + CookieTransport + FastAPIUsers）、`seed.py`（初始管理员 / 授权管理员播种 + 历史账号角色回填）、`deps.py`（`current_user` / `current_admin` / `current_authorizer` / `current_auditor` / `require_business_access`，软删除账号统一 401）、`router.py`（`/auth/*`、`/admin/users*`、`/admin/roles`；写操作提交审批，登录与审批结果写审计日志）、`access.py`（任务归属统一访问校验） |
+| `approval/`    | 授权审批模块（ADR-011）：`models.py`（`change_requests` 集合、状态常量与索引）、`schemas.py`（工单请求 / 响应与密码脱敏）、`registry.py`（操作注册表：校验 / 执行 / 回滚 / 版本号）、`service.py`（提交、审批、驳回、撤回、撤销、查询；四眼原则、待审批去重、乐观锁、全链路审计）、`router.py`（`/admin/change-requests*` 与 `/approvals*`） |
+| `orgs/`        | 组织机构模块（ADR-011）：`models.py`（`organizations` 集合，树形 + 软删除 + `version`）、`schemas.py`（组织树 / 请求模型）、`service.py`（树构建、成员计数、组织查询）、`change_ops.py`（新建 / 修改 / 删除的组织操作，含重名、环、成员与子组织校验，注册到审批表）、`router.py`（`/admin/orgs*`，写操作提交工单） |
+| `audit/`       | 审计模块（ADR-010）：`catalog.py`（模块 / 动作 / 角色 / 结果中文词表、User-Agent 解析、检索文本拼接）、`models.py`（`audit_logs` 集合与索引）、`writer.py`（异步批量写入器，有界队列 + fail-open）、`schemas.py`（审计接口响应模型）、`service.py`（事件构造、查询、概览、词表）、`system.py`（容器级资源、任务进程、队列、依赖与健康判定）、`router.py`（`/audit/*` 仅审计管理员；`/authorizer/audit-logs*` 授权管理员只读、服务端固定过滤审计管理员日志） |
 | `job_manager.py` | 任务状态管理（`JobStatus` / `Job` / `JobManager`）；持有任务累计 token（`total_tokens`）与 manifest 持久化；任务归属字段 `owner_id` / `owner_username` 随 Job 与 `job.json` 持久化。Celery 模式下 manifest（`job.json`）是唯一权威状态，`get_job` / `list_jobs` 每次回读并叠加控制面快照；启动扫描按「pending 存活 / 心跳新鲜存活 / 心跳过期按意图收尾 / Redis 不可达不判断」恢复 |
 | `token_usage.py` | 反向 LLM token 采集：解析 OpenAI 兼容 `usage` 的三种形状，并从线程绑定的 Job 累加（只 import `job_log`，不 import `job_manager`，避免循环依赖） |
 | `job_log.py`   | 任务日志缓冲、stdout/stderr Tee、线程归属与 job.log 落盘；Celery 模式下 API 进程按字节偏移从 `job.log` 增量同步 Worker 日志（只消费完整行，二进制追加避免 CRLF 字节错位）；不依赖任何 `app.*` 业务模块 |
@@ -129,48 +131,83 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 
 **HLR 表格样式与 controller profile 的分工**：自定义样式只覆盖解析器的 `field_map`（行标签映射）与 `requirement_scan`（需求表识别与 `id_pattern` 校验）；controller profile 继续负责匹配关键词、追溯表配置、AI 标注示例与 preprocess hook —— `build_profile_with_schema` 只替换 `hlr_parser` 配置，profile 的其余配置原样保留。内置模板由各 profile 的 `config.yaml` 派生，未修改的模板按该控制器的原生解析路径执行（native），因此默认行为与样式能力引入前一致。下游管线只消费 `requirement_id` + `content`（可选 `rationale`），样式变化不影响 Step 2 及之后的输入与产物结构。
 
-### 5.1 认证与账号隔离（阶段 A，ADR-007；角色三值与审计管理员见 ADR-010）
+### 5.1 认证、三员分权与授权审批（ADR-007 / ADR-010 / ADR-011）
 
-`backend/app/auth/` 是认证与账号管理的唯一入口，V4 路由不在 `main.py` 内直接实现鉴权逻辑：
+`backend/app/auth/` 是认证与账号管理的唯一入口，`app/approval/` 是审批状态机，`app/orgs/` 是组织机构；V4 路由不在 `main.py` 内直接实现鉴权逻辑，也不在路由里写审批规则。
 
 ```text
 backend/app/auth/
 ├── config.py    # MONGO_URL / MONGO_DB / AUTH_JWT_SECRET / AUTH_TOKEN_TTL_SECONDS /
-│                # AUTH_COOKIE_NAME / AUTH_COOKIE_SECURE / ICD_ADMIN_* / ICD_DOCS_ENABLED
-├── db.py        # AsyncIOMotorClient + init_beanie（User + AuditLog）+ ping_db；启动不可达即失败
-├── models.py    # User（集合 users；email 字段承载小写用户名；is_active / is_superuser / role / token_version）
-├── roles.py     # ROLE_USER / ROLE_ADMIN / ROLE_AUDITOR / ROLE_ANONYMOUS / ROLE_SYSTEM、
-│                # ROLE_LABELS、effective_role（role 为空时按 is_superuser 回退）、is_admin / is_auditor
-├── schemas.py   # UserCreateRequest（role，兼容 is_admin）/ UserUpdateRequest（role，兼容 is_superuser）/
-│                # UserRead（含 role / role_label / is_auditor）/ MeResponse
+│                # AUTH_COOKIE_NAME / AUTH_COOKIE_SECURE / ICD_ADMIN_* / ICD_AUTHORIZER_* / ICD_DOCS_ENABLED
+├── db.py        # AsyncIOMotorClient + init_beanie（User + AuditLog + Organization + ChangeRequest）+ ping_db
+├── models.py    # User（email 承载小写用户名；role / security_level / org_id / display_name /
+│                # deleted_at·deleted_by·deleted_reason（软删除）/ version（审批乐观锁）/ token_version）
+├── roles.py     # ROLE_USER / ROLE_ADMIN / ROLE_AUTHORIZER / ROLE_AUDITOR / ROLE_ANONYMOUS / ROLE_SYSTEM、
+│                # ROLE_LABELS / ROLE_DESCRIPTIONS / ROLE_PERMISSION_SUMMARY、effective_role、is_admin / is_authorizer / is_auditor
+├── security_levels.py  # 密级：public（公开）/ commercial_secret（普通商密）
+├── schemas.py   # UserCreateRequest / UserUpdateRequest / UserRead / MeResponse / RoleInfo（旧字段 is_admin / is_superuser 兼容）
 ├── manager.py   # UserManager：用户名小写化、密码哈希、重复创建与唯一索引竞态保护、角色与 is_superuser 同步
+├── change_ops.py # 8 类用户变更操作（新建 / 资料 / 密码 / 锁定 / 解锁 / 角色 / 密级 / 删除）的校验、快照、执行、回滚，注册到审批表
 ├── backend.py   # VersionedJWTStrategy（Token 版本号校验）+ CookieTransport（HttpOnly / SameSite=Lax / Path=/）+ FastAPIUsers
-├── seed.py      # 用户集合为空时按 ICD_ADMIN_* 创建初始管理员；ensure_user_roles 回填 / 修正历史账号角色
-├── deps.py      # current_user / current_admin / current_auditor / require_business_access
-├── router.py    # /auth/login、/auth/logout、/auth/me、/admin/users*（登录 / 登出 / 账号变更写审计日志；重置密码 / 禁用递增 token_version）
+├── seed.py      # 初始管理员（用户集合为空时）与初始授权管理员（无活跃授权管理员时）播种；历史账号角色回填
+├── deps.py      # current_user / current_admin / current_authorizer / current_auditor / require_business_access
+├── router.py    # /auth/*、/admin/users*（写操作提交工单）、/admin/roles（只读角色说明）
 └── access.py    # get_job_owner / ensure_owner / require_job_access / is_valid_job_id
 ```
 
-角色与访问规则：
+```text
+backend/app/approval/
+├── models.py    # ChangeRequest（集合 change_requests；状态 pending / applied / rejected / cancelled / failed / revoked）
+├── schemas.py   # 工单响应、提交 / 审批 / 驳回 / 撤销请求；密码字段统一脱敏
+├── registry.py  # OperationSpec：validate / apply / revert / get_version；业务模块在此注册操作
+├── service.py   # 提交、通过、驳回、撤回、撤销、查询；四眼、去重、乐观锁、全链路审计
+└── router.py    # /admin/change-requests*（管理员）与 /approvals*（授权管理员）
+
+backend/app/orgs/
+├── models.py    # Organization（集合 organizations；parent_id 树形、软删除、version）
+├── schemas.py   # 组织树 / 详情 / 新建 / 修改 / 删除模型
+├── service.py   # 组织查询、树构建、成员计数
+├── change_ops.py # org_create / org_update / org_delete 的校验、执行、回滚，注册到审批表
+└── router.py    # /admin/orgs*（写操作提交工单）
+```
+
+角色与访问规则（四角色互斥，一个账号只持有一个）：
 
 | 角色 `role` | 中文标签 | 权限范围 |
 | --- | --- | --- |
 | `user`（默认） | 业务用户 | 业务页面与业务接口；任务按归属可见 |
-| `admin` | 系统管理员 | 业务全部权限 + `/admin/users*` + 全局设置 / HLR 样式管理；**不可进入审计中心**（前后端均 403） |
+| `admin` | 系统管理员 | 业务全部权限 + 账号管理 + 组织机构 + 全局设置 / HLR 样式管理；账号与组织写操作**提交审批**，不能审批；**不可进入审计中心**（前后端均 403） |
+| `authorizer` | 授权管理员 | **仅** `/auth/*`、`/health`、`/approvals*` 与 `/authorizer/audit-logs*`；业务与管理系统一律 403 |
 | `auditor` | 审计管理员 | **仅** `/auth/login`、`/auth/logout`、`/auth/me`、`/health` 与 `/audit/*`；业务接口统一 403 |
+
+审批闭环（ADR-011）：
+
+```text
+管理员提交申请 ──> pending ──授权员通过并执行──> applied ──撤销申请通过──> revoked
+                     ├──授权员驳回──> rejected
+                     ├──申请人撤回──> cancelled
+                     └──执行失败──> failed（apply_error 记录原因）
+```
+
+- 账号与组织的所有写操作不再直接落库；接口返回 **202** + 工单，授权管理员通过后由 `approval.service` 调用注册表执行；
+- 提交时保存目标快照与版本号，审批时二次校验；目标在审批期间被改动 → 工单 `failed`，不覆盖他人改动；
+- 同一目标同类操作存在待审批工单 → 409；申请人不能审批自己的申请；
+- 撤销需要授权管理员再次审批；密码重置不可撤销，其余用户 / 组织操作可回滚；
+- 审批、执行、撤销全链路写审计日志；授权管理员只能只读查看审计管理员自身的日志。
 
 `is_superuser` 保留为兼容字段，由 `role` 派生（`admin` → True，其余 → False）；`role` 为空的历史账号按 `is_superuser` 回退（`effective_role`），启动时 `ensure_user_roles()` 回填落库。
 
 关键边界：
 
-1. **Mongo 存账号与审计日志**：`mongo` 为 compose 独立服务（命名卷 `mongo_data`），后端容器通过服务名访问；服务器编排不映射宿主端口。任务与产物仍落 `backend/output/v4/{job_id}/`，设置与 HLR 样式仍落 `backend/output/*.json`。
+1. **Mongo 存账号、组织、工单与审计日志**：`mongo` 为 compose 独立服务（命名卷 `mongo_data`），后端容器通过服务名访问；服务器编排不映射宿主端口。任务与产物仍落 `backend/output/v4/{job_id}/`，设置与 HLR 样式仍落 `backend/output/*.json`。
 2. **任务归属**：`Job` 与 `job.json` 增加 `owner_id`（`str(User.id)`，权限键）与 `owner_username`（冗余展示）。创建任务时写入当前登录用户；续跑沿用原归属；CLI 与旧 manifest 无归属 → 仅管理员可见。
 3. **统一访问校验**：所有按 `job_id` 的任务接口（内存 / 磁盘）统一走 `app/auth/access.py` 的 `require_job_access()` / `ensure_owner()`；内存任务先查 `Job.owner_id`，磁盘任务读 manifest，归属不匹配或任务不存在统一 404，管理员放行全部；任务 / 历史列表按 `owner_id` 过滤。`outputs.py` 先校验归属再判断文件存在性，避免通过 404/200 差异探测他人任务。普通用户访问管理员接口 → 403。
-4. **业务路由统一业务准入**：`api/v4/router.py` 用 `_business_only = [Depends(require_business_access)]` 统一挂到业务子路由（coverage、completeness、jobs、outputs、history、settings、hlr_schemas），审计管理员访问业务接口统一 403，不逐个路由重复判断。
-5. **历史与全局配置**：`GET /history` 按 manifest 的 `owner_id` 过滤（管理员全部）；`POST /history/delete`、`GET/PUT /settings`、HLR 样式新建 / 更新 / 删除限管理员；HLR 样式列表 / 扫描 / 试解析对登录用户开放。
-6. **失败语义**：未登录 401；Mongo 运行中失联 → 受保护接口 503 `{"detail": "database unavailable"}`；启动时 Mongo 不可达 → 启动失败并打印明确日志；登录失败返回 400（账号不存在 / 密码错误为 `LOGIN_BAD_CREDENTIALS`，密码正确但账号被禁用为 `LOGIN_USER_NOT_ACTIVE`；具体原因只写审计日志）。
+4. **业务路由统一业务准入**：`api/v4/router.py` 用 `_business_only = [Depends(require_business_access)]` 统一挂到业务子路由（coverage、completeness、jobs、outputs、history、settings、hlr_schemas），审计管理员与授权管理员访问业务接口统一 403，不逐个路由重复判断。
+5. **历史与全局配置**：`GET /history` 按 manifest 的 `owner_id` 过滤（管理员全部）；`POST /history/delete`、`GET/PUT /settings`、HLR 样式新建 / 更新 / 删除限管理员；HLR 样式列表 / 扫描 / 试解析对登录用户开放。这些操作**不纳入**本次三员审批范围，保留直接生效与审计。
+6. **失败语义**：未登录 401；已软删除账号即使持有效 Cookie 也 401；Mongo 运行中失联 → 受保护接口 503 `{"detail": "database unavailable"}`；启动时 Mongo 不可达 → 启动失败并打印明确日志；登录失败返回 400（账号不存在 / 密码错误为 `LOGIN_BAD_CREDENTIALS`，密码正确但账号被禁用或被删除为 `LOGIN_USER_NOT_ACTIVE`；具体原因只写审计日志）。
 7. **静态兜底加固**：SPA 兜底只返回解析后位于静态目录内的文件；含 `..`（含编码形式）或越界的请求返回 404，不回落 `index.html`（不做路径纠正）；`/api/*` 未匹配路由返回 JSON 404；`ICD_DOCS_ENABLED=0` 时 `/docs` / `/redoc` / `/openapi.json` 也不被兜底接住。
 8. **正向代码树未改**：`backend/forward/` 业务实现与产物生成方式不变，正向适配层只在 API 入口增加登录与归属校验；正反向仍互不 import 业务模块。
+9. **不提供运行期角色配置**：四个角色为系统内置；不提供角色 CRUD、角色-权限映射或菜单权限配置。系统管理员可通过 `/admin/roles` 查看只读角色说明。
 
 ### 5.2 审计与运行监控（ADR-010）
 
@@ -381,7 +418,7 @@ backend/output/v4/{job_id}/
 当前架构服务于本地演示原型，存在以下限制：
 
 1. 任务状态以任务目录内的 `job.json` 为准，不引入独立任务状态服务；MongoDB 用于账号库与审计日志，任务与分析产物不入库（阶段 B 后续设计）。
-2. 已实现三种角色（业务用户 / 系统管理员 / 审计管理员）与操作审计，但仍无自助注册、邮箱验证与找回密码；角色不可自定义、不可细粒度到具体操作级别。
+2. 已实现四种内置角色（业务用户 / 系统管理员 / 授权管理员 / 审计管理员）、账号 / 组织审批与操作审计，但仍无自助注册、邮箱验证与找回密码；角色不可自定义、不支持一人多角色，也不提供角色权限与菜单权限配置；密级仅记录展示，不参与访问控制。
 3. 暂不实现按账号的资源配额 / 多租户配额管理：Celery 提供的是全局 Worker 并发（默认 20），无按用户配额与公平调度。
 4. 暂不实现云端部署和容器编排平台（Kubernetes 等）的运维能力。
 5. 任务执行层已由 Celery + Redis 承担（ADR-008）：单队列 `icd.reverse`、固定 Worker 并发（默认 20）、FIFO，无多级优先级、无抢占；`job_scheduler.py` 仅保留为 inline 测试 / 回滚路径。

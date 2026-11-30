@@ -11,10 +11,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.v4 import completeness, coverage, history, hlr_schemas, jobs, outputs, settings
-from app.audit.router import router as audit_router
+from app.approval.router import router as approval_router
+from app.audit.router import authorizer_router, router as audit_router
 from app.auth.db import ping_db
 from app.auth.deps import require_business_access
 from app.auth.router import router as auth_router
+from app.orgs.router import router as orgs_router
 
 
 router = APIRouter()
@@ -34,6 +36,9 @@ async def v4_health():
 
 router.include_router(auth_router)
 router.include_router(audit_router)
+router.include_router(authorizer_router)
+router.include_router(approval_router)
+router.include_router(orgs_router)
 router.include_router(coverage.router, dependencies=_business_only)
 router.include_router(completeness.router, dependencies=_business_only)
 router.include_router(jobs.router, dependencies=_business_only)

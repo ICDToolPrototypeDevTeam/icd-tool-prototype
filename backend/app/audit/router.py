@@ -19,11 +19,18 @@ from app.audit.schemas import (
     AuditOverviewResponse,
     AuditSystemResponse,
 )
-from app.auth.deps import current_auditor
+from app.auth.deps import current_auditor, current_authorizer
 from app.auth.models import User
+from app.auth.roles import ROLE_AUDITOR
 
 
 router = APIRouter(prefix='/audit', tags=['审计中心'])
+
+# 授权管理员只读：仅能看到「审计管理员」自身的登录 / 操作日志。
+# 路径独立挂载，避免放宽审计中心其他接口的权限。
+authorizer_router = APIRouter(
+    prefix='/authorizer/audit-logs', tags=['授权审批-审计日志']
+)
 
 
 @router.get('/logs', response_model=AuditLogListResponse)
@@ -102,3 +109,59 @@ def get_system_history(
     _auditor: User = Depends(current_auditor),
 ) -> AuditHistoryResponse:
     return system.build_history(minutes)
+
+
+# ---------------------------------------------------------------- 授权管理员只读
+
+
+@authorizer_router.get('/meta', response_model=AuditMetaResponse)
+async def get_authorizer_meta(
+    _authorizer: User = Depends(current_authorizer),
+) -> AuditMetaResponse:
+    return service.meta()
+
+
+@authorizer_router.get('', response_model=AuditLogListResponse)
+async def list_authorizer_logs(
+    start: datetime | None = Query(None, description='开始时间（ISO 8601）'),
+    end: datetime | None = Query(None, description='结束时间（ISO 8601）'),
+    category: str | None = Query(None, description='日志类别：login / operation'),
+    module: str | None = Query(None, description='操作模块'),
+    action: str | None = Query(None, description='操作动作'),
+    result: str | None = Query(None, description='结果：success / failure'),
+    actor: str | None = Query(None, description='审计管理员账号（模糊匹配）'),
+    ip: str | None = Query(None, description='IP 地址（模糊匹配）'),
+    keyword: str | None = Query(None, description='关键词（全文匹配可见内容）'),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    _authorizer: User = Depends(current_authorizer),
+) -> AuditLogListResponse:
+    """审计管理员的登录与操作日志；角色固定过滤，不接受客户端覆盖。"""
+    return await service.query_logs(
+        start=start,
+        end=end,
+        category=category,
+        module=module,
+        action=action,
+        result=result,
+        actor=actor,
+        role=ROLE_AUDITOR,
+        ip=ip,
+        keyword=keyword,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@authorizer_router.get('/{log_id}', response_model=AuditLogDetail)
+async def get_authorizer_log(
+    log_id: str,
+    _authorizer: User = Depends(current_authorizer),
+) -> AuditLogDetail:
+    detail = await service.get_log(log_id)
+    if detail is None or detail.actor_role != ROLE_AUDITOR:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail='日志不存在',
+        )
+    return detail

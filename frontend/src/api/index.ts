@@ -21,6 +21,12 @@ import type {
   AdminUser,
   AdminUserCreatePayload,
   AdminUserUpdatePayload,
+  RoleInfo,
+  ChangeRequest,
+  ChangeRequestList,
+  OrgListResponse,
+  OrgRead,
+  OrgCreatePayload,
   AuditQuery,
   AuditLogListResponse,
   AuditLogDetail,
@@ -101,17 +107,31 @@ export async function getMeV4(): Promise<AuthUser | null> {
 
 // ========== 管理员用户管理 ==========
 
-/** 全部账号（仅管理员；按创建时间升序）。 */
-export async function listAdminUsersV4(): Promise<AdminUser[]> {
-  const res = await apiFetch(`${API_V4_BASE}/admin/users`)
+/** 账号列表（仅管理员；默认不含已删除账号）。 */
+export async function listAdminUsersV4(
+  filter: { includeDeleted?: boolean; role?: string; orgId?: string } = {},
+): Promise<AdminUser[]> {
+  const params = new URLSearchParams()
+  if (filter.includeDeleted) params.set('include_deleted', 'true')
+  if (filter.role) params.set('role', filter.role)
+  if (filter.orgId) params.set('org_id', filter.orgId)
+  const suffix = params.toString() ? `?${params.toString()}` : ''
+  const res = await apiFetch(`${API_V4_BASE}/admin/users${suffix}`)
   if (!res.ok) throw new ApiError(res.status, await res.text())
   return res.json()
 }
 
-/** 创建账号；用户名重复时后端返回 409（detail = 用户名已存在）。 */
+/** 内置角色只读说明。 */
+export async function listRoleInfosV4(): Promise<RoleInfo[]> {
+  const res = await apiFetch(`${API_V4_BASE}/admin/roles`)
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return (await res.json()).roles
+}
+
+/** 提交新建账号申请（202 + 工单）；用户名重复时返回 409。 */
 export async function createAdminUserV4(
   payload: AdminUserCreatePayload,
-): Promise<AdminUser> {
+): Promise<ChangeRequest> {
   const res = await apiFetch(`${API_V4_BASE}/admin/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -121,19 +141,234 @@ export async function createAdminUserV4(
   return res.json()
 }
 
-/**
- * 更新账号：重置密码、启用/禁用、设置/取消管理员。
- * 最后一个活跃管理员被禁用或降级时后端返回 409。
- */
+/** 提交单类账号变更申请（202 + 工单）。 */
 export async function updateAdminUserV4(
   id: string,
   payload: AdminUserUpdatePayload,
-): Promise<AdminUser> {
+): Promise<ChangeRequest> {
   const res = await apiFetch(`${API_V4_BASE}/admin/users/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   })
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 提交删除账号申请（软删除，信息保留）。 */
+export async function deleteAdminUserV4(
+  id: string,
+  reason: string,
+): Promise<ChangeRequest> {
+  const res = await apiFetch(`${API_V4_BASE}/admin/users/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  })
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+// ========== 授权审批 ==========
+
+export interface ChangeRequestQuery {
+  status?: string
+  page?: number
+  page_size?: number
+}
+
+function changeQueryString(query: ChangeRequestQuery): string {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null || value === '') continue
+    params.set(key, String(value))
+  }
+  const suffix = params.toString()
+  return suffix ? `?${suffix}` : ''
+}
+
+/** 我的申请（系统管理员）。 */
+export async function listMyChangeRequests(
+  query: ChangeRequestQuery = {},
+): Promise<ChangeRequestList> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/admin/change-requests${changeQueryString(query)}`,
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 撤回待审批申请。 */
+export async function cancelChangeRequest(id: string): Promise<ChangeRequest> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/admin/change-requests/${encodeURIComponent(id)}/cancel`,
+    { method: 'POST' },
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 对已生效操作发起撤销申请（仍需授权管理员审批）。 */
+export async function revokeChangeRequest(
+  id: string,
+  reason: string,
+): Promise<ChangeRequest> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/admin/change-requests/${encodeURIComponent(id)}/revoke`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    },
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 待审批 / 审批历史（授权管理员）。 */
+export async function listApprovals(
+  query: ChangeRequestQuery = {},
+): Promise<ChangeRequestList> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/approvals${changeQueryString(query)}`,
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 通过并执行。 */
+export async function approveRequest(
+  id: string,
+  comment = '',
+): Promise<ChangeRequest> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/approvals/${encodeURIComponent(id)}/approve`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ comment }),
+    },
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 驳回（意见必填）。 */
+export async function rejectRequest(
+  id: string,
+  comment: string,
+): Promise<ChangeRequest> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/approvals/${encodeURIComponent(id)}/reject`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ comment }),
+    },
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+// ========== 组织机构 ==========
+
+/** 组织树（仅管理员；默认不含已删除组织）。 */
+export async function listOrgTreeV4(
+  includeDeleted = false,
+): Promise<OrgListResponse> {
+  const suffix = includeDeleted ? '?include_deleted=true' : ''
+  const res = await apiFetch(`${API_V4_BASE}/admin/orgs${suffix}`)
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+export async function getOrgV4(
+  id: string,
+  includeDeleted = true,
+): Promise<OrgRead> {
+  const suffix = includeDeleted ? '?include_deleted=true' : ''
+  const res = await apiFetch(
+    `${API_V4_BASE}/admin/orgs/${encodeURIComponent(id)}${suffix}`,
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 提交新建组织申请。 */
+export async function createOrgV4(
+  payload: OrgCreatePayload,
+): Promise<ChangeRequest> {
+  const res = await apiFetch(`${API_V4_BASE}/admin/orgs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 提交修改组织申请；只传需要变更的字段。 */
+export async function updateOrgV4(
+  id: string,
+  payload: Record<string, unknown>,
+): Promise<ChangeRequest> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/admin/orgs/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 提交删除组织申请（软删除，信息保留）。 */
+export async function deleteOrgV4(
+  id: string,
+  reason: string,
+): Promise<ChangeRequest> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/admin/orgs/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    },
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+// ========== 授权管理员：审计管理员日志（只读） ==========
+
+function authorizerQueryString(query: AuditQuery): string {
+  return auditQueryString(query)
+}
+
+export async function getAuthorizerAuditLogs(
+  query: AuditQuery,
+): Promise<AuditLogListResponse> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/authorizer/audit-logs${authorizerQueryString(query)}`,
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+export async function getAuthorizerAuditLog(
+  id: string,
+): Promise<AuditLogDetail> {
+  const res = await apiFetch(
+    `${API_V4_BASE}/authorizer/audit-logs/${encodeURIComponent(id)}`,
+  )
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+export async function getAuthorizerAuditMeta(): Promise<AuditMeta> {
+  const res = await apiFetch(`${API_V4_BASE}/authorizer/audit-logs/meta`)
   if (!res.ok) throw new ApiError(res.status, await res.text())
   return res.json()
 }

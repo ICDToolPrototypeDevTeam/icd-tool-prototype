@@ -5,6 +5,7 @@ import {
   RequireAdmin,
   RequireAuditor,
   RequireAuth,
+  RequireAuthorizer,
   RequireBusiness,
 } from './components/RequireAuth'
 import { useV4Health } from './hooks/useV4Health'
@@ -17,6 +18,9 @@ import SettingsPage from './pages/SettingsPage'
 import LoginPage from './pages/LoginPage'
 import AdminUsersPage from './pages/AdminUsersPage'
 import AuditPage from './pages/AuditPage'
+import ApprovalPage from './pages/ApprovalPage'
+import AuthorizerAuditPage from './pages/AuthorizerAuditPage'
+import OrgManagementPage from './pages/OrgManagementPage'
 
 /** 受保护的页面外壳：顶栏、MOCK 提示、页脚与嵌套路由出口。 */
 function AppShell() {
@@ -26,6 +30,7 @@ function AppShell() {
   const navigate = useNavigate()
   const [loggingOut, setLoggingOut] = useState(false)
   const isAuditor = user?.is_auditor === true
+  const isAuthorizer = user?.is_authorizer === true
 
   const handleLogout = async () => {
     if (loggingOut) return
@@ -60,6 +65,25 @@ function AppShell() {
             >
               审计中心
             </NavLink>
+          ) : isAuthorizer ? (
+            <>
+              <NavLink
+                to="/approvals"
+                className={({ isActive }) =>
+                  `header__nav-link ${isActive ? 'header__nav-link--active' : ''}`
+                }
+              >
+                授权审批
+              </NavLink>
+              <NavLink
+                to="/authorizer/audit-logs"
+                className={({ isActive }) =>
+                  `header__nav-link ${isActive ? 'header__nav-link--active' : ''}`
+                }
+              >
+                审计管理员日志
+              </NavLink>
+            </>
           ) : (
             <>
               <NavLink
@@ -107,6 +131,16 @@ function AppShell() {
               )}
               {user?.is_admin && (
                 <NavLink
+                  to="/orgs"
+                  className={({ isActive }) =>
+                    `header__nav-link ${isActive ? 'header__nav-link--active' : ''}`
+                  }
+                >
+                  组织机构
+                </NavLink>
+              )}
+              {user?.is_admin && (
+                <NavLink
                   to="/admin/users"
                   className={({ isActive }) =>
                     `header__nav-link ${isActive ? 'header__nav-link--active' : ''}`
@@ -134,7 +168,7 @@ function AppShell() {
         </div>
 
         <div className="header__status">
-          {!isAuditor && (
+          {!isAuditor && !isAuthorizer && (
             <label
               className={`mock-switch ${mockMode ? 'mock-switch--on' : ''}`}
               title="MOCK 模式：模型调用返回模拟数据，用于验证流程本身"
@@ -152,7 +186,7 @@ function AppShell() {
         </div>
       </header>
 
-      {!isAuditor && mockMode && (
+      {!isAuditor && !isAuthorizer && mockMode && (
         <div className="mock-banner">
           MOCK 模式已开启：所有模型调用返回模拟数据，分析结果不可用于验收。正式分析前请关闭。
         </div>
@@ -241,11 +275,35 @@ export default function App() {
           }
         />
         <Route
+          path="/orgs"
+          element={
+            <RequireAdmin>
+              <OrgManagementPage />
+            </RequireAdmin>
+          }
+        />
+        <Route
           path="/audit"
           element={
             <RequireAuditor>
               <AuditPage />
             </RequireAuditor>
+          }
+        />
+        <Route
+          path="/approvals"
+          element={
+            <RequireAuthorizer>
+              <ApprovalPage />
+            </RequireAuthorizer>
+          }
+        />
+        <Route
+          path="/authorizer/audit-logs"
+          element={
+            <RequireAuthorizer>
+              <AuthorizerAuditPage />
+            </RequireAuthorizer>
           }
         />
         <Route path="*" element={<Navigate to="/" replace />} />
