@@ -6,12 +6,21 @@
 
 ### Added
 
+- **三员分立与授权审批（ADR-011）**：新增第四角色 `authorizer`（授权管理员），与业务用户 / 系统管理员 / 审计管理员互斥，严格独立账号（不能使用业务功能或管理系统）。系统管理员的账号与组织机构写操作不再直接落库，改为提交变更工单（**202** + 工单），由授权管理员审批通过后执行；工单支持查看、撤回、驳回、执行失败标记与撤销（撤销仍需审批）。实现四眼原则、同目标同操作待审批去重、基于 `User.version` 的审批乐观锁、最后一个活跃管理员 / 授权管理员保护、密码只存哈希且不可撤销。
+- **账号模型扩展**：用户新增 `display_name`（姓名）、`security_level`（公开 / 普通商密，本阶段只记录展示）、`org_id`（单组织归属）、软删除字段（`deleted_at` / `deleted_by` / `deleted_reason`，信息保留、用户名不可复用）与 `version`。新增删除账号能力（软删除，可撤销恢复）；`GET /admin/users` 支持 `include_deleted` / `role` / `org_id` 筛选。
+- **组织机构管理（ADR-011）**：新增 `organizations` 集合与 `backend/app/orgs/`，支持树形组织、软删除保留、重名 / 编码 / 环 / 成员与子组织删除校验；新建 / 修改 / 删除均提交审批工单。用户管理页支持组织归属与筛选。
+- **授权审批与审计日志页面**：前端新增"授权审批"页（待审批 / 已生效 / 已驳回 / 已撤销 / 执行失败 / 全部，字段级差异与通过 / 驳回操作）、"审计管理员日志"只读页（服务端固定过滤审计管理员日志）、"组织机构"页；用户管理页新增密级、组织、删除、我的申请与只读角色说明；登录后按角色分流。
+- **初始授权管理员**：新增 `ICD_AUTHORIZER_USERNAME` / `ICD_AUTHORIZER_PASSWORD`；启动时若不存在活跃授权管理员则播种（对已有部署升级同样生效），未配置只告警不阻断启动。
+- **审计词表**：新增 `approval` / `orgs` 模块与提交、撤回、审批通过、驳回、执行失败、撤销等动作；角色筛选新增"授权管理员"。
 - **LLM 调用总预算与 per-case 预算**：新增 `LLM_TOTAL_BUDGET`（默认 900s，覆盖传输重试与截断翻倍）、`LLM_CONNECT_TIMEOUT`（默认 5s）。新增 `degradation/budget.py` 的 `CaseBudget`：Step 4 每个 case 的 `wait_deadline` 只决定何时写 TIMEOUT 占位，`hard_deadline = min(wait + DEGRADATION_DRAIN_BUDGET, LLM_TOTAL_BUDGET)` 决定 worker 自停；drain 窗口与 worker 生命周期对齐。Step 5.5 复查同样使用 per-case budget（wait = hard，无 drain）。`run_parallel_ordered`、`_submit_with_gate`、共享 executor / 信号量均未改动。
 - **SSE 流式传输（默认关闭）**：新增 `llm/streaming.py` 与 `llm/deadline.py`，OpenAI 兼容传输支持非流式 / SSE；`LLM_STREAM` / `LLM_STREAM_PROVIDERS` / `LLM_STREAM_READ_TIMEOUT` 控制启用与块间读超时。流式成功时 `ChatResponse.streamed=True`；`stream_options` 被网关 400 拒绝时自动去参重试一次。默认 `LLM_STREAM=0`，需服务器探测确认增量流式后再启用。
 - **分类熔断与半开恢复**：`DegradationContext` 按错误类型计数——AUTH 立即熔断、NETWORK 连续 3 次、TIMEOUT 连续 5 次，BAD_OUTPUT / TRUNCATED / RATE_LIMITED 等软错误只统计不熔断；TTL 到期进入半开（预置阈值 -1），再次失败立即熔断，冷却按 2× 指数退避至 `DEGRADATION_MAX_UNHEALTHY_TTL`（默认 600s）。任务结果 `degradation` 新增 `provider_stats` 与 `drained_late_count`。
 
 ### Changed
 
+- **账号管理接口语义**：`POST/PATCH/DELETE /api/v4/admin/users*` 由直接生效改为提交审批工单；`PATCH` 每次只接受一类变更（密码 / 状态 / 角色 / 密级 / 资料），混合提交 422。其他管理员直接操作（模型设置、HLR 样式、历史删除）保持原行为。
+- **权限与准入**：业务接口同时拒绝授权管理员（403）；系统管理员不能调用审批接口；授权管理员只能访问审批与审计管理员日志只读接口。`/auth/me` 增加 `is_authorizer` 与密级字段；软删除账号即使持有效 Cookie 也 401。
+- **角色为系统内置**：四个角色不提供运行期增删改、角色权限配置与菜单权限配置；新增 `GET /api/v4/admin/roles` 只读角色说明。
 - **重试收口到传输层**：`chat_with_retry` 成为唯一重试入口，语义层不再叠加 HTTP 重试，只对无效 JSON 重试一次。408/429/NETWORK 可重试，TIMEOUT、BAD_OUTPUT、400/401/403/404/422 直接终止；`finish_reason=length` 时 `max_tokens` 翻倍（上限 16384），非流式同步放大 read timeout，流式保持块间读超时不变。
 - **流式读超时默认 60s → 120s**：qwen3.8-flash 长 prompt + thinking on 时首包可能超过 60s（历史探针曾出现 180s 无 SSE 数据），因此把 `LLM_STREAM_READ_TIMEOUT` 默认值上调到 120s，与非流式 `LLM_TIMEOUT` 对齐。响应头、首包与块间仍共用该值，没有拆分首包超时；仍受 `DEGRADATION_CASE_TIMEOUT` 与 `LLM_TOTAL_BUDGET` 封顶。
 - **错误类型透传**：`TIMEOUT / NETWORK / AUTH / RATE_LIMITED / BAD_OUTPUT / TRUNCATED / STREAM_ABORTED / STREAM_INTERRUPTED / UNKNOWN` 写入 judgment 的 `error_type`，熔断与统计按类型区分，避免慢模型 3 次超时即熔断 300s。
@@ -24,6 +33,10 @@
 - **流式读超时配置未生效**：`LLM_STREAM_READ_TIMEOUT` 此前只被读取、无消费点，流式实际使用 `LLM_TIMEOUT`（默认 120s）作为块间读超时。现在 `chat_with_retry` 的流式分支使用 `LLM_STREAM_READ_TIMEOUT`（当时默认 60s，后上调至 120s，见 Changed），非流式继续使用 `LLM_TIMEOUT`；流式截断重试保持该超时不变。
 - **降级配置非法值导致启动失败**：`DEGRADATION_CASE_TIMEOUT` / `EXTRA_WAIT` / `DRAIN_BUDGET` / `DRAIN_WORKERS` / `DRAIN_MAX_TASKS` / `MAX_INFLIGHT` / `CONSECUTIVE_FAILURES` / `UNHEALTHY_TTL` 原先直接 `float()` / `int()` 读取，`.env` 写错会抛 `ValueError`。现统一校验：非数字或负数回落默认值；其中 `EXTRA_WAIT`、`DRAIN_BUDGET`、`DRAIN_MAX_TASKS` 允许 0（分别表示不额外等待、不后台收尾、不保留迟到任务），其余字段 0 视为非法。
 - **Step 5.5 全超时仍打印「re-reviewed N providers」**：低星复查日志只按 provider 总数打印，全部超时时也会显示成功。现改为 `attempted / ok / timeout / error` 四项计数，`coverage_status=error` 的返回也计入 error；`[re-review] <case_id>:` 前缀保持不变，前端解析不受影响。
+
+### 文档
+
+- 新增 `docs/decisions/ADR-011-三员分立与授权审批.md`；同步更新 `docs/architecture/api.md`（权限矩阵、账号 / 组织 / 审批接口）、`docs/architecture/current-architecture.md`（approval / orgs 模块与认证章节）、`backend/.env.example`、`docs/development/development-log.md`。
 
 ## [Unreleased] - 2026-11-24
 

@@ -27,7 +27,11 @@ load_dotenv(Path(__file__).resolve().parent.parent / '.env')
 from app.api.v4.router import router as v4_router
 from app.audit.writer import start_audit_writer, stop_audit_writer
 from app.auth.db import close_db, init_db
-from app.auth.seed import ensure_admin_seed, ensure_user_roles
+from app.auth.seed import (
+    ensure_admin_seed,
+    ensure_authorizer_seed,
+    ensure_user_roles,
+)
 from app.execution.config import (
     config_snapshot,
     use_celery,
@@ -64,6 +68,8 @@ async def lifespan(app: FastAPI):
         await ensure_admin_seed()
         # 历史账号没有 role 字段：按 is_superuser 回填并同步，保证权限判断一致。
         await ensure_user_roles()
+        # 没有活跃授权管理员时按环境变量播种；未配置只告警，不阻断启动。
+        await ensure_authorizer_seed()
     except Exception as e:  # noqa: BLE001
         print(f'[auth] init failed: {type(e).__name__}: {e}', file=sys.stderr)
         raise

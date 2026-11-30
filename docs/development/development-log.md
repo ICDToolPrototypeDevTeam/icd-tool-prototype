@@ -51,6 +51,61 @@
 
 ## 3. 开发记录
 
+### 2026-11-26 三员分立与授权审批（ADR-011）
+
+#### 任务目标
+
+按上线三员管理要求，在已完成审计管理员的基础上：分析系统管理员 11 条权限的符合度；新增授权管理员，使系统管理员的账号与组织机构写操作经审批后生效、可查看、可撤销；补齐用户密级、用户软删除与组织机构。需求方确认：一人一角色、四角色系统内置不提供运行期配置、密级仅"公开 / 普通商密"且只记录展示、用户名不可复用、组织机构纳入本次。
+
+#### 完成内容
+
+1. 角色扩展为四值 `user / admin / authorizer / auditor`，新增 `current_authorizer` 依赖；授权管理员为严格独立账号，业务接口、管理接口与审计中心均 403，仅可访问审批与审计管理员日志只读接口。软删除账号即使持有效 Cookie 也返回 401。
+2. 新增 `app/approval/`：`ChangeRequest` 集合、状态机（pending / applied / rejected / cancelled / failed / revoked）、操作注册表、服务层、接口层。账号与组织写接口改为 **202 + 工单**；审批通过后由服务层调用注册表执行。实现四眼原则、同目标同操作待审批去重、`User.version` 乐观锁、最后活跃管理员 / 授权管理员保护、密码只存哈希、撤销需再次审批。
+3. 新增 `app/orgs/`：树形组织、软删除保留、成员计数、重名 / 编码 / 环 / 成员与子组织删除校验；组织写操作注册为 `org_create / org_update / org_delete` 审批操作。
+4. 用户模型扩展：`display_name`、`security_level`、`org_id`、软删除字段、`version`；新增删除账号（软删除，可撤销恢复）与密级修改；`GET /admin/users` 支持 `include_deleted` / `role` / `org_id` 筛选。
+5. 新增 `GET /admin/roles` 只读角色说明；审计词表增加授权管理员角色、`approval` / `orgs` 模块与审批动作；新增 `/authorizer/audit-logs*` 只读接口，服务端强制过滤 `actor_role=auditor`。
+6. 初始授权管理员：`ICD_AUTHORIZER_USERNAME / ICD_AUTHORIZER_PASSWORD`，启动时无活跃授权管理员则创建；未配置只告警。
+7. 前端新增授权审批页、审计管理员日志页、组织机构页；用户管理页改为提交申请 + 我的申请 + 密级 / 组织 / 删除 / 角色说明；登录后按角色分流。
+
+#### 修改文件
+
+1. 后端新增：`backend/app/approval/{__init__,models,schemas,registry,service,router}.py`、`backend/app/orgs/{__init__,models,schemas,service,change_ops,router}.py`、`backend/app/auth/{security_levels,change_ops}.py`
+2. 后端修改：`backend/app/auth/{config,db,models,roles,schemas,deps,manager,seed,router}.py`、`backend/app/audit/{catalog,router}.py`、`backend/app/api/v4/router.py`、`backend/app/main.py`、`backend/.env.example`
+3. 前端新增：`frontend/src/pages/{ApprovalPage,AuthorizerAuditPage,OrgManagementPage}.tsx`、`frontend/src/styles/admin.css`
+4. 前端修改：`frontend/src/{App.tsx,main.tsx,types.ts,api/index.ts}`、`frontend/src/auth/AuthContext.tsx`、`frontend/src/components/RequireAuth.tsx`、`frontend/src/components/audit/AuditDetailDrawer.tsx`、`frontend/src/pages/{AdminUsersPage,LoginPage}.tsx`
+5. 测试新增：`backend/tests/test_approval_unit.py`、`backend/tests/test_approval_db.py`；修改 `backend/tests/test_audit_roles.py`
+6. 文档：新增 `docs/decisions/ADR-011-三员分立与授权审批.md`；更新 `docs/architecture/{api,current-architecture}.md`、`CHANGELOG.md`、本纪要
+
+#### 验证方式
+
+1. 后端导入检查：容器内导入 `app.api.v4.router` 与 `app.approval.service`，确认 11 个操作类型注册成功。
+2. 单元 / 集成测试：`python -m pytest tests/test_approval_unit.py tests/test_approval_db.py tests/test_audit_roles.py -q`（Mongo 集成用例需 `ICD_TEST_MONGO_URL`）。
+3. 审计 / 权限相关子集：`python -m pytest tests/test_audit_roles.py tests/test_audit_event.py tests/test_audit_writer.py tests/test_audit_system.py tests/test_approval_unit.py tests/test_approval_db.py -q`。
+4. Docker Compose 冒烟：临时 Mongo 库 + 后端容器，按管理员 / 授权管理员 / 审计管理员三个账号走完新建、锁定、密级、组织、资料、删除、撤销恢复、密码不可撤销、最后授权员保护、审批乐观锁、授权员日志边界、审批历史共 10 组断言。
+5. 前端构建：`cd frontend && npm run build`。
+
+#### 验证结果
+
+1. 导入检查通过，11 个操作类型注册成功。
+2. 新增审批测试 32 项通过；审计 / 权限相关子集 53 项通过。
+3. 三员冒烟 10 组断言全部通过，输出 `ALL_SMOKE_OK`。
+4. 前端 `npm run build` 通过。
+5. 全量后端测试（`tests` 目录）存在**既有**问题：本分支缺少 `app/v4/reverse`、`app/v4/shared` 源文件导致 13 个测试模块收集失败；其余 396 passed / 41 failed，失败集中在历史 / 任务 / 测试环境，与本次三员改动无关。本次未把全量绿作为验收条件。
+
+#### 遗留问题
+
+1. 服务器部署验收、浏览器人工视觉验收尚未进行；新增 `ICD_AUTHORIZER_*` 需写入部署环境。
+2. 密级只记录与展示，未参与任务 / 结果访问控制。
+3. 模型设置、HLR 样式写入、历史结果删除不在三员审批范围，仍为管理员直接操作。
+4. 四角色为系统内置，不提供角色 CRUD、角色权限与菜单权限配置；第 7 / 8 / 10 条按此口径处理。
+5. 全量后端测试在本分支存在既有收集错误与失败，需在包含完整 reverse / shared 源的分支上另行核对基线。
+
+#### 下一步建议
+
+1. 在部署环境配置 `ICD_AUTHORIZER_USERNAME / ICD_AUTHORIZER_PASSWORD`，按验收清单逐项验证审批闭环与三员权限矩阵。
+2. 在浏览器中人工检查授权审批页、组织机构树、用户管理页与授权员审计日志页的视觉与交互。
+3. 若后续需要，再单独评估角色权限 / 菜单配置化（P2）与密级访问控制。
+
 ### 2026-11-13 审计管理员、审计日志与系统运行监控（ADR-010）
 
 #### 任务目标

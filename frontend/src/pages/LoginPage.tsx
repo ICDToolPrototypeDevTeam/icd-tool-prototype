@@ -45,8 +45,13 @@ export default function LoginPage() {
     )
   }
 
-  // 已登录（例如手动访问 /login）直接回到目标页；审计管理员固定进入审计中心
-  if (user) return <Navigate to={user.is_auditor ? '/audit' : from} replace />
+  // 已登录（例如手动访问 /login）直接回到目标页；审计 / 授权管理员固定进入各自首页
+  const landing = user?.is_auditor
+    ? '/audit'
+    : user?.is_authorizer
+      ? '/approvals'
+      : from
+  if (user) return <Navigate to={landing} replace />
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -55,7 +60,12 @@ export default function LoginPage() {
     setError('')
     try {
       const me = await login(username.trim(), password)
-      navigate(me.is_auditor ? '/audit' : from, { replace: true })
+      const target = me.is_auditor
+        ? '/audit'
+        : me.is_authorizer
+          ? '/approvals'
+          : from
+      navigate(target, { replace: true })
     } catch (err) {
       setError(describeLoginError(err))
     } finally {

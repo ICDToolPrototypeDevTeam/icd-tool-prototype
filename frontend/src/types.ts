@@ -297,33 +297,48 @@ export type HlrSchemaPayload =
 
 // ========== Auth Types ==========
 
-/** 三值角色：业务用户 / 系统管理员 / 审计管理员。 */
-export type UserRole = 'user' | 'admin' | 'auditor'
+/** 四值角色：业务用户 / 系统管理员 / 授权管理员 / 审计管理员（互斥）。 */
+export type UserRole = 'user' | 'admin' | 'authorizer' | 'auditor'
+
+/** 密级：公开 / 普通商密（仅记录与展示）。 */
+export type SecurityLevel = 'public' | 'commercial_secret'
 
 /** 当前登录用户（GET /api/v4/auth/me）。 */
 export interface AuthUser {
   id: string
   username: string
   is_admin: boolean
+  is_authorizer: boolean
   role: UserRole
   role_label: string
   is_auditor: boolean
+  security_level: SecurityLevel
+  security_level_label: string
 }
 
-/** 管理员用户管理列表项（GET /api/v4/admin/users，Task 9 使用）。 */
+/** 管理员用户管理列表项（GET /api/v4/admin/users）。 */
 export interface AdminUser {
   id: string
   username: string
+  display_name: string | null
   is_active: boolean
   is_superuser: boolean
   role: UserRole
   role_label: string
+  is_authorizer: boolean
   is_auditor: boolean
+  security_level: SecurityLevel
+  security_level_label: string
+  org_id: string | null
+  org_name: string | null
+  is_deleted: boolean
+  deleted_at: string | null
+  deleted_reason: string | null
   created_at: string
 }
 
 /**
- * POST /api/v4/admin/users 请求体。
+ * POST /api/v4/admin/users 请求体（提交新建申请）。
  * 新前端统一传 `role`；`is_admin` 仅为兼容旧调用保留。
  */
 export interface AdminUserCreatePayload {
@@ -331,15 +346,119 @@ export interface AdminUserCreatePayload {
   password: string
   role?: UserRole
   is_admin?: boolean
+  display_name?: string | null
+  security_level?: SecurityLevel
+  org_id?: string | null
 }
 
-/** PATCH /api/v4/admin/users/{id} 请求体；只提交需要变更的字段。 */
+/** PATCH /api/v4/admin/users/{id} 请求体；每次只提交一类变更。 */
 export interface AdminUserUpdatePayload {
   password?: string
   is_active?: boolean
   role?: UserRole
   /** 兼容旧调用；新前端统一传 role。 */
   is_superuser?: boolean
+  security_level?: SecurityLevel
+  display_name?: string | null
+  org_id?: string | null
+}
+
+/** 内置角色只读说明（GET /api/v4/admin/roles）。 */
+export interface RoleInfo {
+  value: UserRole
+  label: string
+  description: string
+  permissions: string
+}
+
+// ========== 授权审批 Types ==========
+
+export type ChangeStatus =
+  | 'pending'
+  | 'applied'
+  | 'rejected'
+  | 'cancelled'
+  | 'failed'
+  | 'revoked'
+
+/** 一条变更工单。 */
+export interface ChangeRequest {
+  id: string
+  op_type: string
+  op_label: string
+  target_type: string
+  target_id: string | null
+  target_label: string | null
+  summary: string
+  payload: Record<string, unknown>
+  before: Record<string, unknown> | null
+  status: ChangeStatus
+  status_label: string
+  requested_by_id: string
+  requested_username: string
+  requested_at: string
+  reviewed_by_username: string | null
+  reviewed_at: string | null
+  review_comment: string | null
+  applied_at: string | null
+  apply_error: string | null
+  result: Record<string, unknown>
+  revertible: boolean
+  can_cancel: boolean
+  can_revoke: boolean
+  revoke_of: string | null
+  revoke_reason: string | null
+  revoked_at: string | null
+  revoked_by_username: string | null
+}
+
+export interface ChangeRequestList {
+  items: ChangeRequest[]
+  total: number
+  page: number
+  page_size: number
+}
+
+// ========== 组织机构 Types ==========
+
+export interface OrgNode {
+  id: string
+  name: string
+  code: string | null
+  parent_id: string | null
+  sort_order: number
+  description: string | null
+  member_count: number
+  is_deleted: boolean
+  deleted_at: string | null
+  deleted_reason: string | null
+  children: OrgNode[]
+}
+
+export interface OrgListResponse {
+  items: OrgNode[]
+  total: number
+}
+
+export interface OrgRead {
+  id: string
+  name: string
+  code: string | null
+  parent_id: string | null
+  sort_order: number
+  description: string | null
+  member_count: number
+  is_deleted: boolean
+  deleted_at: string | null
+  deleted_reason: string | null
+}
+
+export interface OrgCreatePayload {
+  name: string
+  code?: string | null
+  parent_id?: string | null
+  sort_order?: number
+  description?: string | null
 }
 
 // ========== 审计中心 Types ==========

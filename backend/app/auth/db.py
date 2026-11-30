@@ -5,9 +5,11 @@ from __future__ import annotations
 from beanie import init_beanie
 from motor.motor_asyncio import AsyncIOMotorClient
 
+from app.approval.models import ChangeRequest
 from app.audit.models import AuditLog
 from app.auth.config import AuthSettings, get_auth_settings
 from app.auth.models import User
+from app.orgs.models import Organization
 
 _client: AsyncIOMotorClient | None = None
 
@@ -25,7 +27,7 @@ async def init_db(settings: AuthSettings | None = None) -> None:
         await client.admin.command('ping')
         await init_beanie(
             database=client[settings.mongo_db],
-            document_models=[User, AuditLog],
+            document_models=[User, AuditLog, Organization, ChangeRequest],
         )
     except Exception:
         client.close()

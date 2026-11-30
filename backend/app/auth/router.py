@@ -14,12 +14,15 @@ from beanie import PydanticObjectId
 from bson.errors import InvalidId
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
-from fastapi_users.exceptions import UserAlreadyExists, UserNotExists
+from fastapi_users.exceptions import UserNotExists
 from fastapi_users.router.common import ErrorCode
 
+from app.approval.schemas import ChangeRequestRead
+from app.approval.service import submit_change_request
 from app.audit import catalog
 from app.audit.service import elapsed_ms, record_event
 from app.auth.backend import auth_backend, current_active_user
+from app.auth.change_ops import resolve_user_update
 from app.auth.config import get_auth_settings
 from app.auth.deps import current_admin, current_user
 from app.auth.manager import user_manager
@@ -28,19 +31,32 @@ from app.auth.roles import (
     ROLE_ADMIN,
     ROLE_ANONYMOUS,
     ROLE_AUDITOR,
+    ROLE_AUTHORIZER,
+    ROLE_DESCRIPTIONS,
+    ROLE_LABELS,
+    ROLE_PERMISSION_SUMMARY,
     ROLE_USER,
+    VALID_ROLES,
     effective_role,
     is_admin,
     is_auditor,
+    is_authorizer,
     role_label,
-    role_to_superuser,
 )
 from app.auth.schemas import (
     MeResponse,
+    RoleInfo,
+    RoleListResponse,
     UserCreateRequest,
+    UserDeleteRequest,
     UserRead,
     UserUpdateRequest,
 )
+from app.auth.security_levels import (
+    VALID_SECURITY_LEVELS,
+    security_level_label,
+)
+from app.orgs.service import list_organizations
 
 
 router = APIRouter()
@@ -86,6 +102,8 @@ async def login(
         )
         if not verified:
             reason = '密码错误'
+        elif user.deleted_at is not None:
+            reason = '账号已被删除'
         elif not user.is_active:
             reason = '账号已被禁用'
         elif updated_hash is not None:
@@ -112,7 +130,7 @@ async def login(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 'LOGIN_USER_NOT_ACTIVE'
-                if reason == '账号已被禁用'
+                if reason in ('账号已被禁用', '账号已被删除')
                 else ErrorCode.LOGIN_BAD_CREDENTIALS
             ),
         )
@@ -177,19 +195,24 @@ async def logout(
 async def read_current_user(user: User = Depends(current_user)) -> MeResponse:
     """返回当前登录用户；`username` 对应 `User.email`（写入时已小写）。"""
     role = effective_role(user)
+    level = user.security_level if user.security_level in VALID_SECURITY_LEVELS else 'public'
     return MeResponse(
         id=str(user.id),
         username=user.email,
         is_admin=is_admin(user),
+        is_authorizer=is_authorizer(user),
+        is_auditor=is_auditor(user),
         role=role,
         role_label=role_label(role),
-        is_auditor=is_auditor(user),
+        security_level=level,
+        security_level_label=security_level_label(level),
     )
 
 
-def _to_user_read(user: User) -> UserRead:
+def _to_user_read(user: User, org_names: dict[str, str] | None = None) -> UserRead:
     """文档模型转接口模型；不暴露密码哈希与内部字段。"""
     role = effective_role(user)
+    level = user.security_level if user.security_level in VALID_SECURITY_LEVELS else 'public'
     return UserRead(
         id=str(user.id),
         username=user.email,
@@ -197,63 +220,99 @@ def _to_user_read(user: User) -> UserRead:
         is_superuser=user.is_superuser,
         role=role,
         role_label=role_label(role),
+        is_authorizer=is_authorizer(user),
         is_auditor=is_auditor(user),
+        display_name=user.display_name,
+        security_level=level,
+        security_level_label=security_level_label(level),
+        org_id=user.org_id,
+        org_name=(org_names or {}).get(user.org_id or ''),
+        is_deleted=user.deleted_at is not None,
+        deleted_at=user.deleted_at,
+        deleted_reason=user.deleted_reason,
         created_at=user.created_at,
     )
 
 
 @router.get('/admin/users', response_model=list[UserRead])
-async def list_users(_admin: User = Depends(current_admin)) -> list[UserRead]:
-    """按创建时间升序返回全部账号。"""
-    users = await User.find_all(sort='created_at').to_list()
-    return [_to_user_read(user) for user in users]
+async def list_users(
+    include_deleted: bool = False,
+    role: str | None = None,
+    org_id: str | None = None,
+    _admin: User = Depends(current_admin),
+) -> list[UserRead]:
+    """按创建时间升序返回账号。
+
+    默认排除已删除账号；``include_deleted=true`` 查看保留的删除信息。
+    支持按角色 / 组织机构筛选。
+    """
+    conditions = []
+    if not include_deleted:
+        conditions.append(User.deleted_at == None)  # noqa: E711
+    if role:
+        if role not in VALID_ROLES:
+            raise HTTPException(status_code=422, detail='角色筛选不合法')
+        conditions.append(User.role == role)
+    if org_id:
+        conditions.append(User.org_id == org_id)
+
+    users = await User.find(*conditions).sort(+User.created_at).to_list()
+    organizations = await list_organizations(include_deleted=True)
+    org_names = {str(org.id): org.name for org in organizations}
+    return [_to_user_read(user, org_names) for user in users]
+
+
+@router.get('/admin/roles', response_model=RoleListResponse)
+async def list_roles(_admin: User = Depends(current_admin)) -> RoleListResponse:
+    """内置角色只读说明（角色不可在运行期增删改）。"""
+    return RoleListResponse(
+        roles=[
+            RoleInfo(
+                value=role,
+                label=ROLE_LABELS[role],
+                description=ROLE_DESCRIPTIONS[role],
+                permissions=ROLE_PERMISSION_SUMMARY[role],
+            )
+            for role in (ROLE_USER, ROLE_ADMIN, ROLE_AUTHORIZER, ROLE_AUDITOR)
+        ]
+    )
 
 
 @router.post(
     '/admin/users',
-    response_model=UserRead,
-    status_code=status.HTTP_201_CREATED,
+    response_model=ChangeRequestRead,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def create_user(
     payload: UserCreateRequest,
     _admin: User = Depends(current_admin),
     request: Request = None,
-) -> UserRead:
-    """管理员创建账号；用户名大小写不敏感，重复时返回 409。"""
-    try:
-        user = await user_manager.create(payload)
-    except UserAlreadyExists:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='用户名已存在',
-        ) from None
-    role = effective_role(user)
-    record_event(
+) -> ChangeRequestRead:
+    """提交"新建账号"申请；授权管理员审批后才真正创建。"""
+    return await submit_change_request(
+        op_type='user_create',
+        target_id=None,
+        payload=payload.model_dump(),
+        actor=_admin,
         request=request,
-        category=catalog.CATEGORY_OPERATION,
-        module='users',
-        action='user_create',
-        summary=f'创建账号「{user.email}」（{role_label(role)}）',
-        user=_admin,
-        target_type='user',
-        target_id=str(user.id),
-        target_label=user.email,
-        detail={'账号': user.email, '角色': role_label(role), '账号状态': '启用'},
     )
-    return _to_user_read(user)
 
 
-@router.patch('/admin/users/{user_id}', response_model=UserRead)
+@router.patch(
+    '/admin/users/{user_id}',
+    response_model=ChangeRequestRead,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def update_user(
     user_id: str,
     payload: UserUpdateRequest,
     _admin: User = Depends(current_admin),
     request: Request = None,
-) -> UserRead:
-    """管理员重置密码、禁用/启用账号、修改角色。
+) -> ChangeRequestRead:
+    """提交单类账号变更申请。
 
-    最后一个活跃管理员不能被禁用或降级；其余账号的变更即时生效，
-    被禁用用户的既有 Cookie 会在下一次请求时被拒绝。
+    每次只接受一类变更（密码 / 启用状态 / 角色 / 密级 / 资料），
+    避免同一工单混合可撤销与不可撤销操作。
     """
     try:
         object_id = PydanticObjectId(user_id)
@@ -270,86 +329,32 @@ async def update_user(
             detail='用户不存在',
         )
 
-    current_role = effective_role(user)
-    if payload.role is not None:
-        next_role = payload.role
-    elif payload.is_superuser is not None:
-        if payload.is_superuser:
-            next_role = ROLE_ADMIN
-        else:
-            # 旧前端「取消管理员」：审计账号保持审计角色，其余降为业务用户
-            next_role = ROLE_AUDITOR if current_role == ROLE_AUDITOR else ROLE_USER
-    else:
-        next_role = current_role
+    op_type, op_payload = resolve_user_update(user, payload)
+    return await submit_change_request(
+        op_type=op_type,
+        target_id=user_id,
+        payload=op_payload,
+        actor=_admin,
+        request=request,
+    )
 
-    next_is_active = user.is_active if payload.is_active is None else payload.is_active
-    was_active_admin = user.is_active and current_role == ROLE_ADMIN
-    stays_active_admin = next_is_active and next_role == ROLE_ADMIN
-    if was_active_admin and not stays_active_admin:
-        # is_superuser 与 role 在创建/更新/启动补齐时保持同步，用它统计可兼容
-        # 尚未回填 role 字段的历史账号（否则可能误判「还有管理员」）。
-        active_admin_count = await User.find(
-            User.is_superuser == True,  # noqa: E712 — Beanie 查询表达式
-            User.is_active == True,  # noqa: E712
-        ).count()
-        if active_admin_count <= 1:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail='系统必须至少保留一个活跃管理员',
-            )
 
-    changes: dict[str, str] = {}
-    set_fields: dict[str, object] = {}
-    revoke = False
-
-    if payload.password is not None:
-        set_fields['hashed_password'] = user_manager.password_helper.hash(
-            payload.password
-        )
-        changes['密码'] = '已重置'
-        revoke = True
-    if payload.is_active is not None:
-        if payload.is_active != user.is_active:
-            changes['账号状态'] = '启用' if payload.is_active else '禁用'
-        if user.is_active and not payload.is_active:
-            # 启用 → 禁用：递增 Token 版本号，立即吊销该账号已签发的 Cookie
-            revoke = True
-        set_fields['is_active'] = payload.is_active
-    if next_role != current_role:
-        changes['角色'] = f'{role_label(current_role)} → {role_label(next_role)}'
-    # role 与 is_superuser 在创建 / 更新 / 启动补齐时保持同步
-    set_fields['role'] = next_role
-    set_fields['is_superuser'] = role_to_superuser(next_role)
-
-    changed = bool(changes)
-    if changed:
-        set_fields['updated_at'] = datetime.now(timezone.utc)
-        update: dict[str, dict[str, object]] = {'$set': set_fields}
-        if revoke:
-            update['$inc'] = {'token_version': 1}
-        await user.update(update)
-        refreshed = await User.get(object_id)
-        if refreshed is not None:
-            user = refreshed
-
-    if changed:
-        action = (
-            'user_password_reset'
-            if set(changes) == {'密码'}
-            else 'user_update'
-        )
-        summary = '；'.join(f'{key}{value}' for key, value in changes.items())
-        record_event(
-            request=request,
-            category=catalog.CATEGORY_OPERATION,
-            module='users',
-            action=action,
-            summary=f'修改账号「{user.email}」：{summary}',
-            user=_admin,
-            target_type='user',
-            target_id=str(user.id),
-            target_label=user.email,
-            detail={'账号': user.email, **changes, '当前角色': role_label(effective_role(user))},
-        )
-
-    return _to_user_read(user)
+@router.delete(
+    '/admin/users/{user_id}',
+    response_model=ChangeRequestRead,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def delete_user(
+    user_id: str,
+    payload: UserDeleteRequest,
+    _admin: User = Depends(current_admin),
+    request: Request = None,
+) -> ChangeRequestRead:
+    """提交"删除账号"申请；删除为软删除，信息保留。"""
+    return await submit_change_request(
+        op_type='user_delete',
+        target_id=user_id,
+        payload=payload.model_dump(),
+        actor=_admin,
+        request=request,
+    )

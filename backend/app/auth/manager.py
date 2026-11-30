@@ -50,6 +50,10 @@ class UserManager(ObjectIDIDMixin, BaseUserManager[User, PydanticObjectId]):
             is_active=True,
             role=role,
             is_superuser=role_to_superuser(role),
+            display_name=user_create.display_name,
+            security_level=user_create.security_level,
+            org_id=user_create.org_id,
+            version=0,
         )
         try:
             await user.insert()
