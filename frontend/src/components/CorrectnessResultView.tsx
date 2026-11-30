@@ -5,6 +5,7 @@ import {
 } from 'lucide-react'
 import { getDownloadUrlV4, getPreviewHtmlV4 } from '../api'
 import type { V4JobResultResponse, V4DownloadKind } from '../types'
+import { fileSecurityLevelsText } from '../securityLevels'
 import TokenUsageCard from './TokenUsageCard'
 
 interface Props {
@@ -155,6 +156,8 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
   const s = data.summary
   const statusDist = s.status_distribution || {}
   const starDist = s.star_distribution || {}
+  // 逐文件密级（`文件名（密级）`）；旧任务无清单时回退到汇总文案
+  const fileSecurityText = fileSecurityLevelsText(data.security_levels) || data.security_level_label
 
   const statCards = [
     { label: 'EoICD 条目', value: s.eoicd_count.toLocaleString(), Icon: Table2, color: '#1565c0' },
@@ -169,6 +172,11 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
 
   return (
     <>
+      {fileSecurityText && (
+        <div style={{ fontSize: 13, color: '#666', marginBottom: 12 }}>
+          上传文件密级：{fileSecurityText}
+        </div>
+      )}
       <TokenUsageCard totalTokens={data.token_usage?.total_tokens ?? null} mock={mock} />
 
       {/* Stat cards row */}

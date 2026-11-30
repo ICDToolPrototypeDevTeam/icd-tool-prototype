@@ -31,6 +31,7 @@ from app.api.v4.runner import (
 )
 from app.api.v4.schemas import (
     V4AnalyzeResponse,
+    V4FileSecurityLevel,
     V4ForwardJobOutputs,
     V4ForwardJobResultResponse,
     V4ForwardJobResultSummary,
@@ -48,6 +49,10 @@ from app.auth.access import ensure_owner
 from app.auth.deps import current_user
 from app.auth.models import User
 from app.auth.roles import is_admin
+from app.auth.security_levels import (
+    normalize_file_security_levels,
+    security_levels_label,
+)
 from app.execution import config as execution_config
 from app.execution import control as job_control
 from app.execution import dispatcher
@@ -226,10 +231,18 @@ def _base_outputs_dir(job_id: str) -> Path:
     return get_output_root() / 'v4' / job_id / 'output'
 
 
+def _job_security_levels(job) -> tuple[list[V4FileSecurityLevel], str]:
+    """任务参数里的上传文件密级清单；旧任务 / 非法值条目直接丢弃。"""
+    entries = normalize_file_security_levels((job.params or {}).get('security_levels'))
+    models = [V4FileSecurityLevel(**item) for item in entries]
+    return models, security_levels_label(item["security_level"] for item in entries)
+
+
 def _reverse_result(job, base_outputs_dir: Path) -> V4JobResultResponse:
     """组装正确性（反向）结果响应。"""
     consensus = derive_consensus_summary(base_outputs_dir)
     mock_models = derive_mock_models(base_outputs_dir)
+    security_levels, security_level_label_text = _job_security_levels(job)
 
     outputs = derive_outputs(base_outputs_dir)
     res = job.result or {}
@@ -266,6 +279,8 @@ def _reverse_result(job, base_outputs_dir: Path) -> V4JobResultResponse:
         mock_models=res.get('mock_models', mock_models) or [],
         errors=res.get('errors', []) or [],
         token_usage=_job_token_usage(job, res),
+        security_levels=security_levels,
+        security_level_label=security_level_label_text,
     )
 
 
@@ -273,6 +288,7 @@ def _forward_result(job, base_outputs_dir: Path) -> V4ForwardJobResultResponse:
     """组装完整性（正向）结果响应。"""
     outputs = derive_forward_outputs(base_outputs_dir)
     summary = derive_forward_summary(base_outputs_dir)
+    security_levels, security_level_label_text = _job_security_levels(job)
     res = job.result or {}
     # 只有 job.result 缺计数（旧任务）才回退反读 JSON：那份文件 87.9MB，
     # 原先是无条件读，等于每打开一次正向结果页就白占 ~200MB 峰值（BUG-20260923-008）
@@ -310,6 +326,8 @@ def _forward_result(job, base_outputs_dir: Path) -> V4ForwardJobResultResponse:
         outputs=job_outputs,
         errors=res.get('errors', []) or [],
         token_usage=_job_token_usage(job, res),
+        security_levels=security_levels,
+        security_level_label=security_level_label_text,
     )
 
 

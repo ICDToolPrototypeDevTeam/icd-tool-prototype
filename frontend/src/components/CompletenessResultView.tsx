@@ -5,6 +5,7 @@ import {
 } from 'lucide-react'
 import { getForwardDownloadUrlV4, getForwardPreviewHtmlV4 } from '../api'
 import type { V4ForwardJobResultResponse, V4ForwardDownloadKind } from '../types'
+import { fileSecurityLevelsText } from '../securityLevels'
 import TokenUsageCard from './TokenUsageCard'
 
 interface Props {
@@ -109,6 +110,8 @@ export default function CompletenessResultView({ data, jobId, onNewTask, mock }:
   const covered = s.covered_direct + s.covered_aggregate
   const pending = s.possible + s.parent_referenced
   const modeLabel = s.analysis_mode === 'trace' ? '追溯范围分析' : '全量分析'
+  // 逐文件密级（`文件名（密级）`）；旧任务无清单时回退到汇总文案
+  const fileSecurityText = fileSecurityLevelsText(data.security_levels) || data.security_level_label
 
   const statCards: { label: string; value: string; Icon: LucideIcon; color: string }[] = [
     { label: '业务对象', value: String(s.total_blocks), Icon: Table2, color: '#1565c0' },
@@ -127,6 +130,12 @@ export default function CompletenessResultView({ data, jobId, onNewTask, mock }:
           分析模式：<span className="result-summary__highlight">{modeLabel}</span>
           <span style={{ margin: '0 12px' }}>·</span>
           AI 复核对象：<span className="result-summary__highlight">{s.ai_reviewed.toLocaleString()}</span>
+          {fileSecurityText && (
+            <>
+              <span style={{ margin: '0 12px' }}>·</span>
+              上传文件密级：<span className="result-summary__highlight">{fileSecurityText}</span>
+            </>
+          )}
         </span>
       </div>
 

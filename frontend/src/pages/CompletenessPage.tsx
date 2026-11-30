@@ -18,7 +18,7 @@ import {
   getJobLogDownloadUrlV4,
   resumeJobV4,
 } from '../api'
-import type { FileItem, ForwardAnalysisMode, V4ForwardJobResultResponse, V4JobListItem } from '../types'
+import type { FileItem, ForwardAnalysisMode, SecurityLevel, V4ForwardJobResultResponse, V4JobListItem } from '../types'
 
 export default function CompletenessPage() {
   const job = useAnalysisJob<V4ForwardJobResultResponse>()
@@ -59,6 +59,19 @@ export default function CompletenessPage() {
     job.attach(item.job_id, (id) => getForwardJobResultV4(id))
   }
 
+  /** 按文件 id 更新该文件的密级（单文件槽与多文件列表都查一遍） */
+  function handleFileSecurityLevelChange(fileId: string, level: SecurityLevel | '') {
+    const patch = (f: FileItem | null) =>
+      f && f.id === fileId ? { ...f, securityLevel: level } : f
+    setHlrWordFile(patch)
+    setPublisherFile(patch)
+    setSubscriberFile(patch)
+    setTraceFiles((files) =>
+      files.map((f) => (f.id === fileId ? { ...f, securityLevel: level } : f)),
+    )
+    setSelectedPreviewFile(patch)
+  }
+
   function handleStart() {
     if (!hlrWordFile) {
       alert('请上传 HLR 需求文件（Word/Excel）')
@@ -73,6 +86,19 @@ export default function CompletenessPage() {
       alert('追溯范围分析至少上传一张追溯表')
       return
     }
+    // 每个上传文件都必须单独选择密级（默认空值，不提供统一默认）
+    const missingLevel = [
+      hlrWordFile,
+      publisherFile,
+      subscriberFile,
+      ...traceFiles,
+    ]
+      .filter((f): f is FileItem => f !== null)
+      .find((f) => !f.securityLevel)
+    if (missingLevel) {
+      alert(`请为上传文件「${missingLevel.name}」选择密级`)
+      return
+    }
 
     const formData = new FormData()
     if (hlrWordFile.file) formData.append('hlr_word_file', hlrWordFile.file)
@@ -80,12 +106,23 @@ export default function CompletenessPage() {
     if (subscriberFile?.file) formData.append('eoicd_subscriber_file', subscriberFile.file)
     // 单字段多文件：同名字段重复提交，后端 trace_files: list[UploadFile] 接收
     traceFiles.forEach((f) => {
-      if (f.file) formData.append('trace_files', f.file)
+      if (f.file) {
+        formData.append('trace_files', f.file)
+        formData.append('trace_files_security_levels', f.securityLevel || '')
+      }
     })
     // 注意：不向接口提交 analysis_mode，后端按追溯表上传情况自动判定
     // 显式传值（而不是「不传即沿用容器配置」）：容器 .env 可能已开 mock，
     // 只有显式 false 才能让顶栏开关双向可用。
     formData.append('use_mock_llm', mockMode ? 'true' : 'false')
+    // 每个上传文件的密级（必选）：随任务保存，历史 / 结果页展示
+    formData.append('hlr_word_file_security_level', hlrWordFile.securityLevel || '')
+    if (publisherFile?.securityLevel) {
+      formData.append('eoicd_publisher_file_security_level', publisherFile.securityLevel)
+    }
+    if (subscriberFile?.securityLevel) {
+      formData.append('eoicd_subscriber_file_security_level', subscriberFile.securityLevel)
+    }
     // 系统类型（空串 = 自动识别）；后端 422 时提示用户显式选择
     if (systemType) formData.append('controller_profile', systemType)
 
@@ -148,6 +185,7 @@ export default function CompletenessPage() {
         <>
           <InterruptedTasks taskType="completeness" onOpen={handleOpenTask} />
           <CompletenessFileUpload
+            onFileSecurityLevelChange={handleFileSecurityLevelChange}
             hlrWordFile={hlrWordFile}
             eoicdPublisherFile={publisherFile}
             eoicdSubscriberFile={subscriberFile}
