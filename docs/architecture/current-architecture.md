@@ -117,7 +117,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `v4/parsers/`  | EoICD PubSub Excel + HLR Word 解析；`glossary_tables.py` 按表头语义识别缩略语表/术语表（不依赖固定表序号、列数或列顺序） |
 | `v4/parsers/hlr_schema.py` | HLR 表格样式模型与辅助：样式配置校验与序列化、内置模板派生（AMS/FGMC/HSCU/RPDU）、样式叠加到 `HLRParserConfig` / `ControllerProfile`、文档表格扫描与试解析辅助 |
 | `v4/hlr_schema_store.py` | 自定义 HLR 表格样式的持久化与引用解析：`OUTPUT_DIR/hlr_schemas.json` 原子读写、CRUD、名称唯一校验、`template_id` / `schema_id` / 内联配置三种引用的解析与快照序列化 |
-| `v4/matching/` | HLR 标注、条目过滤、信号画像、Block 聚合、HLR 分类、反向匹配、追溯预筛选；`glossary_index.py` 为每条 case 选取命中的文档术语（只供裁判/复查 prompt，不参与匹配评分）；`internal_channel.py` 为 AMS 内部通道需求前置判断（命中按无匹配 + 内部接口标注，不进入 Block 评分与裁判） |
+| `v4/matching/` | HLR 标注、条目过滤、信号画像、Block 聚合、HLR 分类、反向匹配、追溯预筛选；`glossary_index.py` 为每条 case 选取命中的文档术语（只供裁判/复查 prompt，不参与匹配评分）；`internal_channel.py` 为 AMS 内部通道需求前置判断（命中按无匹配 + 内部接口标注，不进入 Block 评分与裁判）；`internal_bus.py` 为全控制器共享的内部串行总线前置判断（RS422/RS232/RS485/SCI/UART/串口等，命中同样按无匹配 + 内部接口标注，可用 `matcher.enable_internal_bus_detection=false` 关闭） |
 | `v4/comparison/` | 多模型裁判、Review Agent 共识、一星复查、报告生成 |
 | `v4/degradation/` | Provider 健康跟踪（NETWORK / TIMEOUT / 软错误分类计数、半开恢复、指数退避）、Case 预算（`budget.py` 的 per-case wait / hard deadline）、熔断、星级降级；`concurrency.py` 仅保留降级专用的进程级 executor / 信号量与 `_submit_with_gate` 背压闸门 |
 | `v4/doc_generators/` | xlsx + 单模型 docx + 共识 docx 生成（反向） |
@@ -285,11 +285,12 @@ Step 3.6 文档术语索引（不新增 LLM 调用）
 Step 4 多智能体裁判（含降级保护）
    DeepSeek / MiniMax / Qwen 并行判定 → multi_judge_results.json
    初判 prompt 追加 case 命中的「文档术语与缩略语」段（非 EoICD 依据）
+   涉及 SSM 的 case 追加 A429 SSM 先验知识（prompts/a429_ssm.md）
    模块: v4/comparison/{multi_judge,semantic_judge}.py + v4/degradation/*
     ↓
 Step 5 Review Agent 共识
    综合复核 + 星级评分 → consensus_results.json（含一星复查 + 部分共识重跑）
-   低星复查 prompt 复用同一段 case 命中术语
+   低星复查 prompt 复用同一段 case 命中术语与 SSM 先验知识
    模块: v4/comparison/{review_agent,re_review}.py + v4/degradation/context.py
     ↓
 Step 6 报告生成
@@ -556,6 +557,7 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
    3e. 两阶段 Block 级匹配（Label 前缀粗筛 → 6 维评分 → 三层过滤 → 三级分层）— matching/reverse_matcher.py
        说明: A429 显式路径在 Label 命中但硬门控剔除全部候选时输出 `match_type=无匹配`，不生成 0 Block 的 `待确定` case
        说明: AMS profile 开启 `matcher.enable_internal_channel_detection` 时，评分前先做内部通道判断（同句 ≥ `internal_channel_min_terms` 个不同通道词，AMS 当前 2 个；数据路径动词含“收到”），命中直接输出 `match_type=无匹配` + `match_evidence.internal_channel=true`，summary 带 `[内部接口]` 标注；`stats` 增加 `hlr_内部接口` 子计数 — matching/internal_channel.py
+       说明: 所有 profile 默认开启内部串行总线前置过滤（`matcher.enable_internal_bus_detection`，可用 false 关闭）：HLR 命中 RS422/RS232/RS485/SCI/UART/串口/串行总线/内部总线且未引用显式 A429 Label 时，评分前输出 `match_type=无匹配` + `match_evidence.internal_bus=true`，summary 带 `[内部接口]` 标注；`hlr_内部接口` 同时统计两种证据 — matching/internal_bus.py
    3f. 可选追溯表预筛选 + 兜底机制 — matching/traceability.py
 
 3.5 RPDU refine 后处理（仅 RPDU profile，由 pipeline `refine=True` 触发）
@@ -571,11 +573,12 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
 4. 多智能体裁判
    3 Agent 平行裁判（DeepSeek/MiniMax/Qwen）
    初判 prompt 追加 case 命中的「文档术语与缩略语」段（非 EoICD 依据）
+   涉及 SSM 的 case 追加 A429 SSM 先验知识（prompts/a429_ssm.md）
    模块: comparison/{multi_judge,semantic_judge}.py
    LLM 抽象: llm/factory.py → get_llm(provider)
 
 5. Review Agent 共识
-   综合复核 + 星级评价（1-3★）；低星复查 prompt 复用同一段 case 命中术语
+   综合复核 + 星级评价（1-3★）；低星复查 prompt 复用同一段 case 命中术语与 SSM 先验知识
    模块: comparison/{review_agent,re_review}.py
 
 6. 报告生成

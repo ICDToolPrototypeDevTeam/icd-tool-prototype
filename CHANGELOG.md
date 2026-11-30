@@ -6,6 +6,8 @@
 
 ### Added
 
+- **内部串行总线前置过滤（全控制器共享）**：反向匹配在 Block 评分前识别 SCI / UART / RS422 / RS232 / RS485 / 串口 / 串行总线 / 内部总线等内部串行总线；命中且未引用显式 A429 Label 时直接输出 `match_type=无匹配` + `match_evidence.internal_bus=true`，不生成 case、不调用裁判，`stats.hlr_内部接口` 同时统计内部通道与内部总线。支持大小写不敏感、RS 分隔符变体、`SCIA/SCIB/SCIC/SCID`、`SCI1/SCI2`、`SCI-A/SCI_A/SCI A` 等写法；`SCIENTIFIC/SCISSOR/ASCII` 不误命中；否定语境（不通过/非/禁止/未使用/不是等）与混合需求（显式 Label）不判内部。所有 profile 默认开启，可用 `matcher.enable_internal_bus_detection=false` 关闭，`internal_bus_terms` 可追加字面词 — `matching/internal_bus.py`。
+- **ARINC 429 SSM 先验知识注入**：case 涉及 SSM / 状态矩阵 / 物理第 29~31 位时，初判与低星复查 user prompt 追加 BNR（00=FW/01=NCD/10=FT/11=NO，第29位为符号位）与离散量（00=正常/01=NCD/10=FT/11=FW）SSM 位定义及编码组装规则；非 SSM case 的 prompt 与缓存 key 逐字节不变 — `prompts/a429_ssm.md` + `comparison/ssm_knowledge.py`。
 - **历史结果页支持管理员下载上传的输入文件**：历史列表新增 `inputs` 清单（`{index, kind, name, size}`，仅管理员下发），新增 `GET /api/v4/jobs/{job_id}/inputs/{index}` 下载 HLR / EoICD 发布方 / 订阅方 / 追溯表。原始文件名优先取创建任务时的密级清单，旧任务退回保存文件名；文件缺失时下标不下移，避免下载错文件。历史页对应下载菜单为「上传文件」，原任务附件菜单改名为「支撑材料」。
 - **上传文件密级手选（正确性 / 完整性两个上传页）**：每个上传文件（HLR / Publisher / Subscriber / 每张追溯表 / 每个任务附件）行内各自选择密级，取值公开 / 普通商密，强制手选（前端提交前逐个校验；后端按文件字段接收，缺失 / 非法 / 数量不一致 → 422）。密级清单随任务参数写入 manifest 的 `params.security_levels`（条目 `{slot, name, security_level}`，保持上传顺序），续跑沿用原值；历史列表展示去重汇总，结果页逐个文件展示 `文件名（密级）`，旧任务显示「未设置」。
 
@@ -13,8 +15,14 @@
 
 - **前端工具名称标注「(受控)」**：顶栏、登录页、入口页与浏览器标题统一显示为 `ICD工具平台(受控)`。
 
+### Fixed
+
+- **FGMC 文档 table 1 需求被静默跳过**：FGMC 原 `glossary_table_index=1` 使扫描从 table 2 开始，且只救援 table 0；文档没有缩略语表、需求卡片从索引 0/1 连续排布时，table 1（如 `FGMC_OFP_CSCI_HLR_007967`）永远不被提取。FGMC profile 改为 `requirement_scan.mode=all_tables` + `required_fields=[id, content]`；真实 FGMC 三份样例解析结果逐条不变，测试集从 15 条恢复为 16 条 — `profiles/fgmc/config.yaml`。
+- **三方 covered 但最终判“不一致”**：共识最终状态原取 review LLM `consistent_agents` 中第一个 provider 的字面 `coverage_status`；弱模型按语义把不同字面状态的 provider 列入 consistent 时，2 covered + 1 inconsistent 会被翻转。现改为严格多数票（忽略 error/非法值），并归一化大小写、中文别名、尾随标点；无严格多数回落“待确认”，不再任取首个 provider。`agreement_level` 与 `field_disagreements.category` 同步归一化 — `comparison/review_agent.py`。
+
 ### 文档
 
+- 同步更新 `docs/project/workflow.md`（Step 3e 内部总线前置过滤、Step 4 SSM 注入）与 `docs/architecture/current-architecture.md`（matching 模块、数据流 Step 4/5）。
 - 同步更新 `docs/architecture/api.md`（两个上传端点的逐文件密级请求字段、结果 / 历史响应的 `security_levels` 清单与 422 错误表；历史 `inputs` 清单、输入文件下载端点与权限矩阵）。
 
 ## [Unreleased] - 2026-11-26

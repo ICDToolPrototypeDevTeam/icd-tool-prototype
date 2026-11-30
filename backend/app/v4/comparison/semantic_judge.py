@@ -16,6 +16,7 @@ from app.v4.llm.streaming import (
     StreamInterrupted,
 )
 from app.v4.matching.glossary_index import append_glossary_section
+from app.v4.comparison.ssm_knowledge import append_ssm_knowledge
 from app.v4.matching.hlr_classifier import (
     extract_bit_fields,
     extract_bit_range_assertions,
@@ -496,6 +497,9 @@ def _build_reverse_user_prompt(case: ReverseCase) -> str:
         parts, hlr.get('content', ''), case.matched_profiles
     )
     _append_bit_range_derivation(parts, hlr.get('content', ''))
+    append_ssm_knowledge(
+        parts, hlr.get('content', ''), case.matched_profiles
+    )
     append_glossary_section(parts, case.glossary_hits)
     parts.append("")
 

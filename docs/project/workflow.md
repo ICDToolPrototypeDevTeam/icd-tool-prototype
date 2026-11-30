@@ -40,7 +40,8 @@ Step 3: 反向匹配（含条目过滤→信号画像→Block 聚合→HLR 分�
     3d: HLR 分类（4 路正则分类 + 提取 Label/位字段/SDI/方向）— matching/hlr_classifier.py
     3e: 两阶段 Block 级匹配（Label 前缀粗筛 → 6 维评分 → 三层过滤 → 三级分层）— matching/reverse_matcher.py
         A429显式路径在 Label 命中但硬门控剔除全部候选时输出“无匹配”，不生成 0 Block 的“待确定” case
-        前置判断（仅 AMS profile，`matcher.enable_internal_channel_detection`）：同句 ≥ `internal_channel_min_terms` 个不同通道词（AMS 当前 2 个）+ 数据路径动词（含“收到”）→ 纳入“无匹配”并加内部接口标注，不进入 Block 评分与 AI 裁判
+        内部串行总线前置判断（所有 profile 默认开启，`matcher.enable_internal_bus_detection`）：HLR 正文命中 RS422/RS232/RS485/SCI/UART/串口/串行总线/内部总线等内部串行总线，且未引用显式 A429 Label（Label 123 / 标签270 / L240）时，评分前输出“无匹配”+ `internal_bus` 内部接口标注，不进入 Block 评分与 AI 裁判；否定语境（“不通过/非/禁止/未使用”）不判内部
+        内部通道前置判断（仅 AMS profile，`matcher.enable_internal_channel_detection`）：同句 ≥ `internal_channel_min_terms` 个不同通道词（AMS 当前 2 个）+ 数据路径动词（含“收到”）→ 纳入“无匹配”并加内部接口标注，不进入 Block 评分与 AI 裁判；`stats.hlr_内部接口` 同时统计内部通道与内部总线
     3f: 可选追溯表预筛选 + 兜底机制 — matching/traceability.py
 
 Step 3.5: RPDU refine 后处理（仅 RPDU profile，由 pipeline `refine=True` 触发；`refine=False` / `no_refine=True` 时跳过此步走原 Step 4 字节一致）
@@ -68,6 +69,9 @@ Step 4: 多智能体裁判（含降级保护）
     术语注入: 初判 user prompt 在 SWHLR 位声明之后追加「文档术语与缩略语（仅本
     case 命中项）」；条目只用于理解 SWHLR 用词，不是 EoICD 依据，与 EoICD 冲突时
     以 EoICD 为准。未命中 case 的 prompt 与缓存 key 逐字节不变
+    SSM 先验知识: case 涉及 SSM / 状态矩阵 / 物理第 29~31 位时，在初判与低星复查
+    user prompt 追加 ARINC 429 BNR / 离散量 SSM 位定义（prompts/a429_ssm.md）；
+    非 SSM case 的 prompt 与缓存 key 逐字节不变
 
 Step 4.5: 超时任务后台收尾（drain）
     统一 join Step 4 中超时的裁判任务，总预算默认 300s（DEGRADATION_DRAIN_BUDGET）

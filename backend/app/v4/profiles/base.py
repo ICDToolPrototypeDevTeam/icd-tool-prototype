@@ -198,6 +198,13 @@ class MatcherEnhancementConfig:
         internal_channel_exclude_pattern: Clause context that vetoes the
             match. Empty (default) disables the veto; AMS currently leaves
             it empty so alarm/warning clauses are not excluded.
+
+    ``enable_internal_bus_detection`` / ``internal_bus_terms`` are a
+    separate, all-controller shared pre-filter (2026-11): HLRs that mention
+    RS422/RS232/RS485/SCI/UART/串口/串行总线/内部总线 are marked 无匹配 with
+    ``match_evidence.internal_bus=true`` before Block scoring. It is
+    independent from ``internal_channel_*`` (which stays AMS-only) and
+    defaults to enabled; profiles may disable it or append literal terms.
     """
 
     enable_cn_suffix_strip: bool = False
@@ -213,6 +220,16 @@ class MatcherEnhancementConfig:
     internal_channel_min_terms: int = 3
     internal_channel_data_path_pattern: str = r"(?:A429\s*)?(?:接收|发送|解析|写入)"
     internal_channel_exclude_pattern: str = ""
+
+    # 全控制器共享的内部串行总线前置过滤（2026-11 引入）。默认开启：
+    # HLR 正文命中 RS422 / RS232 / RS485 / SCI / 串口 / 串行总线 / 内部总线
+    # 等内部串行总线（且未引用显式 A429 Label）时，按「无匹配 + 内部接口」
+    # 处理，不进入 Block 评分与 AI 裁判。与上面的 AMS 内部通道规则相互
+    # 独立：本字段默认 True，AMS 行为只受 internal_channel_* 控制。
+    enable_internal_bus_detection: bool = True
+    # 追加的字面词（大小写不敏感）；内置串行总线模式始终生效。留空表示
+    # 只用内置模式；需要关闭整个规则时使用 enable_internal_bus_detection。
+    internal_bus_terms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -527,6 +544,29 @@ def _parse_matcher_enhancement(data: dict[str, Any] | None) -> MatcherEnhancemen
                 f"matcher.{key} is not a valid regex: {pattern!r} ({e})"
             ) from e
 
+    # 全控制器共享的内部串行总线前置过滤：默认开启；profile 可关闭或
+    # 追加字面词（内置模式始终生效）。
+    enable_internal_bus_detection = bool(
+        data.get("enable_internal_bus_detection", True)
+    )
+    bus_terms_raw = data.get("internal_bus_terms", ())
+    if bus_terms_raw is None:
+        bus_terms_raw = ()
+    elif isinstance(bus_terms_raw, str):
+        bus_terms_raw = (bus_terms_raw,)
+    if not isinstance(bus_terms_raw, (list, tuple)):
+        raise ProfileLoadError(
+            "matcher.internal_bus_terms must be a list of strings, "
+            f"got {type(bus_terms_raw).__name__}"
+        )
+    if not all(isinstance(term, str) for term in bus_terms_raw):
+        raise ProfileLoadError(
+            "matcher.internal_bus_terms must contain only strings"
+        )
+    internal_bus_terms = tuple(
+        term.strip() for term in bus_terms_raw if term.strip()
+    )
+
     return MatcherEnhancementConfig(
         enable_cn_suffix_strip=bool(data.get("enable_cn_suffix_strip", False)),
         enable_direction_soft_on_exact_signal=bool(
@@ -539,6 +579,8 @@ def _parse_matcher_enhancement(data: dict[str, Any] | None) -> MatcherEnhancemen
         internal_channel_min_terms=internal_channel_min_terms,
         internal_channel_data_path_pattern=data_path_pattern,
         internal_channel_exclude_pattern=exclude_pattern,
+        enable_internal_bus_detection=enable_internal_bus_detection,
+        internal_bus_terms=internal_bus_terms,
     )
 
 

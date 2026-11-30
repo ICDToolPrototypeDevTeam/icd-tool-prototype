@@ -44,6 +44,7 @@ from app.v4.matching.glossary_index import (
 )
 from app.v4.matching.hlr_classifier import enrich_all_labels
 from app.v4.matching.hlr_labeler import label_hlrs
+from app.v4.matching.internal_bus import is_internal_match_evidence
 from app.v4.matching.reverse_case_builder import build_reverse_cases
 from app.v4.matching.reverse_matcher import match_reverse
 from app.v4.matching.signal_profiler import build_profiles, build_blocks, ICDBlock
@@ -344,7 +345,8 @@ def _merge_reverse_match_outputs(
         "hlr_待确定": sum(1 for r in merged_results if r.match_type == "待确定"),
         "hlr_无匹配": sum(1 for r in merged_results if r.match_type == "无匹配"),
         "hlr_内部接口": sum(
-            1 for r in merged_results if r.match_evidence.get("internal_channel")
+            1 for r in merged_results
+            if is_internal_match_evidence(r.match_evidence)
         ),
         "eoicd_blocks_total": total_blocks if total_blocks > 0 else result_b.stats.get("eoicd_blocks_total", 0),
         "eoicd_blocks_matched": sum(1 for r in merged_results if r.matched_profile_keys),
@@ -470,12 +472,13 @@ def _match_reverse_with_trace(
         # any HLR, retry against the full EoICD set.  The traceability
         # table may be incomplete or its block_keys may be incompatible
         # with the HLR's matching path (e.g. label mismatch).
-        # 内部通道条目是有意判无匹配，不应触发全量 EoICD 重试。
+        # 内部接口条目（内部通道 / 内部总线）是有意判无匹配，不应触发
+        # 全量 EoICD 重试。
         fallback_ids = {
             r.hlr_id
             for r in result_a.results
             if r.match_type == "无匹配"
-            and not r.match_evidence.get("internal_channel")
+            and not is_internal_match_evidence(r.match_evidence)
         }
         if fallback_ids:
             fallback_hlrs = [h for h in group_a_hlrs if h.requirement_id in fallback_ids]
