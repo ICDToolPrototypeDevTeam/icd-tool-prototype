@@ -27,6 +27,7 @@ from app.audit import catalog
 from app.audit.service import elapsed_ms, record_event
 from app.auth.deps import current_user
 from app.auth.models import User
+from app.auth.security_levels import VALID_SECURITY_LEVELS, security_levels_label
 from app.job_manager import job_manager
 from app.v4.config import get_output_root
 from app.v4.hlr_schema_store import (
@@ -121,6 +122,41 @@ def _unique_attachment_name(dest_dir: Path, name: str) -> str:
         candidate = f"{stem}_{n}{suffix}"
         n += 1
     return candidate
+
+
+def _require_security_level(level: str, field: str) -> str:
+    """单个上传文件的密级必填校验。"""
+    if level not in VALID_SECURITY_LEVELS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{field} is required and must be one of: "
+                f"{', '.join(sorted(VALID_SECURITY_LEVELS))}"
+            ),
+        )
+    return level
+
+
+def _require_security_levels(levels: list[str], expected: int, field: str) -> list[str]:
+    """多文件密级列表校验：数量与文件数一致，且每个值合法。"""
+    if len(levels) != expected:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{field} must provide one security level per file "
+                f"(got {len(levels)} for {expected} files)"
+            ),
+        )
+    for level in levels:
+        if level not in VALID_SECURITY_LEVELS:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{field} contains invalid security level {level!r}; "
+                    f"allowed: {', '.join(sorted(VALID_SECURITY_LEVELS))}"
+                ),
+            )
+    return levels
 
 
 async def _save_upload(
@@ -292,6 +328,12 @@ async def coverage_analysis(
     controller_profile: Optional[str] = Form(None),
     no_refine: bool = Form(False),
     hlr_schema: Optional[str] = Form(None),
+    # 上传文件密级（每个文件必选）：public / commercial_secret
+    hlr_word_file_security_level: str = Form(""),
+    eoicd_publisher_file_security_level: str = Form(""),
+    eoicd_subscriber_file_security_level: str = Form(""),
+    traceability_files_security_levels: list[str] = Form(default=[]),
+    attachment_files_security_levels: list[str] = Form(default=[]),
     # 未登录由 fastapi-users 返回 401；归属写入创建的任务（后续任务按 owner_id 隔离）
     user: User = Depends(current_user),
     # 审计用；FastAPI 自动注入，直接调用（测试）时可省略
@@ -315,6 +357,30 @@ async def coverage_analysis(
     for ef in (eoicd_publisher_file, eoicd_subscriber_file):
         if ef is not None and not ef.filename.lower().endswith(".xlsx"):
             raise HTTPException(status_code=422, detail=f"{ef.filename} must be .xlsx")
+
+    _require_security_level(hlr_word_file_security_level, "hlr_word_file_security_level")
+    if eoicd_publisher_file is not None:
+        _require_security_level(
+            eoicd_publisher_file_security_level,
+            "eoicd_publisher_file_security_level",
+        )
+    if eoicd_subscriber_file is not None:
+        _require_security_level(
+            eoicd_subscriber_file_security_level,
+            "eoicd_subscriber_file_security_level",
+        )
+    if enable_traceability_prefilter and traceability_files:
+        _require_security_levels(
+            traceability_files_security_levels,
+            len(traceability_files),
+            "traceability_files_security_levels",
+        )
+    if attachment_files:
+        _require_security_levels(
+            attachment_files_security_levels,
+            len(attachment_files),
+            "attachment_files_security_levels",
+        )
 
     if judge_providers:
         for p in judge_providers:
@@ -413,6 +479,40 @@ async def coverage_analysis(
                 "size": saved.stat().st_size,
             })
 
+    # —— 上传文件密级清单（顺序 = 上传顺序，随任务 manifest 保存供历史/结果展示） ——
+    security_level_entries: list[dict] = [
+        {
+            "slot": "hlr_word_file",
+            "name": _original_filename(hlr_word_file.filename or ""),
+            "security_level": hlr_word_file_security_level,
+        },
+    ]
+    if eoicd_publisher_file is not None:
+        security_level_entries.append({
+            "slot": "eoicd_publisher_file",
+            "name": _original_filename(eoicd_publisher_file.filename or ""),
+            "security_level": eoicd_publisher_file_security_level,
+        })
+    if eoicd_subscriber_file is not None:
+        security_level_entries.append({
+            "slot": "eoicd_subscriber_file",
+            "name": _original_filename(eoicd_subscriber_file.filename or ""),
+            "security_level": eoicd_subscriber_file_security_level,
+        })
+    if trace_dir is not None:
+        for idx, tf in enumerate(traceability_files):
+            security_level_entries.append({
+                "slot": "traceability_files",
+                "name": _original_filename(tf.filename or ""),
+                "security_level": traceability_files_security_levels[idx],
+            })
+    for record, level in zip(attachment_records, attachment_files_security_levels):
+        security_level_entries.append({
+            "slot": "attachment_files",
+            "name": record["name"],
+            "security_level": level,
+        })
+
     # 自定义样式快照落盘（供追溯与续跑；未传样式时不写，任务目录内容不变）
     if resolved_schema is not None:
         (input_dir / "hlr_schema.json").write_text(
@@ -439,6 +539,9 @@ async def coverage_analysis(
     audit_detail = {
         '任务编号': job.job_id,
         '任务类型': catalog.task_type_label('correctness'),
+        '密级': security_levels_label(
+            entry["security_level"] for entry in security_level_entries
+        ),
         '系统类型': catalog.profile_label(controller_profile),
         'HLR 文件': hlr_path.name,
         'EoICD 发布方文件': pub_path.name if pub_path else '未提供',
@@ -468,6 +571,7 @@ async def coverage_analysis(
             controller_profile=controller_profile,
             no_refine=no_refine,
             hlr_schema=resolved_schema,
+            security_levels=security_level_entries,
             attachment_files=attachment_records,
         )
     except Exception as exc:  # noqa: BLE001 — 记录失败后按原逻辑返回 503 等

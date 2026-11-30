@@ -132,6 +132,88 @@ def _trace_paths_from_params(job_dir: Path, params: dict) -> tuple[Path, ...]:
     return tuple(p for p in (_require_file(job_dir, r) for r in rels if r) if p is not None)
 
 
+def input_file_records(
+    job_dir: Path,
+    params: Optional[dict],
+    names_by_slot: Optional[dict[str, list[str]]] = None,
+) -> list[dict]:
+    """按 manifest 参数顺序列出任务上传的输入文件（HLR / EoICD / 追溯表）。
+
+    返回记录含 ``index / kind / name / size / rel / exists`` 六个字段。**缺失的
+    文件也会占一个 ``index``**：历史列表只展示 ``exists=True`` 的记录，而下载
+    接口按完整列表取下标，因此某个文件被删后，其他文件的下标不会前移，避免
+    「点 A 下到 B」。``rel`` 仅供下载接口定位，不进入历史响应。
+
+    ``names_by_slot`` 是创建任务时记下的原始文件名（``security_levels`` 的
+    ``slot -> [name, ...]``）；旧任务没有这份记录时退回保存时的文件名。
+    权限过滤由调用方负责（本函数只读任务目录内的文件）。
+    """
+    if not isinstance(params, dict):
+        params = {}
+    slots = names_by_slot if isinstance(names_by_slot, dict) else {}
+    used: dict[str, int] = {}
+    records: list[dict] = []
+    job_root = Path(job_dir).resolve()
+
+    def take_name(slot: str, fallback: str) -> str:
+        names = slots.get(slot) or []
+        pos = used.get(slot, 0)
+        used[slot] = pos + 1
+        if pos < len(names):
+            candidate = names[pos]
+            if isinstance(candidate, str) and candidate:
+                return candidate
+        return fallback
+
+    def add(kind: str, rel: object, slot: str) -> None:
+        if not isinstance(rel, str) or not rel:
+            return
+        path = _abs_path(job_dir, rel)
+        exists = False
+        size = 0
+        if path is not None:
+            try:
+                resolved = path.resolve()
+                resolved.relative_to(job_root)
+            except (OSError, ValueError):
+                # manifest 被篡改 / 路径越出任务目录：按「不存在」处理，列表不展示
+                resolved = None
+            if resolved is not None:
+                try:
+                    exists = resolved.is_file()
+                    if exists:
+                        size = resolved.stat().st_size
+                except OSError:
+                    exists = False
+        records.append({
+            "index": len(records),
+            "kind": kind,
+            "name": take_name(slot, Path(rel).name),
+            "size": size,
+            "rel": rel,
+            "exists": exists,
+        })
+
+    for kind, key, slot in (
+        ("hlr", "hlr_path", "hlr_word_file"),
+        ("publisher", "publisher_path", "eoicd_publisher_file"),
+        ("subscriber", "subscriber_path", "eoicd_subscriber_file"),
+    ):
+        add(kind, params.get(key), slot)
+
+    # 反向任务的密级槽位叫 traceability_files，正向任务叫 trace_files；
+    # manifest 里两者都存成 trace_files，按存在的槽位决定用哪份原始文件名。
+    trace_slot = "traceability_files" if slots.get("traceability_files") else "trace_files"
+    trace = params.get("trace_files")
+    if isinstance(trace, list):
+        for rel in trace:
+            add("traceability", rel, trace_slot)
+    else:
+        for key in _LEGACY_TRACE_PARAM_KEYS:
+            add("traceability", params.get(key), trace_slot)
+    return records
+
+
 def _begin_job_run(job: Job, job_dir: Path, requested_mock: Optional[bool]) -> Optional[tuple]:
     """进入管线线程的统一开场：绑定日志上下文 + 写日志头 + 记录模式与来源。
 
@@ -681,6 +763,7 @@ def launch_v4_pipeline(
     controller_profile: str = "ams",
     no_refine: bool = False,
     hlr_schema: Optional[dict] = None,
+    security_levels: Optional[list[dict]] = None,
     attachment_files: Optional[list[dict]] = None,
 ) -> None:
     """工厂：落盘参数快照 + 登记，然后按执行模式入队。
@@ -718,6 +801,7 @@ def launch_v4_pipeline(
         "controller_profile": controller_profile,
         "no_refine": no_refine,
         "hlr_schema": hlr_schema,
+        "security_levels": list(security_levels or []),
         "attachment_files": attachments_snapshot,
     })
     # 登记即「已承诺运行」：在此之前失败的上传请求不会留下 pending 幽灵任务
@@ -795,9 +879,15 @@ def relaunch_from_manifest(job: Job, job_dir: Path) -> None:
             trace_files=_trace_paths_from_params(job_dir, params),
             use_mock_llm=params.get("use_mock_llm"),
             controller_profile=params.get("controller_profile"),
+            security_levels=params.get("security_levels") or [],
         )
 
-    return launch_v4_pipeline(job=job, job_dir=job_dir, **run_kwargs)
+    return launch_v4_pipeline(
+        job=job,
+        job_dir=job_dir,
+        security_levels=params.get("security_levels") or [],
+        **run_kwargs,
+    )
 
 
 # ============================================================
@@ -877,6 +967,7 @@ def launch_forward_pipeline(
     trace_files: tuple[Path, ...],
     use_mock_llm: Optional[bool],
     controller_profile: Optional[str] = None,
+    security_levels: Optional[list[dict]] = None,
 ) -> None:
     """工厂：落盘参数快照 + 登记，然后交给进程内队列；语义同 launch_v4_pipeline。
 
@@ -909,6 +1000,7 @@ def launch_forward_pipeline(
         "trace_files": [_rel_path(job_dir, p) for p in trace_files],
         "use_mock_llm": use_mock_llm,
         "controller_profile": controller_profile,
+        "security_levels": list(security_levels or []),
     })
     job_manager.register(job)
     job_scheduler.submit(job, functools.partial(

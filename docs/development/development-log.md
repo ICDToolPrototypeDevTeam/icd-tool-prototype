@@ -51,6 +51,90 @@
 
 ## 3. 开发记录
 
+### 2026-11-30 历史结果页下载上传的输入文件（仅管理员）
+
+#### 任务目标
+
+历史结果页为管理员提供任务上传输入文件（HLR / EoICD 发布方 / 订阅方 / 追溯表）的下载入口。原「上传文件」菜单实际只覆盖任务附件（`attachment_files`），输入文件此前没有下载能力。
+
+#### 完成内容
+
+1. 新增 `runner.input_file_records()`：按 manifest 参数顺序生成 HLR / Publisher / Subscriber / 追溯表记录，兼容新式 `trace_files` 列表与旧式 `device_icd_trace_file` / `system_device_trace_file`；缺失或越界文件保留原 `index` 但不标记存在，下载接口因此不会因删除文件而错位；原始文件名优先取 `params.security_levels`，旧任务退回保存文件名。
+2. 历史响应新增 `inputs`（`V4HistoryInput`：`index / kind / name / size`），仅管理员下发；普通用户与 `attachments` 同一口径置为空数组。
+3. 新增 `GET /api/v4/jobs/{job_id}/inputs/{index}`：仅管理员，按完整列表下标定位，resolved 后校验必须落在任务目录内，响应 `application/octet-stream` + 原始文件名；manifest 缺失 / index 越界 / 路径越界 / 文件已删统一 404。
+4. 前端历史列表新增「上传文件」下拉菜单，原任务附件菜单改名为「支撑材料」；两者均仅在管理员且清单非空时渲染，复用附件菜单样式并增加文件类别标签。
+
+#### 修改文件
+
+1. `backend/app/api/v4/runner.py`、`history.py`、`schemas.py`
+2. `frontend/src/components/HistoryList.tsx`、`frontend/src/api/index.ts`、`frontend/src/types.ts`、`frontend/src/index.css`
+3. 新增本地探针 `backend/tests/auth/_probe_input_download.py`、`_probe_real_inputs.py`（gitignored，不提交）
+4. 文档：`docs/architecture/api.md`、`CHANGELOG.md`
+
+#### 验证方式
+
+1. `cd backend && py -3.12 -m py_compile app/api/v4/runner.py app/api/v4/history.py app/api/v4/schemas.py`
+2. `cd backend && py -3.12 tests/auth/_probe_input_download.py`：覆盖管理员列表顺序与原始文件名、逐项下载内容、删除中间文件后下标不下移且不串文件、旧式追溯键、越界路径 404、普通用户 `inputs=[]` 且下载 403、未登录 401。
+3. `cd frontend && npm run build`
+4. `backend/tests/auth/_probe_real_inputs.py`（gitignored）：对本地真实任务目录做只读校验，2026-11-30 新任务（有密级清单）与 2026-11-27 旧任务（无密级清单）均列出 HLR / Publisher / Subscriber 三项，名称与大小正确。
+5. 既有权限脚本 `test_history_permissions.py` / `test_attachment_permissions.py` 也在建号处失败（审批改造后返回 202，脚本仍断言 201），属既有问题，与本次改动无关。
+
+#### 验证结果
+
+后端编译、探针脚本（含真实任务目录只读校验）与前端构建均通过；浏览器页面手工验证尚未执行。
+
+#### 遗留问题
+
+1. 输入文件下载仅管理员可用；普通用户即使是任务所有者也不能下载（按需求确认，与附件下载一致）。
+2. 普通用户历史响应不下发 `inputs`（双保险）。
+
+#### 下一步建议
+
+1. 在浏览器中复核历史页「上传文件 / 支撑材料」两个菜单与下载保存名。
+2. 该功能与上传文件密级为两项独立能力，建议分别建 Issue / PR 跟踪；当前工作区合并修改，PR 文档需同步拆分或补充关联编号。
+
+### 2026-11-30 上传文件密级手选与工具名称标注（受控）
+
+#### 任务目标
+
+正确性 / 完整性分析上传页为**每个上传文件**单独选择密级（公开 / 普通商密，强制手选，同一任务内允许不同文件不同密级），密级清单随任务提交并保存，在历史列表与结果页展示；前端工具名称统一追加「(受控)」。
+
+#### 完成内容
+
+1. 两个上传端点（`/coverage-analysis`、`/completeness-analysis`）改为按文件接收密级：`hlr_word_file_security_level`、`eoicd_publisher_file_security_level`、`eoicd_subscriber_file_security_level`，以及多文件列表 `traceability_files_security_levels` / `attachment_files_security_levels` / `trace_files_security_levels`。有文件却缺密级、密级非法、列表数量与文件数不一致均返回 422（创建任务前 fail fast）。
+2. 上传成功后组装 `{slot, name, security_level}` 清单（保持上传顺序），写入 `job.params.security_levels`；续跑从 manifest 原值恢复。审计详情记录去重后的密级汇总。
+3. 历史列表与结果接口改为返回 `security_levels` 清单 + `security_level_label` 汇总（旧任务为 `[]` / `未设置`）；`_job_security_levels` 统一做 manifest 规范化。
+4. 前端新增 `FileSecurityLevelSelect`（行内下拉，空值默认、未选时橙色提示），HLR / Publisher / Subscriber / 每张追溯表 / 每个任务附件各一个；页面提交前逐个校验未选密级的文件并拦截。历史列表展示汇总，结果页逐个文件展示 `文件名（密级）`。
+5. 顶栏、登录页、入口页与浏览器标题统一改为 `ICD工具平台(受控)`。
+
+#### 修改文件
+
+1. `backend/app/auth/security_levels.py`、`backend/app/api/v4/coverage.py`、`completeness.py`、`runner.py`、`schemas.py`、`history.py`、`jobs.py`
+2. `frontend/src/components/CompletenessFileUpload.tsx`、`CorrectnessFileUpload.tsx`、`HistoryList.tsx`、`CorrectnessResultView.tsx`、`CompletenessResultView.tsx`、`frontend/src/index.css`
+3. `frontend/src/pages/CompletenessPage.tsx`、`CorrectnessPage.tsx`、`LoginPage.tsx`、`LandingPage.tsx`、`App.tsx`、`frontend/index.html`、`frontend/src/types.ts`、`frontend/src/securityLevels.ts`
+4. 新增 `frontend/src/components/FileSecurityLevelSelect.tsx`
+5. 文档：`docs/architecture/api.md`、`CHANGELOG.md`
+
+#### 验证方式
+
+1. `python -m py_compile` 七个后端文件；
+2. `backend/tests/auth/_probe_security_level.py`（本地不提交）：反向 / 正向端点混合密级 200 + runner 收到有序清单、历史条目清单与汇总文案、缺 HLR 密级 / 缺单文件密级 / 列表数量不一致 / 非法值 422、旧 manifest 空清单、结果参数读取；
+3. `cd frontend && npm run build`；
+4. 手工：两个上传页为不同文件选择不同密级后提交，检查历史汇总与结果页逐文件展示；任一文件不选密级时点击「开始处理」应被拦截。
+
+#### 验证结果
+
+后端编译、探针脚本与前端构建均通过；手工页面验证尚未执行。
+
+#### 遗留问题
+
+1. 密级目前仅记录与展示，不参与任务 / 结果的访问控制（与账号密级现有定位一致）。
+2. `backend/tests/auth/test_attachment_permissions.py` 的建号断言仍按 201，受三员审批改动影响返回 202，属既有脚本未同步，与本次改动无关。
+
+#### 下一步建议
+
+1. 按手工验证清单在浏览器中复核两个上传页与历史 / 结果展示。
+
 ### 2026-11-26 三员分立与授权审批（ADR-011）
 
 #### 任务目标

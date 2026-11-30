@@ -46,6 +46,7 @@ API 设计应遵守以下原则：
 | `/api/v4/jobs/{job_id}/logs`                   | `GET`  | 任务日志增量拉取（`offset` 取上次返回的 `next_offset`，首次 0；`limit` 默认 500、上限 2000；进程重启后可从 `job.log` 尾部恢复；**只认内存里的任务**） |
 | `/api/v4/jobs/{job_id}/logs/download`          | `GET`  | 下载运行日志 `job.log`（**磁盘口径**：任务失败 / 中断 / 被终止 / 进程重启后仍可下载，供排查出错原因与执行过程） |
 | `/api/v4/jobs/{job_id}/attachments/{index}`    | `GET`  | 下载任务附件（上传时只保存、不参与分析；**仅管理员**） |
+| `/api/v4/jobs/{job_id}/inputs/{index}`         | `GET`  | 下载任务上传的输入文件（HLR / EoICD / 追溯表；**仅管理员**） |
 | `/api/v4/jobs/{job_id}/resume`                 | `POST` | 继续被中断 / 被终止的任务（按 manifest 参数快照重跑，已完成的 LLM 判定与已落盘的解析产物复用缓存） |
 | `/api/v4/jobs/{job_id}/abandon`                | `POST` | 放弃被中断 / 被终止 / 排队中的任务（门槛 = 没有任何线程在跑；仅标记，不删除文件） |
 | `/api/v4/jobs/{job_id}/cancel`                 | `POST` | 终止运行中 / 排队中的任务（`running` / `pending` → 200，其余状态 → 409；排队中（尚未绑定管线线程）的任务**立即**落 `canceled`、不等出队，运行中的任务在检查点停止；不删除任何文件，任务最终以 `canceled` 结束） |
@@ -122,6 +123,13 @@ Content-Type: multipart/form-data
 | `controller_profile` | str (form) | 否（空 = 自动识别） | 系统类型 ∈ `{ams, fgmc, hscu, rpdu, generic}`，决定 HLR 解析规则、分类关键词、追溯表配置与 AI 标注示例；`generic`（其他系统/通用）必须同时提供 `hlr_schema`，且不会被自动识别命中 |
 | `no_refine` | bool (form) | 否（默认 false） | 仅 RPDU profile 生效；`true` 时关闭 Step 3.5 refine 后处理（matched ICD Block 无关过滤 + 精确/同义词补采），与最初版 RPDU 行为对齐做 A-B 对照 |
 | `hlr_schema` | str (form, JSON) | 否（默认不启用） | 自定义 HLR 表格样式引用（见下）；仅 `.docx` 且必须同时提供 `controller_profile` |
+| `hlr_word_file_security_level` | str (form) | 是 | SWHLR Word 文件密级 ∈ `{public, commercial_secret}`（公开 / 普通商密）；缺失或非法值 → 422 |
+| `eoicd_publisher_file_security_level` | str (form) | 传了 publisher 时必填 | Publisher Excel 文件密级，取值同上 |
+| `eoicd_subscriber_file_security_level` | str (form) | 传了 subscriber 时必填 | Subscriber Excel 文件密级，取值同上 |
+| `traceability_files_security_levels` | list[str] (form) | 启用追溯预筛且传了追溯表时必填 | 每张追溯表一个密级，数量必须与 `traceability_files` 一致 |
+| `attachment_files_security_levels` | list[str] (form) | 传了附件时必填 | 每个附件一个密级，数量必须与 `attachment_files` 一致 |
+
+密级按**每个上传文件**单独选择（同一个任务内允许不同文件不同密级），前端强制手选；所有密级随任务参数写入 manifest 的 `params.security_levels`，条目为 `{slot, name, security_level}` 并保持上传顺序。
 
 文件名校验：`[^A-Za-z0-9._\-一-龥]` 之外字符会被替换为 `_`；`safe_filename()`。
 
@@ -294,11 +302,18 @@ GET /api/v4/jobs/{job_id}/result
     "drained_late_count": 0
   },
   "token_usage": { "total_tokens": 123456 },
+  "security_levels": [
+    { "slot": "hlr_word_file", "name": "SWHLR.docx", "security_level": "public" },
+    { "slot": "eoicd_publisher_file", "name": "Pub.xlsx", "security_level": "commercial_secret" }
+  ],
+  "security_level_label": "公开、普通商密",
   "errors": []
 }
 ```
 
 `token_usage` 口径同状态接口（累计总量；旧任务为 `null`；MOCK 的 0 为有效值）。
+
+`security_levels` 为创建任务时逐个文件手选的密级清单（`slot` 对应上传字段，`name` 为原始文件名）；`security_level_label` 为去重后的汇总文案（按出现顺序用「、」连接）。**旧任务无清单时 `security_levels` 为 `[]`、`security_level_label` 为「未设置」**。
 
 `outputs.*` 5 个布尔为 false 时表示对应 docx/xlsx 未生成（pipeline 中途失败、文件被 GC 等）。
 
@@ -344,6 +359,8 @@ Content-Type：
 | 文件 >50 MB | 413 | 整请求 >200 MB |
 | 文件名含非法字符 | 422 | |
 | `judge_providers` 出现 `claude` 等 | 422 | 错误信息含 `allowed: deepseek, minimax, qwen` |
+| 任一上传文件缺少对应密级或密级不在 `{public, commercial_secret}` | 422 | 两个上传端点一致，创建任务前 fail fast |
+| 多文件密级数量与文件数不一致 | 422 | `traceability_files_security_levels` / `attachment_files_security_levels` / `trace_files_security_levels` 必须一个文件一个值 |
 | `controller_profile` 不在白名单 | 422 | `controller_profile: unsupported '<name>'; allowed: ams, fgmc, hscu, rpdu, generic` |
 | 使用 `hlr_schema` 但 `hlr_word_file` 非 .docx | 422 | `自定义表格样式仅支持 Word 文档` |
 | 使用 `hlr_schema` 但未提供 `controller_profile` | 422 | `使用自定义样式时请选择系统类型` |
@@ -429,6 +446,12 @@ Content-Type: multipart/form-data
 | `controller_profile` | str (form) | 否（空 = 自动识别） | 系统类型：`ams` / `eps` / `fgmc` / `hscu`；为空时按上传文件名自动识别；取值不在项目表 → 422 |
 | `trace_files` | UploadFile (.xlsx) × N | 追溯模式至少 1 张 | 追溯表多文件单字段（同名字段重复提交，照反向 `traceability_files` 模式）；几张、各是什么表由正向树按表头关键字自动识别（AMS 2 张 / EPS 4 层链 3 张），接口不做张数与配对约束 |
 | `use_mock_llm` | bool (form) | 否（默认不覆盖） | 显式覆盖 mock 开关；未提供时以 `.env` 的 `USE_MOCK_LLM` 为准（当前前端总是显式提交本字段） |
+| `hlr_word_file_security_level` | str (form) | 是 | HLR 需求文件密级 ∈ `{public, commercial_secret}`（公开 / 普通商密）；缺失或非法值 → 422 |
+| `eoicd_publisher_file_security_level` | str (form) | 传了 publisher 时必填 | Publisher Excel 文件密级，取值同上 |
+| `eoicd_subscriber_file_security_level` | str (form) | 传了 subscriber 时必填 | Subscriber Excel 文件密级，取值同上 |
+| `trace_files_security_levels` | list[str] (form) | 传了追溯表时必填 | 每张追溯表一个密级，数量必须与 `trace_files` 一致 |
+
+密级按**每个上传文件**单独选择，随任务参数写入 manifest 的 `params.security_levels`（条目 `{slot, name, security_level}`，保持上传顺序）。
 
 `analysis_mode` 不是请求字段（历史字段被忽略）：追溯表不上传（0 张）→ `full`；上传任意张（≥1 张，含 1 张）→ `trace`。接口不做成对校验，张数与类型由正向树按表头自动识别（AMS 2 张 / EPS 4 层链 3 张）。
 
@@ -475,11 +498,18 @@ GET /api/v4/jobs/{job_id}/result
     "forward_docx": true
   },
   "token_usage": { "total_tokens": 123456 },
+  "security_levels": [
+    { "slot": "hlr_word_file", "name": "HLR.docx", "security_level": "public" },
+    { "slot": "eoicd_publisher_file", "name": "Pub.xlsx", "security_level": "commercial_secret" }
+  ],
+  "security_level_label": "公开、普通商密",
   "errors": []
 }
 ```
 
 `token_usage` 口径同状态接口（累计总量；旧任务为 `null`；MOCK 的 0 为有效值）。正向值由各 judge 的 sidecar 与父进程实时增量对账得出（取本轮较大者），再叠加续跑前的历史总量。
+
+`security_levels` 为创建任务时逐个文件手选的密级清单（`slot` 对应上传字段，`name` 为原始文件名）；`security_level_label` 为去重后的汇总文案。**旧任务无清单时 `security_levels` 为 `[]`、`security_level_label` 为「未设置」**。
 
 字段口径（Issue #119 新正向管线）：
 
@@ -707,8 +737,18 @@ GET /api/v4/history
     "has_reverse_matches": true,
     "mock": false,
     "token_usage": { "total_tokens": 123456 },
+    "security_levels": [
+      { "slot": "hlr_word_file", "name": "SWHLR.docx", "security_level": "public" }
+    ],
+    "security_level_label": "公开",
     "attachments": [
       { "index": 0, "name": "接口附件.pdf", "size": 123456 }
+    ],
+    "inputs": [
+      { "index": 0, "kind": "hlr", "name": "SWHLR.docx", "size": 123456 },
+      { "index": 1, "kind": "publisher", "name": "Publisher.xlsx", "size": 234567 },
+      { "index": 2, "kind": "subscriber", "name": "Subscriber.xlsx", "size": 345678 },
+      { "index": 3, "kind": "traceability", "name": "追溯表.xlsx", "size": 456789 }
     ]
   }
 ]
@@ -721,8 +761,10 @@ GET /api/v4/history
 - `size_bytes` 为该任务目录占用的字节数（**含 `input/` 里用户上传的原始文件**与全部中间产物），供删除前告知释放空间。
 - `mock` 含义同状态接口：模拟数据不可用于验收。
 - `token_usage` 读 manifest 的 `token_usage` 字段，口径同状态接口：累计总量；**旧任务无该键 → `null`**（前端不显示），新任务的 `0`（如 MOCK）照常显示。
+- `security_levels` / `security_level_label` 读 manifest `params.security_levels`（创建任务时逐个文件手选）：清单条目 `{slot, name, security_level}`，汇总文案按去重后的密级用「、」连接；**旧任务无该键 → `[]` / `未设置`**。
 - `owner_username` 为任务归属账号（仅管理员视角展示）；权限判断使用 manifest 的 `owner_id`，该字段不参与鉴权。
 - `attachments` 为任务附件清单（上传时只保存、不参与分析）：每项 `{index, name, size}`，`index` 是在 manifest `params.attachment_files` 中的下标，下载接口用它定位文件。**仅管理员可见**：普通用户（即使是任务所有者）的列表项由后端置为空数组，文件名也不下发。
+- `inputs` 为上传输入文件下载清单：每项 `{index, kind, name, size}`，`kind` 取 `hlr` / `publisher` / `subscriber` / `traceability`。`index` 是 manifest 参数快照中的**完整顺序下标**（HLR → Publisher → Subscriber → 追溯表；旧式追溯键按 `device_icd_trace_file` → `system_device_trace_file`），**缺失文件也占位**，因此某个文件被删后其他文件下标不会前移；列表只展示实际存在的文件。`name` 优先取创建任务时 `params.security_levels` 记录的原始文件名，旧任务退回保存时的文件名。**仅管理员可见**：与 `attachments` 同一口径，普通用户的列表项为空数组；下载接口见 14.6。
 - 需登录。普通用户只返回 `owner_id` 等于自己的目录；管理员返回全部目录。未归属目录（旧版本遗留 / manifest 损坏 / 无 manifest 的残留目录）只对管理员可见。该接口只读磁盘，不改变任何状态。
 
 ### 14.2 删除历史结果（硬删除）
@@ -805,7 +847,20 @@ GET /api/v4/jobs/{job_id}/attachments/{index}
 - `Content-Type: application/octet-stream`，带 `Content-Disposition: attachment`；保存名取上传时的原始文件名（中文按 RFC 5987 百分号编码）。
 - manifest 不存在、`index` 越界、清单项没有有效路径、文件已被删除 → 统一 404。
 
-### 14.6 历史结果错误响应（列表 / 删除）
+### 14.6 下载上传的输入文件（仅管理员）
+
+```text
+GET /api/v4/jobs/{job_id}/inputs/{index}
+```
+
+下载创建任务时上传的输入文件：HLR、EoICD 发布方文件、EoICD 订阅方文件与追溯表（含旧式两个单文件追溯键）。**仅管理员可调用**：未登录 → 401，普通用户（含任务所有者）→ 403 —— 与历史列表里 `inputs` 恒为空数组一致。
+
+- `index` 是文件在 manifest 参数快照中的完整顺序下标（即历史列表项 `inputs[].index`），不把文件名拼进 URL。缺失文件仍占原下标，因此不会出现「点 A 下到 B」。
+- 文件路径从 manifest 读取并解析到任务目录内，越出 `output/v4/{job_id}/` 一律 404（防目录穿越）。
+- 保存名优先取创建任务时 `params.security_levels` 记录的原始文件名；旧任务退回保存时的文件名。`Content-Type: application/octet-stream`，带 `Content-Disposition: attachment`。
+- manifest 不存在、`index` 越界、清单项没有有效路径、文件已被删除 → 统一 404。
+
+### 14.7 历史结果错误响应（列表 / 删除）
 
 | 场景 | HTTP |
 | --- | --- |
@@ -814,8 +869,8 @@ GET /api/v4/jobs/{job_id}/attachments/{index}
 | `job_ids` 为空，或缺 `confirm=true` | 400 |
 | `job_id` 非法（非 uuid / 越出 `output/v4/`） | 400 |
 | 批次内有任务正在运行 | 409 |
-| 普通用户调用附件下载（仅管理员） | 403 |
-| 附件下载的 `index` 越界 / 文件已删除 | 404 |
+| 普通用户调用附件 / 输入文件下载（仅管理员） | 403 |
+| 附件 / 输入文件下载的 `index` 越界、路径越界或文件已删除 | 404 |
 
 ## 15. 运行时模型设置接口
 
@@ -1104,8 +1159,9 @@ Content-Type: multipart/form-data
 | `POST /api/v4/auth/login` | 允许 | 允许 | 允许 | 允许 | 允许 |
 | `POST /api/v4/auth/logout`、`GET /api/v4/auth/me` | 拒绝（401） | 本人 | 本人 | 本人 | 本人 |
 | 业务接口（创建任务、任务状态/结果/日志/下载/控制、历史、HLR 样式读取） | 拒绝（401） | 允许 | 允许 | 拒绝（403） | 拒绝（403） |
-| `GET /api/v4/history` | 拒绝（401） | 仅本人（`attachments` 恒为空） | 全部（含附件清单） | 拒绝（403） | 拒绝（403） |
+| `GET /api/v4/history` | 拒绝（401） | 仅本人（`attachments` / `inputs` 恒为空） | 全部（含附件 / 输入文件清单） | 拒绝（403） | 拒绝（403） |
 | `GET /api/v4/jobs/{job_id}/attachments/{index}` | 拒绝（401） | 拒绝（403） | 允许 | 拒绝（403） | 拒绝（403） |
+| `GET /api/v4/jobs/{job_id}/inputs/{index}` | 拒绝（401） | 拒绝（403） | 允许 | 拒绝（403） | 拒绝（403） |
 | `POST /api/v4/history/delete`、`GET/PUT /api/v4/settings`、HLR 样式写操作 | 拒绝（401） | 拒绝（403） | 允许（直接生效，不走审批） | 拒绝（403） | 拒绝（403） |
 | `/api/v4/admin/users*` | 拒绝（401） | 拒绝（403） | 允许（写操作提交待审批工单） | 拒绝（403） | 拒绝（403） |
 | `/api/v4/admin/roles`、`/api/v4/admin/orgs*`、`/api/v4/admin/change-requests*` | 拒绝（401） | 拒绝（403） | 允许（组织写操作提交待审批工单） | 拒绝（403） | 拒绝（403） |
