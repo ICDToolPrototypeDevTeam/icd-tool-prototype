@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { NavLink, Navigate, Outlet, Route, Routes, useNavigate } from 'react-router-dom'
+import { HelpCircle } from 'lucide-react'
 import { useAuth } from './auth/AuthContext'
 import {
   RequireAdmin,
@@ -21,6 +22,9 @@ import AuditPage from './pages/AuditPage'
 import ApprovalPage from './pages/ApprovalPage'
 import AuthorizerAuditPage from './pages/AuthorizerAuditPage'
 import OrgManagementPage from './pages/OrgManagementPage'
+import './styles/usage-guide.css'
+
+const UsageGuideModal = lazy(() => import('./components/UsageGuideModal'))
 
 /** 受保护的页面外壳：顶栏、MOCK 提示、页脚与嵌套路由出口。 */
 function AppShell() {
@@ -29,6 +33,7 @@ function AppShell() {
   const { mockMode, setMockMode } = useMockMode()
   const navigate = useNavigate()
   const [loggingOut, setLoggingOut] = useState(false)
+  const [helpOpen, setHelpOpen] = useState(false)
   const isAuditor = user?.is_auditor === true
   const isAuthorizer = user?.is_authorizer === true
 
@@ -154,6 +159,18 @@ function AppShell() {
         </nav>
 
         <div className="header__user">
+          {!isAuditor && !isAuthorizer && (
+            <button
+              type="button"
+              className="header__help"
+              onClick={() => setHelpOpen(true)}
+              title="查看使用说明"
+              aria-label="查看使用说明"
+            >
+              <HelpCircle size={16} aria-hidden="true" />
+              <span>使用说明</span>
+            </button>
+          )}
           <span className="header__user-name" title={user?.username}>
             {user?.username}
           </span>
@@ -208,6 +225,16 @@ function AppShell() {
           <span>© 2026 中航民机机载系统有限公司</span>
         </div>
       </footer>
+
+      {helpOpen && (
+        <Suspense
+          fallback={
+            <div className="usage-modal__loading">使用说明加载中…</div>
+          }
+        >
+          <UsageGuideModal onClose={() => setHelpOpen(false)} />
+        </Suspense>
+      )}
     </div>
   )
 }
