@@ -13,10 +13,12 @@ ADR-001 Issue A 修正 #2（多输入批量并行 Step 1 收口）：
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import os
 import re
 import sys
+import time
 import traceback
 import uuid
 from pathlib import Path
@@ -36,6 +38,7 @@ from app.job_log import (
 )
 from app.job_manager import Job, JobCancelled, JobStatus, job_manager
 from app.runtime_context import RuntimeContext, bind_runtime, restore_runtime
+from app.v4.concurrency import DynamicConcurrency
 from app.v4.errors import classify_pipeline_error
 from app.v4.llm.factory import use_mock_llm as mock_mode_enabled
 from app.v4.parsers.hlr_schema import (
@@ -579,6 +582,84 @@ def cleanup_completed_outputs(job: Job, output_dir: Path) -> None:
         print(f"  [cleanup] removed {name} ({size} bytes)")
 
 
+_DYNAMIC_REDIS_BACKOFF_S = 30.0
+
+
+def _build_dynamic_concurrency(job: Job) -> Optional[DynamicConcurrency]:
+    """ADR-012：为 Celery 任务构造运行中可伸缩的 case 并发配置。
+
+    inline / CLI / 关闭动态并发时返回 None，沿用固定 env 并发。Redis 不可用
+    时 fail-open：读取额度回落到保底 2，硬闸暂时放行；连续失败 30 秒内不再
+    访问 Redis，避免长任务在控制面抖动时被每次 case 的 2s 超时拖慢。
+    """
+    if not execution_config.use_celery():
+        return None
+    if not execution_config.dynamic_concurrency_enabled():
+        return None
+    if not job.run_token:
+        return None
+
+    from app.execution import control
+
+    budget = execution_config.llm_concurrency_budget()
+    cap = execution_config.case_slot_cap()
+    min_slots = execution_config.case_slot_min()
+    counter = itertools.count(1)
+    down_until = [0.0]
+
+    def _redis_down() -> bool:
+        return time.monotonic() < down_until[0]
+
+    def _mark_redis_down(exc: BaseException) -> None:
+        if _redis_down():
+            return
+        down_until[0] = time.monotonic() + _DYNAMIC_REDIS_BACKOFF_S
+        print(
+            f"[concurrency] redis unavailable, fail-open for "
+            f"{int(_DYNAMIC_REDIS_BACKOFF_S)}s: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+
+    def limit_provider() -> int:
+        if _redis_down():
+            return min_slots
+        try:
+            slots = control.case_slots(job.job_id)
+        except control.RedisUnavailable as exc:
+            _mark_redis_down(exc)
+            return min_slots
+        return int(slots) if slots else min_slots
+
+    def acquire_lease() -> Optional[str]:
+        token = f"{job.job_id}:{job.run_token}:{next(counter)}"
+        if _redis_down():
+            return token
+        try:
+            return (
+                token
+                if control.acquire_case_slot(token, budget)
+                else None
+            )
+        except control.RedisUnavailable as exc:
+            _mark_redis_down(exc)
+            return token
+
+    def release_lease(token: str) -> None:
+        if _redis_down():
+            return
+        try:
+            control.release_case_slot(token)
+        except control.RedisUnavailable as exc:
+            _mark_redis_down(exc)
+
+    return DynamicConcurrency(
+        limit_provider=limit_provider,
+        max_workers=cap,
+        acquire_lease=acquire_lease,
+        release_lease=release_lease,
+    )
+
+
 def run_v4_pipeline_thread(
     job: Job,
     job_dir: Path,
@@ -636,6 +717,7 @@ def run_v4_pipeline_thread(
             trace_dir=trace_dir,
             profile=profile,
             refine=refine,
+            dynamic=_build_dynamic_concurrency(job),
         )
 
         # —— 反读落盘 JSON 派生结构化字段（避免在 runner 中实现 V4 Pydantic 序列化） ——

@@ -260,6 +260,7 @@ Review Agent 汇总三个模型的结论，对分歧处复核，给出最终判�
 4. **失联判定**：API 侧巡检线程每 60 秒检查活跃任务，心跳超过 300 秒未更新时按控制意图收尾（`canceled` / `abandoned`），无意图则 `interrupted`；Redis 不可达时不做判断；
 5. **重启**：API 重启后排队任务保持 `pending`（Redis 消息仍在）；运行中任务按心跳判断是否仍然存活；已中断任务可 `resume`（新 `run_token` 重新投递，旧队列消息被 Worker 丢弃）或 `abandon`；
 6. **长任务**：Celery 消息可见性超时设为 30 天，覆盖 24 小时+ 任务；`worker_max_tasks_per_child=1`，每个任务结束后重建子进程，避免长任务间内存累积。
+7. **任务内动态并发（ADR-012）**：Celery 模式下反向管线 Step 2 / 4 / 5 / 5.5 / 5.6 的 case 并发由全局每模型预算 40 公平分配（单任务保底 2、上限 10），运行中随活跃任务数重分配；全局硬闸限制在飞 case ≤40。inline 模式仍用固定 `REVERSE_CASE_CONCURRENCY` / `REVERSE_LABEL_CONCURRENCY`。
 
 inline 模式（pytest / 回滚）继续使用 `job_scheduler.py` 进程内线程池，状态只存内存，进程重启后 `pending` / `running` 一律标记为 `interrupted`。
 

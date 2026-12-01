@@ -51,6 +51,57 @@
 
 ## 3. 开发记录
 
+### 2026-12-01 反向管线动态并发与全局额度（ADR-012）
+
+#### 任务目标
+
+把反向管线任务内固定的 2 路 case 并发改为运行中动态分配：20 个 Worker 子进程不变，全局每模型预算 40；单任务保底 2、上限 10；空闲时多占，新任务加入时公平让出；全局硬闸限制任何时刻在飞 case ≤40。
+
+#### 完成内容
+
+1. 执行层：`control.py` 增加 `case_slots` 分配 Lua 与 `icd:case_slots` 硬闸租约（acquire/release、TTL、按任务/代次清理）；`tasks.py` 在 claim 后分配、结束/失败/终止后重分配；`reaper.py` 清理失联任务后重分配；`config.py` 增加预算 / 上限 / 下限 / TTL / 开关与启动告警。
+2. 动态执行器：`v4/concurrency.py` 新增 `DynamicConcurrency` 与动态窗口；`run_parallel_ordered` 每轮读取当前额度，额度变大补提交、变小停在飞；`acquire_lease` / `release_lease` 作为全局硬闸。
+3. 阶段接入：Step 2 标注、Step 4 裁判、Step 5 共识、Step 5.5 复查、Step 5.6 重跑全部使用同一动态额度；`DEGRADATION_MAX_INFLIGHT` / `DRAIN_WORKERS` 默认 8 → 40。
+4. runner：Celery 任务构造 limit/acquire/release；Redis 故障 fail-open 并回落保底 2（30s 退避）。
+5. 配置：新增 `ICD_LLM_CONCURRENCY_BUDGET=40` / `ICD_CASE_SLOT_CAP=10` / `ICD_CASE_SLOT_TTL_S=1800` / `ICD_DYNAMIC_CONCURRENCY=1`；两份 compose 同步。
+6. 文档：新增 ADR-012，同步架构文档、业务流程、CHANGELOG。
+
+#### 修改文件
+
+1. `backend/app/execution/{config,control,tasks,reaper}.py`
+2. `backend/app/v4/{concurrency,pipeline}.py`、`v4/comparison/{review_agent,re_review}.py`、`v4/matching/hlr_labeler.py`、`v4/degradation/config.py`
+3. `backend/app/api/v4/runner.py`
+4. `docker-compose.yml`、`docker-compose.server.yml`
+5. `docs/decisions/ADR-012-反向管线动态并发与全局额度.md`（新增）、`docs/architecture/current-architecture.md`、`docs/project/workflow.md`、`CHANGELOG.md`
+6. 本地测试 `backend/tests/test_dynamic_concurrency.py`（`backend/tests/` 被 gitignore，不提交）
+
+#### 验证方式
+
+1. `cd backend && python -m pytest tests/test_dynamic_concurrency.py tests/test_reverse_concurrency.py tests/test_execution_config.py -q`
+2. 隔离 Redis DB 15 的 Lua 集成脚本：验证 n=1..6/20 的分配表、硬闸容量 40、第 41 个失败、释放后成功、TTL 回收、按任务/代次清理租约。
+3. 容器内全量回归（排除引用已删除模块的陈旧测试），并与 `git archive HEAD` 基线逐条对比失败集合。
+4. `docker compose -f docker-compose.yml config --quiet`、`docker compose -f docker-compose.server.yml config --quiet`；改动文件 `compileall`。
+
+#### 验证结果
+
+1. 单元测试 41 passed；
+2. Lua 分配结果与设计表一致（10 / 10+10 / 10×3 / 10×4 / 8×5 / 7×4+6×2 / 2×20，合计 ≤40）；硬闸与 TTL、租约清理均通过；
+3. 全量回归 490 passed / 68 failed / 16 skipped；失败集合与 `HEAD` 基线逐条一致，无新增回归；
+4. compose 校验与 `compileall` 通过；
+5. 尚未验证：服务器真实模型 1/2/4/20 任务压测、每模型并发核对、Worker 容器 10g 内存峰值、服务器部署。
+
+#### 遗留问题
+
+1. 按账号限制同时任务数（普通用户 1 个、管理员最多 20 个）不在本次范围，需另立 Issue（必要时另写 ADR）。
+2. 服务器压测与验收未执行。
+3. `backend/tests/` 被 gitignore，新测试不会进入仓库，仅本地保留。
+
+#### 下一步建议
+
+1. 在服务器执行 1/2/4/20 任务 mock 压测与真实模型并发核对；
+2. 另立 Issue 实现按账号配额；
+3. 验收后把 ADR-012 状态更新为「已实施并验收」。
+
 ### 2026-11-30 历史结果页下载上传的输入文件（仅管理员）
 
 #### 任务目标

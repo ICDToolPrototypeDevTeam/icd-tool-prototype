@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from app.job_manager import raise_if_cancelled
-from app.v4.concurrency import run_parallel_ordered
+from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
 from app.v4.degradation.config import DegradationConfig
 from app.v4.llm.factory import get_llm, use_mock_llm
 from app.v4.llm_cache import (
@@ -207,6 +207,7 @@ def label_hlrs(
     cache: LLMCache | None = None,
     tracker: ReuseTracker | None = None,
     cache_kind: str = KIND_HLR_LABEL,
+    dynamic: DynamicConcurrency | None = None,
 ) -> dict[str, HLRLabel]:
     """Label all HLR requirements via the LLM factory, with caching.
 
@@ -258,11 +259,16 @@ def label_hlrs(
     hits = 0
     # 注意：LLMCache 定义了 __len__，空缓存为假值，判空必须用 is not None
     model = resolve_model(LABEL_PROVIDER) if cache is not None else ""
-    # 同一任务同一时刻只处于一个阶段：Step 2 的并行峰值只取决于 label_concurrency。
-    label_concurrency = DegradationConfig.from_env().label_concurrency
-    # 逐条节流只在串行时保留：并行本身已把请求摊到多个线程，再让每个线程各睡
-    # 0.2s 只会把并行收益吃掉。
-    throttle_s = _throttle_seconds() if label_concurrency <= 1 else 0.0
+    # 同一任务同一时刻只处于一个阶段：Step 2 的并行峰值只取决于当前额度。
+    # ADR-012：Celery 模式下使用全局公平分配的动态额度；inline / CLI 仍用 env。
+    if dynamic is not None:
+        label_concurrency = max(1, int(dynamic.max_workers))
+        throttle_s = 0.0
+    else:
+        label_concurrency = DegradationConfig.from_env().label_concurrency
+        # 逐条节流只在串行时保留：并行本身已把请求摊到多个线程，再让每个线程
+        # 各睡 0.2s 只会把并行收益吃掉。
+        throttle_s = _throttle_seconds() if label_concurrency <= 1 else 0.0
 
     print(f"  [label] Labeling {total} SWHLRs via {llm.model}...")
     # 第一遍在主线程过缓存（每条一个取消检查点，命中即成形）；未命中的条目
@@ -330,6 +336,9 @@ def label_hlrs(
             thread_name_prefix="hlr-label",
             serial_delay=throttle_s,
             on_result=_on_labeled,
+            limit_provider=dynamic.limit_provider if dynamic else None,
+            acquire_lease=dynamic.acquire_lease if dynamic else None,
+            release_lease=dynamic.release_lease if dynamic else None,
         )
 
     # 并行时 labels 的插入顺序是完成顺序；按入参顺序重建，保证产物与串行版本

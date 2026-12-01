@@ -7,7 +7,7 @@ import json
 import sys
 import time
 
-from app.v4.concurrency import run_parallel_ordered
+from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
 from app.v4.degradation.config import DegradationConfig
 from app.v4.llm import get_llm
 from app.v4.llm_cache import KIND_CONSENSUS, compute_key, resolve_model
@@ -44,6 +44,7 @@ def review_judgments(
     tag: str = "consensus",
     tracker=None,
     case_concurrency: int | None = None,
+    dynamic: DynamicConcurrency | None = None,
 ) -> ConsensusOutput:
     """Review per-case multi-agent judgments and produce consensus.
 
@@ -56,13 +57,20 @@ def review_judgments(
     ``case_concurrency`` 为同时送审的 case 数；None 时读
     ``REVERSE_CASE_CONCURRENCY``（缺省 1 = 保持原串行行为）。结果顺序恒与入参
     一致，调用方仍可按下标对齐。
+
+    ``dynamic``（ADR-012）非空时使用运行中可伸缩的全局额度，忽略
+    ``case_concurrency``；线程池上限取 ``dynamic.max_workers``。
     """
-    if case_concurrency is None:
-        case_concurrency = DegradationConfig.from_env().case_concurrency
-    workers = max(1, int(case_concurrency))
-    # 0.3s 间隔只为串行时给模型服务留呼吸；并行时每个 worker 各睡一次只会
-    # 把并行收益吃回去，故只在串行路径保留。
-    serial_delay = 0.3 if workers <= 1 else 0.0
+    if dynamic is not None:
+        workers = max(1, int(dynamic.max_workers))
+        serial_delay = 0.0
+    else:
+        if case_concurrency is None:
+            case_concurrency = DegradationConfig.from_env().case_concurrency
+        workers = max(1, int(case_concurrency))
+        # 0.3s 间隔只为串行时给模型服务留呼吸；并行时每个 worker 各睡一次只会
+        # 把并行收益吃回去，故只在串行路径保留。
+        serial_delay = 0.3 if workers <= 1 else 0.0
 
     llm = get_llm("deepseek")
     system_prompt = _load_consensus_prompt()
@@ -133,6 +141,9 @@ def review_judgments(
         thread_name_prefix="consensus-review",
         serial_delay=serial_delay,
         on_result=_on_reviewed,
+        limit_provider=dynamic.limit_provider if dynamic else None,
+        acquire_lease=dynamic.acquire_lease if dynamic else None,
+        release_lease=dynamic.release_lease if dynamic else None,
     )
     results = [consensus for consensus, _ in outcomes]
 

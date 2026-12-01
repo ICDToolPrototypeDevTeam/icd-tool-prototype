@@ -6,6 +6,7 @@
 
 ### Added
 
+- **反向管线动态并发与全局额度（ADR-012）**：Celery 模式下 20 个 Worker 子进程保持不变，反向管线 Step 2 / 4 / 5 / 5.5 / 5.6 的 case 并发改为按全局每模型预算 40 公平分配——单任务保底 2、上限 10，任务认领 / 结束 / reaper 清理时原子重分配；新任务加入时旧任务自动让出额度，任务结束后剩余任务自动涨额度。新增 Redis case 租约全局硬闸（`icd:case_slots`，容量 40，TTL 1800s），限制任何时刻在飞 case ≤40；Redis 不可用时 fail-open 并回落到保底 2。新增 `ICD_LLM_CONCURRENCY_BUDGET` / `ICD_CASE_SLOT_CAP` / `ICD_CASE_SLOT_TTL_S` / `ICD_DYNAMIC_CONCURRENCY`，`DEGRADATION_MAX_INFLIGHT` / `DEGRADATION_DRAIN_WORKERS` 默认 8 → 40；inline / CLI 行为不变 — `execution/control.py`、`execution/tasks.py`、`execution/reaper.py`、`v4/concurrency.py`、`v4/pipeline.py`、`comparison/review_agent.py`、`comparison/re_review.py`、`matching/hlr_labeler.py`、`api/v4/runner.py`。
 - **反向管线支持 Excel 需求清单（HLR → EoICD）**：`.xlsx` SWHLR 输入按 Sheet 表头定位字段，与 Word 共用 `profile.hlr_parser.field_map`（Word 按行标签、Excel 按表头，同一份别名表）；表头字段可比 Word 多、少或一致，未映射列忽略、缺失字段留空，仅需求编号与需求正文必需。四类内置控制器按各自 profile 别名解析（FGMC 补充 `需求正文/entrycontent` 表头别名），其他控制器复用自定义 HLR 表格样式手动标注；`.xlsx` 系统类型自动识别按各 profile 别名匹配 Sheet 表头，命中多个时要求手动选择。旧 RPDU A/B/C 布局保留为兜底，解析结果不变；Word 解析路径与产物不受影响 — `parsers/hlr_excel_parser.py`、`parsers/hlr_parser_factory.py`、`profiles/fgmc/config.yaml`、`api/v4/coverage.py`。
 - **自定义 HLR 表格样式支持 Excel**：样式扫描 / 试解析接受 `.xlsx`（返回每个 Sheet 的表头标签 + 首条数据值预览），同一份字段映射用于 Word 行标签与 Excel 表头 — `parsers/hlr_schema.py`、`api/v4/hlr_schemas.py`。
 - **正确性分析上传入口统一接受 Word / Excel**：HLR 需求文件槽位接受 `.docx` / `.xlsx`，解析规则卡片按文件类型切换「读取文档表格 / 读取 Excel 表头」提示 — 前端 `CorrectnessFileUpload` / `HlrSchemaEditor`。

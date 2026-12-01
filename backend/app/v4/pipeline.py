@@ -26,7 +26,7 @@ from app.v4.comparison.report_generator import generate_consensus_reverse_report
 from app.v4.comparison.re_review import re_review_judgments
 from app.v4.comparison.review_agent import review_judgments, _build_summary
 from app.v4.config import JUDGE_PROVIDERS
-from app.v4.concurrency import run_parallel_ordered
+from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
 from app.v4.degradation import DegradationConfig, DegradationContext
 from app.v4.degradation.budget import CaseBudget
 from app.v4.degradation.concurrency import (
@@ -663,6 +663,7 @@ def _judge_with_degradation(
     profile=None,
     cache=None,
     tracker=None,
+    dynamic: DynamicConcurrency | None = None,
 ) -> MultiJudgeOutput:
     """Judge cases with provider health tracking, timeout, and circuit breaking.
 
@@ -689,10 +690,15 @@ def _judge_with_degradation(
     total = len(cases)
     executor = _get_drain_executor()
     models = {p: resolve_model(p) for p in providers} if cache is not None else {}
-    # case 维度并行：峰值 = case_concurrency × （每 case 的 provider 数），
-    # provider 级仍共用 executor + inflight 信号量这一份背压预算。
-    workers = max(1, int(ctx.config.case_concurrency))
-    serial_delay = 0.3 if workers <= 1 else 0.0
+    # case 维度并行：峰值 = 当前额度 ×（每 case 的 provider 数），provider 级
+    # 仍共用 executor + inflight 信号量这一份背压预算。ADR-012：Celery 模式下
+    # 额度由全局公平分配动态给出；inline / CLI 仍用 ctx 中的固定配置。
+    if dynamic is not None:
+        workers = max(1, int(dynamic.max_workers))
+        serial_delay = 0.0
+    else:
+        workers = max(1, int(ctx.config.case_concurrency))
+        serial_delay = 0.3 if workers <= 1 else 0.0
     completed = 0
 
     def _judge_one(item: tuple[int, object]) -> tuple[MultiJudgeResult, int]:
@@ -810,6 +816,9 @@ def _judge_with_degradation(
         thread_name_prefix="multi-judge-case",
         serial_delay=serial_delay,
         on_result=_on_judged,
+        limit_provider=dynamic.limit_provider if dynamic else None,
+        acquire_lease=dynamic.acquire_lease if dynamic else None,
+        release_lease=dynamic.release_lease if dynamic else None,
     )
     results = [mjr for mjr, _ in outcomes]
 
@@ -1031,6 +1040,7 @@ def run_reverse_pipeline(
     trace_dir: Path | None = None,
     profile: ControllerProfile | None = None,
     refine: bool = False,
+    dynamic: DynamicConcurrency | None = None,
 ) -> PipelineResult:
     """Run reverse pipeline: parse → label → match → judge → report.
 
@@ -1127,6 +1137,7 @@ def run_reverse_pipeline(
         profile=resolved_profile,
         cache=cache,
         tracker=tracker,
+        dynamic=dynamic,
     )
     hlr_labels = enrich_all_labels(
         hlr_out.requirements,
@@ -1224,7 +1235,7 @@ def run_reverse_pipeline(
     ctx = DegradationContext(config=DegradationConfig.from_env())
     multi_out = _judge_with_degradation(
         cases, JUDGE_PROVIDERS, ctx, profile=resolved_profile, cache=cache,
-        tracker=tracker,
+        tracker=tracker, dynamic=dynamic,
     )
 
     # Step 4.5: Drain timed-out judgments — late-but-valid outputs are kept
@@ -1269,7 +1280,9 @@ def run_reverse_pipeline(
     clock.mark("Step 4/6: Multi-agent judging + drain")
     raise_if_cancelled()
     job.update(JobStatus.RUNNING, "Step 5/6: Review agent consensus")
-    consensus_out = review_judgments(multi_out.results, cache=cache, tracker=tracker)
+    consensus_out = review_judgments(
+        multi_out.results, cache=cache, tracker=tracker, dynamic=dynamic
+    )
     consensus_out = _apply_degradation_review(consensus_out, ctx)
     consensus_path = output_dir / "consensus_results.json"
     consensus_data = json.loads(consensus_out.model_dump_json(indent=2, ensure_ascii=False))
@@ -1298,6 +1311,7 @@ def run_reverse_pipeline(
         providers=frozen_providers,
         cache=cache,
         tracker=tracker,
+        dynamic=dynamic,
     )
 
     # Step 5.6: Re-run consensus only for re-reviewed cases
@@ -1322,6 +1336,7 @@ def run_reverse_pipeline(
                 cache=cache,
                 tag="consensus(5.6)",
                 tracker=tracker,
+                dynamic=dynamic,
             )
             for case_id, cr in zip(target_ids, new_consensus.results):
                 consensus_map[case_id] = cr

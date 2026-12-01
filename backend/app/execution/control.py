@@ -31,6 +31,9 @@ from app.execution import config as execution_config
 KEY_PREFIX = "icd:job:"
 ACTIVE_KEY = "icd:active"
 
+# ADR-012：全局在飞 case 租约（zset，capacity = 每模型预算）。
+CASE_SLOTS_KEY = "icd:case_slots"
+
 # 强制终止的兜底宽限：控制面收到 force 后，先让管线在检查点退出；
 # 超过该时间仍未结束则直接退出 Worker 子进程（一个子进程只跑一个任务）。
 FORCE_GRACE_S = 10.0
@@ -198,6 +201,53 @@ end
 return 0
 """
 
+_ALLOCATE_CASE_SLOTS_LUA = """
+-- KEYS[1]=active zset
+-- ARGV[1]=ctl key 前缀 ARGV[2]=预算 ARGV[3]=单任务上限 ARGV[4]=ctl TTL
+-- 返回扁平数组：job_id, slots, job_id, slots, ...
+local ids = redis.call('ZRANGE', KEYS[1], 0, -1)
+local items = {}
+for i = 1, #ids do
+  local job_id = ids[i]
+  local ctl = ARGV[1] .. job_id .. ':ctl'
+  if redis.call('EXISTS', ctl) == 1 then
+    local claimed = tonumber(redis.call('HGET', ctl, 'claimed_at') or '0') or 0
+    items[#items + 1] = {id = job_id, ctl = ctl, t = claimed}
+  end
+end
+local n = #items
+if n == 0 then return {} end
+table.sort(items, function(a, b) return a.t < b.t end)
+local budget = tonumber(ARGV[2])
+local cap = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local base = math.floor(budget / n)
+local rem = budget % n
+local out = {}
+for i, item in ipairs(items) do
+  local slots = base
+  if (i - 1) < rem then slots = slots + 1 end
+  if slots > cap then slots = cap end
+  if slots < 2 then slots = 2 end
+  redis.call('HSET', item.ctl, 'case_slots', slots)
+  redis.call('EXPIRE', item.ctl, ttl)
+  out[#out + 1] = item.id
+  out[#out + 1] = tostring(slots)
+end
+return out
+"""
+
+_ACQUIRE_CASE_SLOT_LUA = """
+-- KEYS[1]=case slots zset  ARGV[1]=member ARGV[2]=now ARGV[3]=ttl ARGV[4]=capacity
+local now = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+if redis.call('ZCARD', KEYS[1]) < tonumber(ARGV[4]) then
+  redis.call('ZADD', KEYS[1], now + tonumber(ARGV[3]), ARGV[1])
+  return 1
+end
+return 0
+"""
+
 
 # ---------------------------------------------------------------- 控制面操作
 
@@ -208,6 +258,106 @@ def ping() -> bool:
         return bool(_run(lambda client: client.ping()))
     except RedisUnavailable:
         return False
+
+
+# ---------------------------------------------------------------- 动态并发额度
+# ADR-012：按活跃任务数把全局每模型预算公平分配给各任务，并用 case 租约
+# 做全局硬闸，限制任何时刻的在飞 case 数。
+
+
+def reallocate_case_slots(requesting_job_id: str) -> dict[str, int]:
+    """按当前活跃任务重算所有任务的 case 额度；Redis 不可用返回空字典。
+
+    Lua 内按 claim 时间排序：base = budget // n，余数按顺序 +1，
+    单任务封顶 cap、保底 2。调用方从返回值里取自己的额度。
+    """
+    budget = execution_config.llm_concurrency_budget()
+    cap = execution_config.case_slot_cap()
+    # ctl hash 的生命周期跟任务租约一致（30 天），不能误用 case 租约的 1800s。
+    ttl = execution_config.lease_ttl_s()
+    try:
+        flat = _run(
+            lambda client: client.eval(
+                _ALLOCATE_CASE_SLOTS_LUA,
+                1,
+                ACTIVE_KEY,
+                KEY_PREFIX,
+                budget,
+                cap,
+                ttl,
+            )
+        )
+    except RedisUnavailable as exc:
+        _warn(f"case slot allocation unavailable: {exc}")
+        return {}
+
+    allocation: dict[str, int] = {}
+    for i in range(0, len(flat or []), 2):
+        try:
+            allocation[str(flat[i])] = int(flat[i + 1])
+        except (IndexError, TypeError, ValueError):
+            continue
+    total = sum(allocation.values())
+    if allocation and total > budget:
+        _warn(
+            f"case slot allocation {total} exceeds budget {budget} "
+            f"(requested by {requesting_job_id})"
+        )
+    return allocation
+
+
+def case_slots(job_id: str) -> Optional[int]:
+    """读取某任务当前的 case 额度；额度未分配返回 None。"""
+    raw = _run(lambda client: client.hget(_key(job_id), "case_slots"))
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def acquire_case_slot(member: str, capacity: int) -> bool:
+    """全局硬闸：尝试占用一个在飞 case 名额（带过期时间）。"""
+    ttl = execution_config.case_slot_ttl_s()
+    return (
+        int(
+            _run(
+                lambda client: client.eval(
+                    _ACQUIRE_CASE_SLOT_LUA,
+                    1,
+                    CASE_SLOTS_KEY,
+                    member,
+                    _now_text(),
+                    ttl,
+                    int(capacity),
+                )
+            )
+        )
+        == 1
+    )
+
+
+def release_case_slot(member: str) -> None:
+    """释放一个全局 case 名额。"""
+    _run(lambda client: client.zrem(CASE_SLOTS_KEY, member))
+
+
+def remove_case_leases(job_id: str, run_token: Optional[str] = None) -> int:
+    """清理某任务（可限定代次）的 case 租约；失败静默，交给 TTL 回收。"""
+    prefix = f"{job_id}:{run_token}:" if run_token else f"{job_id}:"
+
+    def op(client):
+        members = client.zrange(CASE_SLOTS_KEY, 0, -1)
+        stale = [item for item in members if str(item).startswith(prefix)]
+        if not stale:
+            return 0
+        return int(client.zrem(CASE_SLOTS_KEY, *stale))
+
+    try:
+        return int(_run(op))
+    except RedisUnavailable:
+        return 0
 
 
 def prepare(job_id: str, run_token: str, ttl: Optional[int] = None) -> None:
@@ -232,6 +382,8 @@ def prepare(job_id: str, run_token: str, ttl: Optional[int] = None) -> None:
         return pipe.execute()
 
     _run(op)
+    # 续跑 / 重投递：清掉上一代次可能残留的 case 租约（TTL 之外的兜底）
+    remove_case_leases(job_id)
 
 
 def claim(job_id: str, run_token: str) -> bool:
@@ -333,6 +485,9 @@ def release(job_id: str, run_token: str) -> None:
             _RELEASE_LUA, 2, _key(job_id), ACTIVE_KEY, run_token, job_id
         )
     )
+    # 正常结束：每个 case 的 future 完成时已由 done callback 释放租约。
+    # 这里**不**按代次清理：异常收尾时后台线程可能仍在跑，提前释放会让
+    # 全局硬闸少算在飞 case；残留由 TTL / reaper 的 clear 兜底。
 
 
 def clear(job_id: str) -> None:
@@ -344,6 +499,7 @@ def clear(job_id: str) -> None:
         return pipe.execute()
 
     _run(op)
+    remove_case_leases(job_id)
 
 
 def refresh_active(job_id: str, heartbeat_at: float) -> None:
