@@ -51,6 +51,148 @@
 
 ## 3. 开发记录
 
+### 2026-12-01 登录后使用说明帮助弹层
+
+#### 任务目标
+
+业务用户登录后通过顶栏“使用说明”帮助按钮查看 `V4/使用说明.md` 的内容；展示内容与源文档一致，编号按正文实际章节重新按序编写，格式适合页面展示。
+
+#### 完成内容
+
+1. 内容转换：源文档正文实际章节为 1、2、3、4、6、7、8、12–16，目录中还列了正文不存在的 5、9、10、11。按正文顺序重排为 1–12；子节连续编号（如 6.1→5.1、7.1→6.1、16.1→12.1）；问答 Q1–Q15、Q18–Q20 重排为 Q1–Q18；正文引用“第 6.3 节”同步改为“第 5.3 节”；标题重复的 `#` 修正。正文文字、表格、提示与结论未改动。
+2. 目录：旧目录整体替换为按实际章节生成的目录（12 项），不再出现不存在的 5/9/10/11。
+3. 展示：使用 Python-Markdown 3.11.4（`toc` / `tables` / `fenced_code` / `sane_lists`，`toc_depth=2-2`）生成静态 HTML；表格包一层横向滚动容器；保留目录锚点。
+4. 前端：顶栏新增“使用说明”按钮（业务用户 / 管理员可见，审计管理员与授权管理员不显示）；点击打开全屏弹层，按需懒加载；支持目录锚点在弹层内滚动跳转、Esc / 点击遮罩 / 关闭按钮关闭、打开时锁定页面滚动、移动端全屏。
+
+#### 新增/修改文件
+
+1. 新增 `frontend/src/content/usage-guide.md`（重排后的可编辑 Markdown 源，`[TOC]` 为生成标记）与 `frontend/src/content/usage-guide.html`（展示用 HTML）。
+2. 新增 `frontend/src/components/UsageGuideModal.tsx`、`frontend/src/styles/usage-guide.css`。
+3. 修改 `frontend/src/App.tsx`（懒加载弹层、顶栏帮助按钮与开关状态）。
+4. 文档：`docs/architecture/current-architecture.md`（前端职责第 14 条、前端模块表）、`CHANGELOG.md`。
+
+#### 验证方式
+
+1. `cd frontend && npm run build`。
+2. 检查生成 HTML：12 个 `h2`、12 条目录链接且无缺失目标、17 张表全部包滚动容器、末段提醒与 Q18 存在。
+3. 源文档与重排后 Markdown 做 diff：只允许标题、目录、章节/子节/Q 编号与 6.3→5.3 引用变化，正文其余行逐行一致。
+4. 检查生成 HTML 不含 `<script>` / `onerror` / `javascript:`。
+
+#### 验证结果
+
+1. 前端构建通过；使用说明为独立懒加载 chunk（约 26.8 KB，gzip 约 15.3 KB），主包仅增加按钮与懒加载入口。
+2. HTML 结构检查通过（12 个章节、12 条目录、17 张表、无缺失锚点、无脚本）。
+3. 源文档 vs 重排 Markdown 的 diff 仅包含标题、目录、编号与引用变化。
+4. **尚未验证**：浏览器内实际点击/滚动的手工体验（当前环境无浏览器自动化）；服务器构建与部署。
+
+#### 遗留问题
+
+1. 源文档后续更新时需要重新生成 `usage-guide.html`；重排后的 `usage-guide.md` 已保留，HTML 生成参数见上。
+2. 帮助入口对业务用户与管理员可见；审计管理员 / 授权管理员页面不显示（其角色不使用业务功能）。
+3. 弹层内目录锚点依赖构建期生成的 heading id 与目录链接一致；已做程序化校验。
+
+#### 下一步建议
+
+1. 在浏览器中人工验收：登录 → 顶栏“使用说明” → 目录跳转 → Esc / 遮罩关闭 → 移动端宽度。
+2. 若源文档更新，按同一规则同步重排并重新生成 HTML。
+
+### 2026-12-01 按账号任务并发限制（ADR-013）
+
+#### 任务目标
+
+业务用户同一时刻只允许 1 个任务；管理员不做每账号限制，同时运行总数由 20 个 Worker 子进程自然限制。
+
+#### 完成内容
+
+1. 新增 `backend/app/task_quota.py`：按 `owner_id` 统计 `pending` / `running` 任务；业务用户上限 1，管理员放行；`interrupted` / `canceled` 不计数；配额拒绝写审计。
+2. 正确性 / 完整性创建：上传前快速检查，launch 前进程锁内复检；竞态拒绝时清理尚未登记的任务目录。
+3. `resume` 续跑：控制面检查前快速检查，`relaunch_from_manifest` 前锁内复检；被续跑任务本身处于 `interrupted` / `canceled`，不计入配额。
+4. 超限统一返回 429；前端 `useAnalysisJob` 提交失败优先展示后端 `detail`。
+5. 文档：新增 ADR-013，更新架构、业务流程、API 错误语义、CHANGELOG。
+
+#### 修改文件
+
+1. 新增 `backend/app/task_quota.py`
+2. `backend/app/api/v4/coverage.py`、`completeness.py`、`jobs.py`
+3. `frontend/src/hooks/useAnalysisJob.ts`
+4. `docs/decisions/ADR-013-按账号任务并发限制.md`（新增）、`docs/architecture/current-architecture.md`、`docs/architecture/api.md`、`docs/project/workflow.md`、`CHANGELOG.md`
+5. 本地测试 `backend/tests/test_task_quota.py`（`backend/tests/` 被 gitignore，不提交）
+
+#### 验证方式
+
+1. `cd backend && python -m pytest tests/test_task_quota.py -q`
+2. 容器内全量回归（排除陈旧测试），与 `HEAD` 基线对比失败集合。
+3. 前端 `npm run build`（如依赖已安装）。
+
+#### 验证结果
+
+1. 配额单元测试 7 passed：首个任务放行、第二个 429、running 计数、interrupted/canceled 不计数、其他账号隔离、管理员放行、并发提交只放行一个。
+2. 全量回归 499 passed / 68 failed / 16 skipped；68 个失败与 `HEAD` 基线一致，无新增回归。期间发现两个直接调用 `resume_v4_job` 的测试未传 `user`（FastAPI 依赖未解析），已补 fake user；修复后失败集合恢复基线。
+3. 前端 `npm run build` 通过（仅既有 chunk 体积告警）。
+4. 尚未验证：服务器上多用户真实验收（普通用户第二个任务 429、管理员占满空闲 Worker）。
+
+#### 遗留问题
+
+1. 当前配额锁是单 uvicorn 进程级；多 API 副本部署前需换成 Redis 原子配额。
+2. 管理员按 Worker 池自然限制，不提供每账号上限；如需限制需另定规则。
+3. 服务器验收未执行。
+
+#### 下一步建议
+
+1. 服务器多用户并发提交验收（普通用户第二个任务 429、管理员可占满空闲 Worker）；
+2. 多副本部署前升级配额锁。
+
+### 2026-12-01 反向管线动态并发与全局额度（ADR-012）
+
+#### 任务目标
+
+把反向管线任务内固定的 2 路 case 并发改为运行中动态分配：20 个 Worker 子进程不变，全局每模型预算 40；单任务保底 2、上限 10；空闲时多占，新任务加入时公平让出；全局硬闸限制任何时刻在飞 case ≤40。
+
+#### 完成内容
+
+1. 执行层：`control.py` 增加 `case_slots` 分配 Lua 与 `icd:case_slots` 硬闸租约（acquire/release、TTL、按任务/代次清理）；`tasks.py` 在 claim 后分配、结束/失败/终止后重分配；`reaper.py` 清理失联任务后重分配；`config.py` 增加预算 / 上限 / 下限 / TTL / 开关与启动告警。
+2. 动态执行器：`v4/concurrency.py` 新增 `DynamicConcurrency` 与动态窗口；`run_parallel_ordered` 每轮读取当前额度，额度变大补提交、变小停在飞；`acquire_lease` / `release_lease` 作为全局硬闸。
+3. 阶段接入：Step 2 标注、Step 4 裁判、Step 5 共识、Step 5.5 复查、Step 5.6 重跑全部使用同一动态额度；`DEGRADATION_MAX_INFLIGHT` / `DRAIN_WORKERS` 默认 8 → 40。
+4. runner：Celery 任务构造 limit/acquire/release；Redis 故障 fail-open 并回落保底 2（30s 退避）。
+5. 配置：新增 `ICD_LLM_CONCURRENCY_BUDGET=40` / `ICD_CASE_SLOT_CAP=10` / `ICD_CASE_SLOT_TTL_S=1800` / `ICD_DYNAMIC_CONCURRENCY=1`；两份 compose 同步。
+6. 文档：新增 ADR-012，同步架构文档、业务流程、CHANGELOG。
+
+#### 修改文件
+
+1. `backend/app/execution/{config,control,tasks,reaper}.py`
+2. `backend/app/v4/{concurrency,pipeline}.py`、`v4/comparison/{review_agent,re_review}.py`、`v4/matching/hlr_labeler.py`、`v4/degradation/config.py`
+3. `backend/app/api/v4/runner.py`
+4. `docker-compose.yml`、`docker-compose.server.yml`
+5. `docs/decisions/ADR-012-反向管线动态并发与全局额度.md`（新增）、`docs/architecture/current-architecture.md`、`docs/project/workflow.md`、`CHANGELOG.md`
+6. 本地测试 `backend/tests/test_dynamic_concurrency.py`（`backend/tests/` 被 gitignore，不提交）
+
+#### 验证方式
+
+1. `cd backend && python -m pytest tests/test_dynamic_concurrency.py tests/test_reverse_concurrency.py tests/test_execution_config.py -q`
+2. 隔离 Redis DB 15 的 Lua 集成脚本：验证 n=1..6/20 的分配表、硬闸容量 40、第 41 个失败、释放后成功、TTL 回收、按任务/代次清理租约。
+3. 容器内全量回归（排除引用已删除模块的陈旧测试），并与 `git archive HEAD` 基线逐条对比失败集合。
+4. `docker compose -f docker-compose.yml config --quiet`、`docker compose -f docker-compose.server.yml config --quiet`；改动文件 `compileall`。
+
+#### 验证结果
+
+1. 单元测试 41 passed；
+2. Lua 分配结果与设计表一致（10 / 10+10 / 10×3 / 10×4 / 8×5 / 7×4+6×2 / 2×20，合计 ≤40）；硬闸与 TTL、租约清理均通过；
+3. 全量回归 490 passed / 68 failed / 16 skipped；失败集合与 `HEAD` 基线逐条一致，无新增回归；
+4. compose 校验与 `compileall` 通过；
+5. 尚未验证：服务器真实模型 1/2/4/20 任务压测、每模型并发核对、Worker 容器 10g 内存峰值、服务器部署。
+
+#### 遗留问题
+
+1. 按账号限制同时任务数（普通用户 1 个、管理员最多 20 个）不在本次范围，需另立 Issue（必要时另写 ADR）。
+2. 服务器压测与验收未执行。
+3. `backend/tests/` 被 gitignore，新测试不会进入仓库，仅本地保留。
+
+#### 下一步建议
+
+1. 在服务器执行 1/2/4/20 任务 mock 压测与真实模型并发核对；
+2. 另立 Issue 实现按账号配额；
+3. 验收后把 ADR-012 状态更新为「已实施并验收」。
+
 ### 2026-11-30 历史结果页下载上传的输入文件（仅管理员）
 
 #### 任务目标

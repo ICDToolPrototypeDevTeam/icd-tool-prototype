@@ -61,7 +61,8 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 10. 提供输出文档预览与下载入口；管理员在任务 / 历史列表可看到“所属账号”列；
 11. 提供管理员用户管理与组织机构页：提交新建 / 资料 / 密码 / 锁定 / 解锁 / 角色 / 密级 / 删除 / 组织变更申请，查看"我的申请"并可撤回或发起撤销；提供授权审批页（待审批 / 历史 / 字段级差异 / 通过 / 驳回）；角色为系统内置，页面只提供只读角色说明；
 12. 提供管理员模型设置页面，运行时修改三个模型名称与思考模式开关（无需重启服务）；非系统管理员隐藏该入口；
-13. 提供审计中心（`/audit`）：概览、登录日志、操作日志、系统运行状态四个标签页；日志支持按时间、结果、角色、模块、操作类型、账号、IP、关键词筛选与服务端分页，详情抽屉展示业务明细；系统运行页用纯 SVG / CSS 图表展示容器资源、任务进程与告警，5 秒轮询且在页面隐藏时暂停。
+13. 提供审计中心（`/audit`）：概览、登录日志、操作日志、系统运行状态四个标签页；日志支持按时间、结果、角色、模块、操作类型、账号、IP、关键词筛选与服务端分页，详情抽屉展示业务明细；系统运行页用纯 SVG / CSS 图表展示容器资源、任务进程与告警，5 秒轮询且在页面隐藏时暂停；
+14. 提供顶栏“使用说明”帮助按钮：业务用户 / 管理员登录后在任意业务页打开使用说明弹层；内容为构建期静态 HTML（`frontend/src/content/usage-guide.html`，由使用说明文档按正文实际章节重排编号后生成），支持目录锚点在弹层内跳转、Esc / 点击遮罩关闭与移动端全屏。
 
 前端不负责：
 
@@ -102,16 +103,17 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `orgs/`        | 组织机构模块（ADR-011）：`models.py`（`organizations` 集合，树形 + 软删除 + `version`）、`schemas.py`（组织树 / 请求模型）、`service.py`（树构建、成员计数、组织查询）、`change_ops.py`（新建 / 修改 / 删除的组织操作，含重名、环、成员与子组织校验，注册到审批表）、`router.py`（`/admin/orgs*`，写操作提交工单） |
 | `audit/`       | 审计模块（ADR-010）：`catalog.py`（模块 / 动作 / 角色 / 结果中文词表、User-Agent 解析、检索文本拼接）、`models.py`（`audit_logs` 集合与索引）、`writer.py`（异步批量写入器，有界队列 + fail-open）、`schemas.py`（审计接口响应模型）、`service.py`（事件构造、查询、概览、词表）、`system.py`（容器级资源、任务进程、队列、依赖与健康判定）、`router.py`（`/audit/*` 仅审计管理员；`/authorizer/audit-logs*` 授权管理员只读、服务端固定过滤审计管理员日志） |
 | `job_manager.py` | 任务状态管理（`JobStatus` / `Job` / `JobManager`）；持有任务累计 token（`total_tokens`）与 manifest 持久化；任务归属字段 `owner_id` / `owner_username` 随 Job 与 `job.json` 持久化。Celery 模式下 manifest（`job.json`）是唯一权威状态，`get_job` / `list_jobs` 每次回读并叠加控制面快照；启动扫描按「pending 存活 / 心跳新鲜存活 / 心跳过期按意图收尾 / Redis 不可达不判断」恢复 |
+| `task_quota.py` | 按账号任务并发配额（ADR-013）：业务用户同时最多 1 个 `pending` / `running` 任务；管理员放行，运行总数由 Worker 池自然限制；检查 + 登记 + 投递在进程级锁内完成；接受性与续跑入口共用；拒绝写审计 |
 | `token_usage.py` | 反向 LLM token 采集：解析 OpenAI 兼容 `usage` 的三种形状，并从线程绑定的 Job 累加（只 import `job_log`，不 import `job_manager`，避免循环依赖） |
 | `job_log.py`   | 任务日志缓冲、stdout/stderr Tee、线程归属与 job.log 落盘；Celery 模式下 API 进程按字节偏移从 `job.log` 增量同步 Worker 日志（只消费完整行，二进制追加避免 CRLF 字节错位）；不依赖任何 `app.*` 业务模块 |
 | `job_scheduler.py` | **inline 模式**的进程内任务队列：固定 `MAX_CONCURRENT_JOBS`（默认 2）个常驻工作线程领取任务（新任务 FIFO，续跑任务插队首，不抢占执行中任务）；出队时做票据比对（同一任务的旧条目丢弃）与跳过裁决（排队期间被终止 / 放弃的任务不执行，原因写入该任务日志）。Celery 模式下不使用 |
-| `execution/` | 任务执行层（ADR-008）：`config.py`（执行模式与 env 解析）、`celery_app.py`（Celery 应用与长任务参数、worker 启停时启停指标上报）、`dispatcher.py`（投递 / revoke）、`tasks.py`（Worker 侧入口：认领、心跳、执行反向管线，认领后上报任务进程 PID）、`control.py`（Redis 控制面与 Lua 原子操作、活动任务快照）、`reaper.py`（失联 Worker 巡检）、`metrics.py`（cgroup 内存 / CPU 采样、任务子进程资源、Redis 指标快照与 1 小时历史，供审计中心系统运行页读取）；只被 `api/v4/runner.py`、`api/v4/jobs.py`、`main.py` 调用，不反向依赖路由层 |
+| `execution/` | 任务执行层（ADR-008）：`config.py`（执行模式与 env 解析）、`celery_app.py`（Celery 应用与长任务参数、worker 启停时启停指标上报）、`dispatcher.py`（投递 / revoke）、`tasks.py`（Worker 侧入口：认领、心跳、执行反向管线，认领后上报任务进程 PID）、`control.py`（Redis 控制面与 Lua 原子操作、活动任务快照、case 额度分配与全局硬闸（ADR-012））、`reaper.py`（失联 Worker 巡检）、`metrics.py`（cgroup 内存 / CPU 采样、任务子进程资源、Redis 指标快照与 1 小时历史，供审计中心系统运行页读取）；只被 `api/v4/runner.py`、`api/v4/jobs.py`、`main.py` 调用，不反向依赖路由层 |
 | `runtime_settings.py` | 运行时模型设置：三个模型名与三个思考开关原子落盘到 `OUTPUT_DIR/settings.json`，保存时写入 `os.environ`，启动时回读；不依赖任何业务管线 |
 | `api/v4/`      | V4 路由层：`router.py`（聚合）、`schemas.py`（响应模型）、`runner.py`（经 `job_scheduler` 入队 + 7 个 derive_*）、`coverage.py` / `jobs.py` / `outputs.py` / `settings.py` |
 | `api/v4/hlr_schemas.py` | HLR 表格样式管理与辅助接口：样式列表 / 新建 / 更新 / 删除、Word 表格 / Excel 表头扫描与试解析（扫描与试解析均不调用 LLM）；内置模板只读（403），未知样式 404、重名 409、配置非法 422 |
 | `v4/pipeline.py` | V4 反向管线编排（`run_reverse_pipeline`，6 步）；正向管线不在 `v4/` 内（见 `forward/` 与 `app/forward/` 两行） |
 | `v4/config.py` | V4 env 加载（DEEPSEEK_* / USE_MOCK_LLM / JUDGE_PROVIDERS）+ 业务常量 |
-| `v4/concurrency.py` | 通用任务内并行执行器 `run_parallel_ordered`：固定窗口提交、结果按输入顺序归位、线程上下文绑定、取消时停止调度未提交条目；不依赖任何降级模块 |
+| `v4/concurrency.py` | 通用任务内并行执行器 `run_parallel_ordered`：静态固定窗口 / ADR-012 动态窗口（额度实时变化、全局硬闸租约）、结果按输入顺序归位、线程上下文绑定、取消时停止调度未提交条目；不依赖任何降级模块 |
 | `v4/errors.py` | 管线异常 → 面向用户的错误分类与建议；复用 `degradation.fallback.classify_exception` |
 | `v4/models.py` | V4 Pydantic 模型（EoICDRequirement / HLRLabel / ReverseCase / ConsensusResult 等） |
 | `v4/parsers/`  | EoICD PubSub Excel + HLR 需求文件（Word / Excel）解析：Word 按行标签、Excel 按 Sheet 表头，共用 profile 的 `field_map`；`glossary_tables.py` 按表头语义识别缩略语表/术语表（不依赖固定表序号、列数或列顺序） |
@@ -249,6 +251,8 @@ backend/app/audit/
 | ------------- | ----------- |
 | `components/` | 页面组件        |
 | `api/`        | 后端 API 调用封装 |
+| `content/`    | 构建期静态内容（使用说明 HTML：由使用说明文档按序重排编号后生成） |
+| `styles/`     | 页面样式（如使用说明弹层样式） |
 
 前端应通过 `frontend/src/api/` 统一访问后端接口，不建议在页面组件中分散编写原始请求逻辑。
 
@@ -313,8 +317,9 @@ Step 6 报告生成
 ```text
 Step 2 HLR 标注         REVERSE_LABEL_CONCURRENCY   默认 1（串行）；>1 时未命中条目并行标注
 Step 4 / 5 / 5.5 / 5.6  REVERSE_CASE_CONCURRENCY    默认 1（串行）；>1 时 case 维度并行
-每模型并发峰值          ICD_WORKER_CONCURRENCY × max(case_concurrency, label_concurrency)
-                        （同一任务同一时刻只处于一个阶段）；超过 LLM_PER_MODEL_LIMIT 时启动日志打 WARN
+每模型并发峰值          静态路径 ICD_WORKER_CONCURRENCY × max(case_concurrency, label_concurrency)；
+                        Celery 动态路径为全局每模型预算 40（ADR-012，单任务保底 2、上限 10）；
+                        超过 LLM_PER_MODEL_LIMIT 时启动日志打 WARN
 结果顺序                并行不改变产物顺序：所有并行入口按输入顺序归位
 共享预算                Step 4 / 5.5 的 provider 调用仍走进程级 executor + DEGRADATION_MAX_INFLIGHT 信号量
 Case 内预算             Step 4 / 5.5 每个 case 独立 CaseBudget；run_parallel_ordered 与共享 executor / 信号量不变
@@ -426,9 +431,9 @@ backend/output/v4/{job_id}/
 
 1. 任务状态以任务目录内的 `job.json` 为准，不引入独立任务状态服务；MongoDB 用于账号库与审计日志，任务与分析产物不入库（阶段 B 后续设计）。
 2. 已实现四种内置角色（业务用户 / 系统管理员 / 授权管理员 / 审计管理员）、账号 / 组织审批与操作审计，但仍无自助注册、邮箱验证与找回密码；角色不可自定义、不支持一人多角色，也不提供角色权限与菜单权限配置；密级仅记录展示，不参与访问控制。
-3. 暂不实现按账号的资源配额 / 多租户配额管理：Celery 提供的是全局 Worker 并发（默认 20），无按用户配额与公平调度。
+3. 不实现按账号的资源配额 / 多租户配额（CPU / 内存 / 模型 token）；按账号的任务并发限制已实现：业务用户同时最多 1 个 `pending` / `running` 任务，管理员不做每账号限制、受 Worker 池 20 自然限制（ADR-013）。Celery 全局 Worker 并发默认 20；反向管线任务内 case 并发按全局每模型预算 40 动态分配（单任务保底 2、上限 10，ADR-012），无公平调度。
 4. 暂不实现云端部署和容器编排平台（Kubernetes 等）的运维能力。
-5. 任务执行层已由 Celery + Redis 承担（ADR-008）：单队列 `icd.reverse`、固定 Worker 并发（默认 20）、FIFO，无多级优先级、无抢占；`job_scheduler.py` 仅保留为 inline 测试 / 回滚路径。
+5. 任务执行层已由 Celery + Redis 承担（ADR-008）：单队列 `icd.reverse`、固定 Worker 并发（默认 20）、FIFO，无多级优先级、无抢占；任务内 case 并发由 ADR-012 的公平额度与全局硬闸控制（仍无任务级抢占）；`job_scheduler.py` 仅保留为 inline 测试 / 回滚路径。
 6. Celery 模式下正向管线未接入 Worker（创建与续跑返回 503），需待正向测试通过后另行接入。
 7. Windows 桌面打包版本阶段暂停交付，只保证内网服务器 Docker 部署（ADR-007）。
 8. 运行监控只覆盖 API 容器、Worker 容器与任务进程，MongoDB / Redis 仅做健康与延迟探测；不挂载 `docker.sock`、不采集宿主机级进程与整机资源。

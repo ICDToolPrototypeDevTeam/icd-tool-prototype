@@ -21,6 +21,21 @@ const FORCE_CANCEL_AFTER_MS = 15000
  */
 const POLL_DEADLINE_MS = 6 * 60 * 60 * 1000
 
+/**
+ * 提交失败时的展示文案：ApiError 的 message 是响应原文，HTTPException 的
+ * 响应是 {"detail":"..."}；优先展示 detail（例如账号并发配额的 429 提示）。
+ */
+function toSubmitErrorMessage(err: unknown): string {
+  if (!(err instanceof Error)) return '提交任务失败'
+  try {
+    const body = JSON.parse(err.message) as { detail?: unknown }
+    if (typeof body.detail === 'string' && body.detail.trim()) return body.detail
+  } catch {
+    // 非 JSON 错误，按原文返回
+  }
+  return err.message || '提交任务失败'
+}
+
 export interface AnalysisJobState<T> {
   pageState: PageState
   progress: string
@@ -171,7 +186,7 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
       .catch((err) => {
         console.error(err)
         if (mountedRef.current) {
-          setErrorMessage(err instanceof Error ? err.message : '提交任务失败')
+          setErrorMessage(toSubmitErrorMessage(err))
           setPageState('error')
         }
       })

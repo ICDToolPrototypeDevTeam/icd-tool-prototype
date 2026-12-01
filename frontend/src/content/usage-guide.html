@@ -1,0 +1,1091 @@
+<h1 id="eoicd">EoICD与软件高层需求一致性智能检查工具使用说明</h1>
+<blockquote>
+<p><strong>适用版本</strong>：V4.1<br />
+<strong>更新日期</strong>：2026-11-30  </p>
+</blockquote>
+<p><strong>文档约定</strong></p>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>本指南中的说法</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>正确性分析</td>
+<td>界面菜单名，工程文档中也称“反向分析”，方向为 <strong>HLR → EoICD</strong></td>
+</tr>
+<tr>
+<td>完整性分析（因算力限制，暂不支持）</td>
+<td>界面菜单名，工程文档中也称“正向分析”，方向为 <strong>EoICD → HLR</strong></td>
+</tr>
+<tr>
+<td>HLR / SWHLR</td>
+<td>软件高层需求</td>
+</tr>
+<tr>
+<td>Pub/Sub</td>
+<td>EoICD Publisher Excel 与 EoICD Subscriber Excel 的合称</td>
+</tr>
+<tr>
+<td>管理员</td>
+<td>未特别说明时指“系统管理员”</td>
+</tr>
+<tr>
+<td>裁判模型</td>
+<td>对需求独立给出判定的 AI 模型</td>
+</tr>
+<tr>
+<td>共识 / 星级</td>
+<td>对多个裁判结果综合复核后的最终结论与可靠度评分</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p><strong>重要1</strong>：本工具的输出用于辅助需求整理与差异分析，不能替代人工工程判断，也不作为适航、审查或交付的最终结论。所有“不一致”“待确认”“未覆盖”等结论均应结合原始文档人工复核。</p>
+<p><strong>重要2</strong>：完整性分析功能因算力限制待完善，仅保留界面入口。</p>
+<p><strong>重要3</strong>：软件高层需求中凡是设备内接口相关需求暂不能支持，输出的分析结果中若存在该类需求相关内容请忽略。</p>
+</blockquote>
+<div class="usage-guide__toc-title">目录</div>
+
+<div class="toc">
+<ul>
+<li><a href="#1">1. 快速开始</a></li>
+<li><a href="#2">2. 界面与导航</a></li>
+<li><a href="#3">3. 准备输入文件</a></li>
+<li><a href="#4">4. 正确性分析</a></li>
+<li><a href="#5">5. 任务进度与恢复</a></li>
+<li><a href="#6">6. 历史结果与下载</a></li>
+<li><a href="#7">7. 账号与权限</a></li>
+<li><a href="#8-mock">8. MOCK 模式</a></li>
+<li><a href="#9">9. 常见问题</a></li>
+<li><a href="#10">10. 故障排查</a></li>
+<li><a href="#11_1">11. 术语表</a></li>
+<li><a href="#12_1">12. 使用边界与版本说明</a></li>
+</ul>
+</div>
+<h2 id="1">1. 快速开始</h2>
+<h3 id="11">1.1 这个工具能做什么</h3>
+<p>EoICD与软件高层需求一致性智能检查工具提供两条<strong>相互独立</strong>的分析线，分别回答两个不同的问题：</p>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>你要回答的问题</th>
+<th>使用功能</th>
+<th>分析方向</th>
+<th>主要输出</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SWHLR 里的每条软件需求，EoICD 里有没有对应接口？对应得对不对？</td>
+<td><strong>正确性分析</strong></td>
+<td>SWHLR → EoICD（反向）</td>
+<td>条目化清单 XLSX + 单模型报告（按启用的裁判模型）+ 1 份多模型共识报告</td>
+</tr>
+<tr>
+<td>EoICD 里的每个业务对象/信号，HLR 正文里有没有写到？有没有漏写？</td>
+<td><strong>完整性分析</strong></td>
+<td>EoICD → SWHLR（正向）</td>
+<td>1 份 Word 报告 + 1 份 Excel 明细</td>
+</tr>
+</tbody>
+</table></div>
+<p>可以这样理解：</p>
+<ul>
+<li><strong>正确性分析</strong>：拿 HLR 当清单，逐条问“EoICD 里有没有这个接口？写的内容一致吗？”</li>
+<li><strong>完整性分析</strong>：拿 EoICD 当清单，逐个问“HLR 里有没有描述这个信号/字段？”</li>
+</ul>
+<p>两条分析线使用不同的处理流程和报告结构，<strong>同一次任务只做其中一种分析</strong>。</p>
+<h3 id="12">1.2 快速完成一次分析</h3>
+<ol>
+<li><strong>登录</strong>：打开管理员提供的平台地址，使用分配给你的用户名和密码登录。</li>
+<li><strong>选择功能</strong>：在“工具入口”页点击“正确性分析”，也可以使用顶栏菜单。</li>
+<li><strong>上传文件</strong>：
+   - 必填：HLR 需求文件；
+   - 必填：EoICD Publisher Excel 和 EoICD Subscriber Excel；
+   - 选填：追溯表、其他支撑材料（仅正确性分析）。</li>
+<li><strong>确认解析规则</strong>：若为预置系统通过下拉菜单选择即可；其他系统或识别不准需使用自定义表格样式（至少映射需求正文和需求编号），再手动选择。</li>
+<li><strong>开始处理</strong>：点击“开始处理”，进入“文件处理”页查看进度。</li>
+<li><strong>查看结果</strong>：处理完成后自动进入“查看结果”页，可预览并下载报告。</li>
+</ol>
+<blockquote>
+<p><strong>提示</strong>：任务可能因为服务器正在执行其他任务而短暂显示“等待开始”，这属于正常排队。进度页会显示已用时、当前阶段和预计剩余时间。</p>
+</blockquote>
+<h3 id="13">1.3 最短路径清单</h3>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>分析类型</th>
+<th>最少需要上传</th>
+<th>建议一起上传</th>
+<th>备注</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>正确性分析</td>
+<td>HLR <code>.docx</code> + Publisher 或 Subscriber <code>.xlsx</code></td>
+<td>另一侧 Excel、追溯表</td>
+<td>系统类型可自动识别；上传追溯表会自动启用追溯预筛选</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="14">1.4 结果怎么用</h3>
+<p>建议按以下顺序阅读结果：</p>
+<ol>
+<li><strong>先看汇总</strong>：正确性分析看“多模型差异分析报告”；完整性分析看“正向完整性分析报告”。</li>
+<li><strong>再看分布</strong>：关注“不一致”“待确认”“无匹配”“未覆盖”等数量和星级分布，优先处理低星级、待确认、未覆盖的条目。</li>
+<li><strong>最后逐条核对</strong>：用条目化清单或 Excel 明细回到原始 HLR / EoICD 文档，核对具体字段与描述。</li>
+<li><strong>单模型报告用于对照</strong>：当多模型报告给出“待确认”时，可查看各单模型报告，判断分歧来自哪个模型、哪类字段。</li>
+</ol>
+<h2 id="2">2. 界面与导航</h2>
+<h3 id="21">2.1 登录页</h3>
+<ul>
+<li>使用管理员分配的账号登录，<strong>不开放自助注册</strong>。</li>
+<li>登录失败时页面会提示“用户名或密码错误”或“账号已被禁用，请联系管理员”。</li>
+<li>登录状态失效后会自动回到登录页，并提示“登录状态已失效，请重新登录”。</li>
+<li>忘记密码、账号被锁定或需要新账号时，请联系系统管理员处理；本版本不提供用户自助找回密码。</li>
+</ul>
+<h3 id="22">2.2 顶栏</h3>
+<p>登录后顶栏包含：</p>
+<ul>
+<li><strong>平台名称</strong>与 logo；</li>
+<li><strong>菜单</strong>：按当前账号角色显示不同入口；</li>
+<li><strong>当前用户名</strong>与“退出”按钮；</li>
+<li><strong>MOCK 模式</strong>开关（MOCK模式指不接入大模型，仅在测试程序功能是否正常时启用）；</li>
+<li><strong>服务状态</strong>：显示“在线服务”或“V4 服务不可用”。</li>
+</ul>
+<blockquote>
+<p>如果显示“V4 服务不可用”，先检查本机网络或稍后重试；持续不可用时联系系统管理员。</p>
+</blockquote>
+<h3 id="23">2.3 菜单与角色</h3>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>角色</th>
+<th>可见菜单</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>业务用户</td>
+<td>工具入口、正确性分析、完整性分析、历史结果</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="24">2.4 工具入口</h3>
+<p>“工具入口”页提供两张入口卡片：</p>
+<ul>
+<li><strong>正确性分析</strong>：由软件高层需求（SWHLR）反向比对 EoICD 条目，识别差异与不一致。</li>
+<li><strong>完整性分析</strong>：由 EoICD 条目正向检查高层需求覆盖情况，识别漏写与缺失。</li>
+</ul>
+<p>页面下方还会列出“未完成的任务”，可继续、查看进度或放弃，详见第 5.3 节。</p>
+<h3 id="25">2.5 三步工作流</h3>
+<p>两类分析都采用相同的三步页面结构：</p>
+<pre><code class="language-text">上传文件 → 文件处理 → 查看结果
+</code></pre>
+<ul>
+<li><strong>上传文件</strong>：选择文件、确认系统类型与解析规则、开始处理。</li>
+<li><strong>文件处理</strong>：显示阶段进度、逐条处理进度、耗时、Token、运行日志等。</li>
+<li><strong>查看结果</strong>：统计卡片、星级分布、结果预览、下载输出文档。</li>
+</ul>
+<h2 id="3">3. 准备输入文件</h2>
+<h3 id="31">3.1 文件清单</h3>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>文件</th>
+<th>正确性分析</th>
+<th>完整性分析</th>
+<th>格式</th>
+<th>必填性</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>HLR 需求文件</td>
+<td>必填</td>
+<td>必填</td>
+<td>正确性：<code>.docx</code>（建议）<code>、.xlsx</code>；</td>
+<td>必填</td>
+</tr>
+<tr>
+<td>EoICD Publisher Excel</td>
+<td>发送侧接口定义</td>
+<td>发送侧接口定义</td>
+<td><code>.xlsx</code>（<code>.xls</code> 请先另存为 <code>.xlsx</code>）</td>
+<td>与 Subscriber 至少填一</td>
+</tr>
+<tr>
+<td>EoICD Subscriber Excel</td>
+<td>接收侧接口定义</td>
+<td>接收侧接口定义</td>
+<td><code>.xlsx</code>（<code>.xls</code> 请先另存为 <code>.xlsx</code>）</td>
+<td>与 Publisher 至少填一</td>
+</tr>
+<tr>
+<td>追溯表</td>
+<td>选填 0–N 个</td>
+<td>全量模式不需要；追溯范围分析至少 1 个</td>
+<td><code>.xlsx</code></td>
+<td>按分析模式</td>
+</tr>
+<tr>
+<td>其他支撑材料</td>
+<td>选填 0–N 个（如 DD 表）</td>
+<td>不提供此入口</td>
+<td>不限</td>
+<td>选填，不参与分析</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="32">3.2 文件要求与限制</h3>
+<ul>
+<li><strong>单文件大小</strong>：不超过 <strong>50 MB</strong>。</li>
+<li><strong>单次请求总大小</strong>：不超过 <strong>200 MB</strong>。</li>
+<li><strong>文件格式</strong>：以 <code>.docx</code>、<code>.xlsx</code> 为准；<code>.xls</code> 建议先另存为 <code>.xlsx</code>。</li>
+<li><strong>可解析性</strong>：仅支持可正常读取的 Word / Excel 表格；扫描件、图片化表格、严重非结构化文档不在支持范围。</li>
+<li><strong>文件名</strong>：建议使用中文、英文、数字、下划线、短横线；特殊字符可能被系统替换为 <code>_</code>。</li>
+<li><strong>一次一个系统</strong>：一次任务对应一套系统文件，不支持在同一次任务中混合多个项目。</li>
+<li><strong>EoICD正文</strong>：当前版本不需要上传，只需 Pub/Sub Excel。</li>
+</ul>
+<h3 id="33">3.3 系统类型</h3>
+<p>系统类型决定解析规则、术语表位置、追溯表识别方式与匹配策略。选择错误的系统类型可能导致解析失败或结果偏差。</p>
+<p><strong>正确性分析可选系统类型</strong></p>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>选项</th>
+<th>适用系统</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>自动识别</td>
+<td>默认</td>
+<td>系统根据 HLR 文件内容判断；识别失败时会提示选择</td>
+</tr>
+<tr>
+<td>环控系统（AMS）</td>
+<td>空气管理系统控制器</td>
+<td>默认规则最完整</td>
+</tr>
+<tr>
+<td>燃油系统（FGMC）</td>
+<td>燃油测量管理计算机</td>
+<td>使用 FGMC 内置规则</td>
+</tr>
+<tr>
+<td>液压系统（HSCU）</td>
+<td>液压系统控制单元</td>
+<td>支持整篇 HLR 解析</td>
+</tr>
+<tr>
+<td>远程功率分配单元（RPDU）</td>
+<td>远程功率分配单元</td>
+<td>使用内置 Excel 解析，无需自定义样式</td>
+</tr>
+<tr>
+<td>其他系统</td>
+<td>通用/新系统</td>
+<td><strong>没有内置规则，必须配置自定义 HLR 表格样式</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>如何选择</strong></p>
+<ul>
+<li>不确定时先保持“自动识别”。</li>
+<li>如果页面提示“无法自动识别系统类型”或解析结果明显不对，请显式选择对应系统。</li>
+<li>使用自定义样式时，必须显式选择系统类型；“其他系统”必须先完成样式配置才能开始处理。</li>
+</ul>
+<h3 id="34-hlr">3.4 解析规则与自定义 HLR 表格样式</h3>
+<p>正确性分析的上传页提供“解析规则”卡片，包含“系统类型”和“解析方式”：</p>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>解析方式</th>
+<th>适用情况</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>内置规则</td>
+<td>AMS / FGMC / HSCU / RPDU</td>
+<td>按对应系统的内置规则解析 HLR</td>
+</tr>
+<tr>
+<td>自定义样式</td>
+<td>内置规则不适用、HLR 表格行标签不同、其他系统</td>
+<td>手动把文档行标签映射到标准字段</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>什么时候需要自定义样式</strong></p>
+<ul>
+<li>HLR 文档的表格结构与内置规则不一致；</li>
+<li>同一系统但不同版本的 HLR 行标签有变化；</li>
+<li>使用“其他系统（通用）”——没有内置规则，必须自定义；</li>
+<li>需要在解析阶段只提取部分字段，或过滤“是否为需求 = 否”的行。</li>
+</ul>
+<p><strong>配置步骤</strong></p>
+<ol>
+<li>上传 HLR 文件后，在“解析规则”中选择系统类型，并选择“自定义样式”。</li>
+<li>点击“读取文档表格”，从下拉列表选择需求表（系统会标注“疑似需求表”）。</li>
+<li>在“字段映射”区先选中标准字段，再点击右侧“文档行标签”中的对应行，完成映射。</li>
+<li>至少映射 <strong>需求编号</strong> 与 <strong>需求正文</strong>；其他字段（基本原理、对象类型、是否衍生、安全相关等）按需添加。</li>
+<li>可选设置“编号正则”，用于校验提取出的需求编号；从开头匹配，整串匹配需加 <code>$</code>，留空则不校验。</li>
+<li>如映射了“是否为需求”，该行值为“否”的记录会在解析时跳过。</li>
+<li>点击“试解析”，确认能解析出需求条目及内容。</li>
+<li>用户可直接使用已保存样式，但不能新建、修改或删除。</li>
+</ol>
+<blockquote>
+<p><strong>说明</strong>：自定义样式只影响 HLR 的<strong>解析方式</strong>，不改变后续匹配、裁判、共识与报告结构</p>
+</blockquote>
+<h3 id="35">3.5 追溯表</h3>
+<p>追溯表用于把分析范围限定到追溯关系，通常为 Excel。</p>
+<p><strong>正确性分析</strong></p>
+<ul>
+<li>追溯表为<strong>选填</strong>（0–N 个）。</li>
+<li>上传任意追溯表后，系统会自动启用“追溯预筛选”，先缩小匹配范围；匹配失败时回退到全量匹配。</li>
+<li>追溯表需要符合当前系统类型的表结构；如果系统无法识别，任务可能提示“输入文件缺失”。此时可改选正确的系统类型，或不上传追溯表改用全量匹配。</li>
+</ul>
+<h3 id="36">3.6 其他支撑材料</h3>
+<p>正确性分析上传页提供“其他支撑材料”入口（例如 DD 表）。</p>
+<h3 id="37">3.7 文件预览与移除</h3>
+<ul>
+<li>点击已选文件，可在右侧“文件预览”卡片查看内容；支持 Word 与 Excel 预览。</li>
+<li>点击文件右侧的 ✕ 可移除该文件。</li>
+<li>“清空全部”会同时清空文件、解析规则、自定义样式草稿与附件，回到初始状态。</li>
+</ul>
+<h2 id="4">4. 正确性分析</h2>
+<p><strong>方向：SWHLR → EoICD</strong></p>
+<h3 id="41">4.1 适用场景</h3>
+<p>当你需要回答以下问题时，使用正确性分析：</p>
+<ul>
+<li>每条软件高层需求（HLR）在 EoICD 中是否有对应接口？</li>
+<li>如果找到了对应接口，方向、数据类型、范围、单位、Label、SDI 等关键字段是否一致？</li>
+<li>哪些 HLR 没有匹配到接口，哪些匹配结果存在分歧、需要人工确认？</li>
+</ul>
+<h3 id="42">4.2 操作步骤</h3>
+<ol>
+<li>在顶栏或工具入口进入“正确性分析”。</li>
+<li>上传 <strong>SWHLR Word 文件</strong>（必填）。</li>
+<li>上传 <strong>EoICD Publisher Excel</strong> 与<strong>EoICD Subscriber Excel</strong>。</li>
+<li>按需上传追溯表与“其他支撑材料”。</li>
+<li>在“解析规则”中选择系统类型与解析方式（默认“自动识别 + 内置规则”）。</li>
+<li>点击“开始处理”。</li>
+<li>在“文件处理”页查看进度；完成后自动进入“查看结果”。</li>
+<li>在结果页预览、下载报告；之后也可在“历史结果”中重新下载。</li>
+<li>如需分析下一批文件，点击结果页底部的“处理新文件”回到上传页。</li>
+</ol>
+<h3 id="43">4.3 处理阶段</h3>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>系统做什么</th>
+<th>你需要关注</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>解析输入</td>
+<td>读取 HLR Word、EoICD Pub/Sub Excel、追溯表，整理成结构化需求与接口清单</td>
+<td>文件是否完整、系统类型是否正确</td>
+</tr>
+<tr>
+<td>SWHLR 标注</td>
+<td>自动标注总线类型、Label、关联设备、信号关键词</td>
+<td>通常无需操作；个别标注失败会在结果中提示</td>
+</tr>
+<tr>
+<td>反向匹配</td>
+<td>为每条 HLR 寻找最可能对应的 EoICD 接口（Block）</td>
+<td>是否使用了追溯表、匹配范围是否合理</td>
+</tr>
+<tr>
+<td>多智能体裁判</td>
+<td>多个裁判模型独立判断“是否找到对应接口、字段是否一致”</td>
+<td>结果页的“不一致”“待确认”数量</td>
+</tr>
+<tr>
+<td>共识复核</td>
+<td>汇总模型结论、复核分歧、给出星级</td>
+<td>星级分布与平均星级</td>
+</tr>
+<tr>
+<td>生成报告</td>
+<td>写出条目化清单与差异分析报告</td>
+<td>下载并人工复核</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p>进度页会显示当前 Step、已完成条目数、已用时、Token 用量和运行日志。任务排队或模型响应较慢时，进度可能长时间停留在同一阶段，属正常现象。</p>
+</blockquote>
+<h3 id="44">4.4 结果页解读</h3>
+<p><strong>统计卡片</strong></p>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>卡片</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>EoICD 条目</td>
+<td>参与本次分析的 EoICD 条目数量</td>
+</tr>
+<tr>
+<td>SWHLR 需求</td>
+<td>参与本次分析的 HLR 需求条数</td>
+</tr>
+<tr>
+<td>已覆盖</td>
+<td>找到对应接口，且关键字段一致</td>
+</tr>
+<tr>
+<td>不一致</td>
+<td>找到对应接口，但存在字段差异（方向、类型、范围、单位等）</td>
+</tr>
+<tr>
+<td>待确认</td>
+<td>模型分歧、单一来源或可靠度不足，需要人工判断</td>
+</tr>
+<tr>
+<td>无匹配</td>
+<td>未找到可对应的 EoICD 接口</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p>“已覆盖”描述的是 HLR 与 EoICD 的<strong>对应关系与字段一致性</strong>，不是指“HLR 被 EoICD 覆盖”的单向覆盖率。请结合条目化清单逐条核对。</p>
+</blockquote>
+<p><strong>星级评价分布</strong></p>
+<ul>
+<li>星级范围为 <strong>1–5★</strong>，表示最终判定结果的可靠程度，不是需求质量评分。</li>
+<li>结果页展示各星级数量与<strong>平均星级</strong>；平均星级越高，整体结论越稳定。</li>
+</ul>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>星级</th>
+<th>含义</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>5★</td>
+<td>参与的裁判模型一致认为对应且无字段差异</td>
+<td>可直接采用，抽查即可</td>
+</tr>
+<tr>
+<td>4★</td>
+<td>参与的裁判模型一致认为对应，但存在字段差异</td>
+<td>重点核对差异字段</td>
+</tr>
+<tr>
+<td>3★</td>
+<td>多数模型一致，关键字段无分歧</td>
+<td>建议人工复核</td>
+</tr>
+<tr>
+<td>2★</td>
+<td>多数模型一致，但关键字段有分歧</td>
+<td>必须人工复核</td>
+</tr>
+<tr>
+<td>1★</td>
+<td>分歧、单一来源或无共识</td>
+<td>重点复核；必要时补充资料重跑</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p>如果部署只启用了部分裁判模型，共识与星级的参考价值会相应下降；具体以部署配置为准。</p>
+</blockquote>
+<p><strong>结果预览</strong></p>
+<ul>
+<li>可预览“EoICD 条目化清单”和“多模型差异分析报告”。</li>
+<li>预览加载失败不影响下载；可直接点击下载卡片获取原文件。</li>
+</ul>
+<h3 id="45">4.5 输出文件</h3>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>文件</th>
+<th>内容</th>
+<th>建议用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>EoICD条目化清单.xlsx</code></td>
+<td>把 EoICD PubSub Excel 中嵌套的接口信号（HL 高层 / DP 数据点 / RP 接收参数）整理成结构化条目清单</td>
+<td>逐条追溯、与 HLR 对照</td>
+</tr>
+<tr>
+<td><code>EoICD与SWHLR单模型差异分析报告_DeepSeek.docx</code></td>
+<td>DeepSeek 单独判定的结果</td>
+<td>对照模型判断</td>
+</tr>
+<tr>
+<td><code>EoICD与SWHLR单模型差异分析报告_MiniMax.docx</code></td>
+<td>MiniMax 单独判定的结果</td>
+<td>对照模型判断</td>
+</tr>
+<tr>
+<td><code>EoICD与SWHLR单模型差异分析报告_Qwen.docx</code></td>
+<td>Qwen 单独判定的结果</td>
+<td>对照模型判断</td>
+</tr>
+<tr>
+<td><code>EoICD与SWHLR多模型差异分析报告.docx</code></td>
+<td>多模型共识 + Review 复核 + 星级评分</td>
+<td><strong>首选阅读</strong>，包含最终结论与可靠度</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p>实际生成哪些单模型报告取决于部署启用的裁判模型。未启用的模型，其下载卡片会显示“暂未生成”，不影响其他报告使用。</p>
+<p>下载时文件名会自动追加生成时间后缀（如 <code>_20261130_1430</code>），避免同名覆盖；重复下载同一产物文件名保持稳定。</p>
+</blockquote>
+<h3 id="46">4.6 提高结果质量的建议</h3>
+<ul>
+<li><strong>文件要完整</strong>：HLR 与 Pub/Sub Excel 尽量使用最终版本，避免缺页、缺表、合并单元格错乱。</li>
+<li><strong>系统类型要正确</strong>：自动识别不准时，显式选择对应系统；使用自定义样式时必须选择系统类型。</li>
+<li><strong>有追溯表就上传</strong>：能缩小匹配范围、减少误匹配；但追溯表结构必须可被识别。</li>
+<li><strong>优先看多模型报告</strong>：单模型报告用于解释分歧，不作为最终结论。</li>
+<li><strong>低星级与“待确认”必须人工复核</strong>：这些条目通常存在模型分歧或信息不足。</li>
+<li><strong>不要用 MOCK 结果做验收</strong>：MOCK 模式只验证流程，不产生真实分析结论。</li>
+</ul>
+<h2 id="5">5. 任务进度与恢复</h2>
+<h3 id="51">5.1 进度页</h3>
+<p>“文件处理”页会展示：</p>
+<ul>
+<li>当前阶段与 Step 序号；</li>
+<li>阶段进度条与逐条处理进度（进入标注、裁判、复核阶段后显示）；</li>
+<li>已用时；样本足够时显示预计剩余时间；</li>
+<li>Token 累计用量；</li>
+<li>模型/裁判数量等指标；</li>
+<li>实时活动日志与任务日志；</li>
+<li>“终止任务”按钮；任务长时间不响应时可能出现“强制终止”。</li>
+</ul>
+<h3 id="52">5.2 终止、强制终止与放弃</h3>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>操作</th>
+<th>行为</th>
+<th>是否可续跑</th>
+<th>文件是否保留</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>终止任务</td>
+<td>协作式停止，任务在当前步骤或当前条目结束后停下</td>
+<td>可以“继续”</td>
+<td>保留已产出文件</td>
+</tr>
+<tr>
+<td>强制终止</td>
+<td>立即结束任务，不再等待检查点</td>
+<td><strong>不可以续跑</strong></td>
+<td>保留已产出文件，但任务没有结果页</td>
+</tr>
+<tr>
+<td>放弃</td>
+<td>对已终止/已中断/排队中的任务做终态收尾</td>
+<td>不可以</td>
+<td>保留文件，不删除输入与中间产物</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p>强制终止需谨慎使用，只有在“终止任务”长时间无效、任务疑似卡死时才使用“强制终止”。强制终止后如仍需分析，请重新上传文件创建新任务。</p>
+</blockquote>
+<h3 id="53">5.3 未完成任务</h3>
+<p>“工具入口”页和两类分析的上传页都会显示“未完成的任务”：</p>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>任务状态</th>
+<th>可用操作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>等待开始（pending）</td>
+<td>查看进度、放弃</td>
+</tr>
+<tr>
+<td>正在分析（running）</td>
+<td>查看进度</td>
+</tr>
+<tr>
+<td>已中断（interrupted）</td>
+<td>继续、放弃</td>
+</tr>
+<tr>
+<td>已终止（canceled）</td>
+<td>继续、放弃</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li><strong>继续</strong>：按原任务参数继续执行，<strong>无需重新上传文件</strong>；已完成的部分结果会尽量复用，减少重复模型调用。</li>
+<li><strong>放弃</strong>：任务进入终态，不再出现在未完成列表；输入文件与中间产物仍保留在服务器，不会自动删除。</li>
+</ul>
+<h3 id="54">5.4 任务状态</h3>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>状态</th>
+<th>界面文案</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>pending</code></td>
+<td>等待开始</td>
+<td>任务已创建/已排队，尚未被 Worker 领取</td>
+</tr>
+<tr>
+<td><code>running</code></td>
+<td>正在分析</td>
+<td>任务正在执行</td>
+</tr>
+<tr>
+<td><code>completed</code></td>
+<td>已完成</td>
+<td>任务成功完成，可查看结果</td>
+</tr>
+<tr>
+<td><code>failed</code></td>
+<td>失败</td>
+<td>任务执行失败，需查看错误与日志</td>
+</tr>
+<tr>
+<td><code>interrupted</code></td>
+<td>已中断</td>
+<td>执行进程中断（服务重启、崩溃等），可继续或放弃</td>
+</tr>
+<tr>
+<td><code>canceled</code></td>
+<td>已终止</td>
+<td>用户主动终止；<strong>不是终态</strong>，可继续或放弃</td>
+</tr>
+<tr>
+<td><code>abandoned</code></td>
+<td>已放弃</td>
+<td>用户放弃；终态，不删除文件</td>
+</tr>
+<tr>
+<td><code>unknown</code></td>
+<td>记录缺失</td>
+<td>历史目录缺少可读的任务记录（如上传失败残留）</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="55">5.5 排队与并发</h3>
+<ul>
+<li>服务器按队列依次执行任务；同时提交较多任务时，新任务会显示“等待开始”。</li>
+<li>排队时间取决于前面任务的数量与规模；进度页的“预计剩余”只针对当前任务，不包含排队时间。</li>
+<li>任务开始后，进度页会持续轮询状态；关闭页面不会终止任务，可稍后从“历史结果”或“未完成任务”回到任务。</li>
+</ul>
+<h2 id="6">6. 历史结果与下载</h2>
+<h3 id="61">6.1 历史结果的范围</h3>
+<ul>
+<li>用户只能看到<strong>自己的</strong>任务。</li>
+<li>列表按创建时间倒序排列。</li>
+</ul>
+<h3 id="62">6.2 列表信息</h3>
+<p>每条历史结果可能显示：</p>
+<ul>
+<li>任务类型：正确性分析 / 完整性分析；</li>
+<li>状态：等待开始、正在分析、已完成、失败、已中断、已放弃、已终止、记录缺失；</li>
+<li><code>MOCK</code> 标签（如任务运行于 MOCK 模式）；</li>
+<li>输入文件名；</li>
+<li>完成/创建时间、任务目录占用空间、Token 用量；</li>
+<li>可下载产物、运行日志、匹配中间产物等入口。</li>
+</ul>
+<h3 id="63">6.3 可下载/可查看的内容</h3>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>内容</th>
+<th>适用任务</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>输出报告与清单</td>
+<td>正确性 / 完整性</td>
+<td>任务成功生成后可见；未生成时显示“暂未生成”</td>
+</tr>
+<tr>
+<td>运行日志</td>
+<td>正确性 / 完整性</td>
+<td>失败、中断、终止的任务通常只有日志可下载，用于排查原因</td>
+</tr>
+<tr>
+<td>匹配中间产物</td>
+<td>仅正确性</td>
+<td>新标签页打开 <code>reverse_matches.json</code> 并在浏览器内查看，不是下载；用于排查“为什么某条 HLR 没匹配上”</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="64">6.4 下载文件命名</h3>
+<ul>
+<li>下载保存名会在固定文件名后追加产物生成时间后缀，例如：
+  <code>EoICD与SWHLR单模型差异分析报告_DeepSeek_20261130_1430.docx</code></li>
+<li>后缀取产物生成时刻，不是下载时刻；重复下载同一产物文件名保持稳定。</li>
+<li>磁盘上的物理文件名不变，只有下载保存名带后缀。</li>
+</ul>
+<h3 id="65">6.5 结果预览</h3>
+<ul>
+<li>结果页提供条目化清单/报告预览；历史结果页以下载为主。</li>
+<li>预览加载失败时，直接下载原文件即可，不影响内容完整性。</li>
+<li>Word/Excel 预览依赖浏览器解析，超大文件可能加载较慢。</li>
+</ul>
+<h2 id="7">7. 账号与权限</h2>
+<h3 id="71">7.1 登录、退出与会话</h3>
+<ul>
+<li>使用用户名 + 密码登录；登录态通过浏览器 Cookie 维持。</li>
+<li>点击顶栏“退出”会结束当前会话并回到登录页。</li>
+<li>登录状态失效、账号被锁定或密码被重置后，需要重新登录。</li>
+<li>本版本不开放自助注册、邮箱验证、找回密码邮件、单点登录或 LDAP/AD 对接。</li>
+</ul>
+<h3 id="72">7.2 任务归属</h3>
+<ul>
+<li>创建任务时，系统会记录任务归属账号。</li>
+<li>用户只能查看、下载、继续、终止、放弃自己的任务。</li>
+<li>续跑沿用原任务归属，不允许修改归属。</li>
+</ul>
+<h3 id="73">7.3 密码与账号安全</h3>
+<ul>
+<li>密码长度至少 8 位；用户名不能包含空白字符。</li>
+<li>密码由系统管理员创建或重置；本版本不提供用户自助修改密码。</li>
+<li>重置密码或锁定账号后，该账号已登录的会话会失效，需要重新登录。</li>
+<li>删除账号为软删除：信息保留、用户名不可复用；如需恢复，按撤销流程处理。</li>
+<li>密级（公开 / 普通商密）仅记录与展示，<strong>不参与访问控制</strong>，不限制任务或结果的可见性。</li>
+</ul>
+<h2 id="8-mock">8. MOCK 模式</h2>
+<p>MOCK 模式用于<strong>验证流程本身</strong>，不调用真实模型：</p>
+<ul>
+<li>顶栏提供“MOCK 模式”开关。</li>
+<li>开启后，页面顶部会出现横幅提示“所有模型调用返回模拟数据，分析结果不可用于验收”。</li>
+<li>结果页与历史结果会显示 <code>MOCK</code> 提示/标签；Token 用量为 0 属正常。</li>
+<li>MOCK 结果仅用于检查上传、解析、进度、报告生成等流程是否正常，<strong>不能用于需求评审、验收或交付</strong>。</li>
+<li>正式分析前请关闭 MOCK 模式。</li>
+<li>如果部署环境没有配置模型 API Key，关闭 MOCK 后任务可能调用失败；此时请联系系统管理员确认部署配置。</li>
+</ul>
+<h2 id="9">9. 常见问题</h2>
+<p><strong>Q1：正确性分析和完整性分析应该选哪个？</strong></p>
+<p>看你的起点：如果以 HLR 为清单，检查 EoICD 是否写对、写全对应接口，选“正确性分析”；如果以 EoICD 为清单，检查 HLR 是否漏写，选“完整性分析”。</p>
+<p><strong>Q2：为什么 Publisher 和 Subscriber 至少要上传一个？</strong></p>
+<p>它们分别描述发送侧与接收侧接口定义。只上传一侧也能分析，但同时上传两侧能提供更完整的接口上下文，减少误匹配。</p>
+<p><strong>Q3：系统类型怎么选？自动识别失败怎么办？</strong></p>
+<p>一般保持“自动识别”。如果提示无法识别，或解析结果明显不对，请显式选择对应系统。完整性分析的自动识别依赖文件名；文件被改名或同时命中多个系统时会失败，必须手动选择。</p>
+<p><strong>Q4：什么时候需要自定义 HLR 表格样式？</strong></p>
+<p>内置规则不适用、HLR 表格行标签与内置规则不同，或使用“其他系统（通用）”时。自定义样式至少需要映射“需求编号”和“需求正文”。</p>
+<p><strong>Q5：追溯表一定要上传吗？</strong></p>
+<p>正确性分析中不是必填；上传后会自动启用追溯预筛选，匹配失败会回退全量。完整性分析中，全量模式不需要追溯表，追溯范围分析至少需要 1 张。</p>
+<p><strong>Q6：为什么结果里有很多“待确认”？</strong></p>
+<p>“待确认”通常来自模型分歧、单一模型结论或可靠度不足（1★ 会强制为待确认）。这些条目需要人工复核；可查看单模型报告定位分歧原因，必要时补充资料重跑。</p>
+<p><strong>Q7：星级怎么理解？几星可以信？</strong></p>
+<p>星级表示最终结论的可靠程度，不是需求质量。5★/4★ 表示模型一致度高；3★ 建议复核；2★ 必须复核；1★ 为分歧/无共识，结论强制待确认。无论几星，最终都应由工程人员确认。</p>
+<p><strong>Q8：单模型报告和多模型报告有什么区别？看哪份？</strong></p>
+<p>单模型报告是每个模型各自的独立判断，用于对照分歧；多模型报告是综合复核后的最终结论与星级，<strong>优先看多模型报告</strong>。</p>
+<p><strong>Q9：为什么有的单模型报告显示“暂未生成”？</strong></p>
+<p>该模型可能未在部署中启用，或本次任务未生成对应报告。其他已生成的报告不受影响；具体可联系系统管理员确认部署启用的模型。</p>
+<p><strong>Q10：任务一直显示“等待开始”怎么办？</strong></p>
+<p>说明任务在排队，尚未被 Worker 领取。服务器同时执行的任务数有限，前面任务完成后会自动开始。可稍后刷新进度页；长时间无变化请联系系统管理员。</p>
+<p><strong>Q11：任务失败或中断了怎么办？</strong></p>
+<p>失败页会显示错误信息，并提供“复制诊断信息”和“下载运行日志”。可先根据提示检查文件与系统类型，再“重新尝试”；中断任务可在“未完成任务”中“继续”，无需重新上传文件。</p>
+<p><strong>Q12：终止、强制终止、放弃有什么区别？</strong></p>
+<p>“终止”是协作式停止，之后可以“继续”；“强制终止”立即结束且不能续跑，已产出文件保留但没有结果页；“放弃”是终态收尾，不删除文件，也不能再继续。</p>
+<p><strong>Q13：为什么历史结果里看不到别人的任务或旧任务？</strong></p>
+<p>普通用户只能看到自己的任务；管理员可以看到全部任务。升级前没有归属信息的旧任务只对管理员可见。</p>
+<p><strong>Q14：为什么我不能删除历史结果？</strong></p>
+<p>删除历史结果是系统管理员权限；普通用户只能下载自己的结果。删除为整目录硬删除、不可恢复，需由管理员操作。</p>
+<p><strong>Q15：为什么不能自己修改密码？</strong></p>
+<p>本版本不提供用户自助改密。请联系系统管理员提交密码重置申请，由授权管理员审批后生效。</p>
+<p><strong>Q16：MOCK 模式的结果能用于验收吗？</strong></p>
+<p>不能。MOCK 只验证流程，所有模型返回模拟数据，结果不可用于需求评审、验收或交付。正式分析前请关闭 MOCK。</p>
+<p><strong>Q17：报告能直接作为交付结论吗？</strong></p>
+<p>不能。报告用于辅助分析，所有判定都需要人工结合原始文档复核；工具输出不作为适航、审查或交付的最终结论。</p>
+<p><strong>Q18：支持哪些系统和文件？</strong></p>
+<p>正确性分析支持 AMS / FGMC / HSCU / RPDU / 其他系统（通用，需自定义样式）。</p>
+<h2 id="10">10. 故障排查</h2>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>现象</th>
+<th>可能原因</th>
+<th>处理建议</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>登录失败</td>
+<td>用户名/密码错误；账号被锁定</td>
+<td>核对账号密码；确认是否被锁定；联系系统管理员</td>
+</tr>
+<tr>
+<td>登录后立即回到登录页</td>
+<td>会话过期；账号被重置密码/锁定</td>
+<td>重新登录；仍失败联系管理员</td>
+</tr>
+<tr>
+<td>页面显示“V4 服务不可用”</td>
+<td>网络中断；后端服务未启动</td>
+<td>检查网络；稍后重试；联系系统管理员</td>
+</tr>
+<tr>
+<td>上传文件无反应</td>
+<td>文件格式不支持；文件超过 50 MB</td>
+<td>转为 <code>.docx</code> / <code>.xlsx</code>；拆分文件，确保单文件不超过 50 MB</td>
+</tr>
+<tr>
+<td>点击“开始处理”提示缺少文件</td>
+<td>未上传 HLR，或 Publisher/Subscriber 都为空</td>
+<td>补齐必填文件</td>
+</tr>
+<tr>
+<td>提示“使用自定义样式时请选择系统类型”</td>
+<td>选了自定义样式但系统类型为自动识别</td>
+<td>显式选择系统类型</td>
+</tr>
+<tr>
+<td>提示“其他系统需要先完成表格样式配置”</td>
+<td>其他系统没有内置规则</td>
+<td>配置并保存自定义样式，至少映射需求编号与需求正文</td>
+</tr>
+<tr>
+<td>自动识别系统类型失败</td>
+<td>文件内容/文件名无法判断，或同时命中多个系统</td>
+<td>手动选择系统类型</td>
+</tr>
+<tr>
+<td>任务提示“输入文件缺失”（追溯表）</td>
+<td>追溯表结构/命名不符合当前系统类型</td>
+<td>确认系统类型；更换追溯表；或不上传追溯表改用全量匹配</td>
+</tr>
+<tr>
+<td>任务一直“等待开始”</td>
+<td>排队中</td>
+<td>等待；查看进度页；长时间无变化联系管理员</td>
+</tr>
+<tr>
+<td>任务失败</td>
+<td>文件解析失败、模型调用失败、配置缺失等</td>
+<td>查看错误信息与运行日志；按提示修正后重新尝试；联系管理员并提供任务编号</td>
+</tr>
+<tr>
+<td>任务卡住、终止无效</td>
+<td>某一步长时间无响应</td>
+<td>先“终止任务”；仍无效再用“强制终止”；之后重新创建任务</td>
+</tr>
+<tr>
+<td>结果页某些文件“暂未生成”</td>
+<td>对应产物未生成或模型未启用</td>
+<td>下载已生成文件；查看运行日志；联系管理员</td>
+</tr>
+<tr>
+<td>历史结果下载 404</td>
+<td>文件已被删除；任务目录不完整</td>
+<td>刷新列表；联系管理员确认是否已清理</td>
+</tr>
+<tr>
+<td>预览空白/加载失败</td>
+<td>文件过大或浏览器解析失败</td>
+<td>直接下载原文件查看</td>
+</tr>
+<tr>
+<td>删除历史结果失败（提示有运行中任务）</td>
+<td>选中项包含正在分析/排队的任务</td>
+<td>等待任务结束或先终止，再删除</td>
+</tr>
+<tr>
+<td>审批提交后未生效</td>
+<td>仍在待审批；被驳回；执行失败</td>
+<td>在“我的申请”查看状态与失败原因；联系授权管理员</td>
+</tr>
+<tr>
+<td>审计中心/授权审批 403</td>
+<td>当前角色无权限</td>
+<td>使用对应角色账号；联系管理员调整角色</td>
+</tr>
+<tr>
+<td>Token 显示 0</td>
+<td>MOCK 模式；任务未产生真实调用；旧任务未统计</td>
+<td>关闭 MOCK 后重跑；旧任务不显示属正常</td>
+</tr>
+<tr>
+<td>模型调用失败</td>
+<td>API Key 未配置、模型名错误、网络不可达</td>
+<td>联系系统管理员检查部署配置与模型设置</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="11_1">11. 术语表</h2>
+<div class="usage-guide__table-wrap"><table>
+<thead>
+<tr>
+<th>术语</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>EoICD</td>
+<td>接口控制文档的电子化形式；本工具主要读取其 Publisher / Subscriber Excel</td>
+</tr>
+<tr>
+<td>Pub/Sub</td>
+<td>Publisher（发送侧）与 Subscriber（接收侧）接口定义</td>
+</tr>
+<tr>
+<td>HLR / SWHLR</td>
+<td>软件高层需求；本工具的分析对象之一</td>
+</tr>
+<tr>
+<td>ICD</td>
+<td>接口控制文档；本工具不直接处理通用 ICD 文档</td>
+</tr>
+<tr>
+<td>Block</td>
+<td>一组按 Label 与信号族聚合的 EoICD 接口定义，是反向匹配的基本单位</td>
+</tr>
+<tr>
+<td>Label</td>
+<td>总线报文标识，用于缩小接口匹配范围</td>
+</tr>
+<tr>
+<td>条目化</td>
+<td>把嵌套的接口信号整理成结构化、可逐条追溯的清单</td>
+</tr>
+<tr>
+<td>追溯表</td>
+<td>设备需求（ERD）→ HLR / ICD 的追溯关系表，用于限定分析范围或预筛选</td>
+</tr>
+<tr>
+<td>系统类型</td>
+<td>界面中的控制器类型选择，工程文档中称 <code>controller_profile</code>；决定解析与匹配规则</td>
+</tr>
+<tr>
+<td>内置规则</td>
+<td>系统为 AMS/FGMC/HSCU/RPDU 预置的 HLR 解析规则</td>
+</tr>
+<tr>
+<td>自定义 HLR 表格样式</td>
+<td>用户把文档行标签映射到标准字段的解析配置，用于内置规则不适用的文档</td>
+</tr>
+<tr>
+<td>裁判模型</td>
+<td>独立判断每条需求对应关系的 AI 模型</td>
+</tr>
+<tr>
+<td>共识</td>
+<td>综合多个裁判结论后的最终判断</td>
+</tr>
+<tr>
+<td>星级</td>
+<td>1–5★，表示最终结论的可靠程度</td>
+</tr>
+<tr>
+<td>已覆盖</td>
+<td>正确性分析中：找到对应接口且关键字段一致</td>
+</tr>
+<tr>
+<td>不一致</td>
+<td>正确性分析中：找到对应接口但存在字段差异</td>
+</tr>
+<tr>
+<td>待确认</td>
+<td>模型分歧、单一来源或可靠度不足，需人工判断</td>
+</tr>
+<tr>
+<td>无匹配</td>
+<td>未找到可对应的 EoICD 接口</td>
+</tr>
+<tr>
+<td>已落实 / 部分落实 / 未落实</td>
+<td>完整性分析中：HLR 明确描述 / 部分描述 / 未描述</td>
+</tr>
+<tr>
+<td>未覆盖</td>
+<td>完整性分析中：判定为未落实的条目</td>
+</tr>
+<tr>
+<td>MOCK</td>
+<td>模拟模式，模型返回模拟数据，仅用于验证流程</td>
+</tr>
+<tr>
+<td>Token</td>
+<td>模型调用消耗的计量单位；MOCK 为 0 属正常</td>
+</tr>
+<tr>
+<td>任务归属</td>
+<td>创建任务时记录的账号，决定普通用户可见范围</td>
+</tr>
+<tr>
+<td>软删除</td>
+<td>信息保留、标记删除；用户名不可复用，可按撤销流程恢复</td>
+</tr>
+<tr>
+<td>四眼原则</td>
+<td>申请人不能审批自己的申请，必须由另一角色审批</td>
+</tr>
+<tr>
+<td>密级</td>
+<td>公开 / 普通商密；仅记录展示，不参与访问控制</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="12_1">12. 使用边界与版本说明</h2>
+<h3 id="121">12.1 当前支持</h3>
+<ul>
+<li><strong>正确性分析（HLR → EoICD）</strong>：AMS、FGMC、HSCU、RPDU、其他系统（通用，需自定义样式）。</li>
+<li><strong>输入</strong>：HLR <code>.docx</code>、<code>.xlsx</code>；EoICD Pub/Sub <code>.xlsx</code>；追溯表 <code>.xlsx</code>。</li>
+<li><strong>输出</strong>：正确性 1 份 XLSX + 最多 4 份 DOCX（3 份单模型 + 1 份共识，按启用的裁判模型）；完整性 1 份 DOCX + 1 份 XLSX。</li>
+<li><strong>部署形态</strong>：内网服务器 Docker 部署，浏览器访问。</li>
+</ul>
+<h3 id="122">12.2 当前不支持</h3>
+<ul>
+<li>EICD、MICD、通用 ICD 文档处理；</li>
+<li>EoICD Word 主文件解析（只需 Pub/Sub Excel）；</li>
+<li>一次任务混合多个系统/项目；</li>
+<li>扫描件、图片化表格、严重非结构化文档；</li>
+<li>用户自助注册、邮箱验证、找回密码、单点登录、LDAP/AD 对接；</li>
+<li>自定义角色、一人多角色、角色权限与菜单权限配置；</li>
+<li>密级访问控制（密级仅记录展示）；</li>
+<li>在线协同编辑；</li>
+<li>审计日志删除、CSV 导出、宿主机级监控；</li>
+<li>Windows 桌面客户端；云端部署；</li>
+<li>通用企业级工作流引擎（仅账号/组织变更的线性审批）。</li>
+</ul>
+<h3 id="123">12.3 版本与反馈</h3>
+<ul>
+<li>当前版本：<strong>V4.1</strong>。</li>
+<li>本说明与当前界面一致；如页面提示与本说明不一致，以页面提示和管理员说明为准。</li>
+<li>遇到无法解决的问题，请联系本单位系统管理员或项目组，并提供：</li>
+<li>任务编号（历史结果中可见）；</li>
+<li>分析类型与操作时间；</li>
+<li>上传文件名与系统类型；</li>
+<li>错误提示截图、运行日志或“复制诊断信息”的内容。</li>
+</ul>
+<hr />
+<blockquote>
+<p><strong>再次提醒</strong>：本工具的输出是分析辅助材料，不是最终工程结论。请结合原始 HLR、EoICD 与工程判断使用。</p>
+</blockquote>

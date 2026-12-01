@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Optional
@@ -29,6 +30,7 @@ from app.auth.deps import current_user
 from app.auth.models import User
 from app.auth.security_levels import VALID_SECURITY_LEVELS, security_levels_label
 from app.job_manager import job_manager
+from app.task_quota import QuotaExceeded, ensure_can_submit, submission_slot
 from app.v4.config import get_output_root
 from app.v4.hlr_schema_store import (
     SchemaNotFoundError,
@@ -452,6 +454,10 @@ async def coverage_analysis(
                 detail="通用系统暂不支持追溯预筛，请关闭后重试",
             )
 
+    # —— 账号并发配额（ADR-013）：业务用户同时最多 1 个 pending/running 任务 ——
+    # 先在上传前快速拒绝；真正权威的检查在 launch 前、进程锁内再做一次。
+    ensure_can_submit(user, request=request, task_type="correctness")
+
     # —— 创建 Job 与目录（V4 路径：backend/output/v4/{job_id}/input/ + output/）——
     # 此刻**不登记**进任务列表：下面的保存上传与自动识别都可能抛错（413/422/500），
     # 那样请求就结束了、线程不会启动，登记了就是一条永远停在「等待开始」的幽灵任务。
@@ -584,21 +590,27 @@ async def coverage_analysis(
 
     # —— 后台线程跑 V4 管线（use_mock_llm 由 runner 在线程内绑定运行上下文） ——
     try:
-        launch_v4_pipeline(
-            job=job,
-            job_dir=job_dir,
-            hlr_path=hlr_path,
-            publisher_path=pub_path,
-            subscriber_path=sub_path,
-            trace_dir=trace_dir,
-            judge_providers=judge_providers,
-            use_mock_llm=use_mock_llm,
-            controller_profile=controller_profile,
-            no_refine=no_refine,
-            hlr_schema=resolved_schema,
-            security_levels=security_level_entries,
-            attachment_files=attachment_records,
-        )
+        with submission_slot(user, request=request, task_type="correctness"):
+            launch_v4_pipeline(
+                job=job,
+                job_dir=job_dir,
+                hlr_path=hlr_path,
+                publisher_path=pub_path,
+                subscriber_path=sub_path,
+                trace_dir=trace_dir,
+                judge_providers=judge_providers,
+                use_mock_llm=use_mock_llm,
+                controller_profile=controller_profile,
+                no_refine=no_refine,
+                hlr_schema=resolved_schema,
+                security_levels=security_level_entries,
+                attachment_files=attachment_records,
+            )
+    except QuotaExceeded:
+        # 早期检查通过后、上传期间账号可能有另一个任务开始；此时任务尚未登记，
+        # 清掉本次上传目录，避免留下幽灵历史记录。
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
     except Exception as exc:  # noqa: BLE001 — 记录失败后按原逻辑返回 503 等
         record_event(
             request=request,

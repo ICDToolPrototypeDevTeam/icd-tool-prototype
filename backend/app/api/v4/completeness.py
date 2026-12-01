@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import shutil
 import time
 from pathlib import Path
 from typing import Optional
@@ -43,6 +44,7 @@ from app.auth.models import User
 from app.auth.security_levels import security_levels_label
 from app.execution import config as execution_config
 from app.job_manager import job_manager
+from app.task_quota import QuotaExceeded, ensure_can_submit, submission_slot
 from app.v4.config import get_output_root
 
 
@@ -138,6 +140,10 @@ async def completeness_analysis(
         except ForwardProjectError as e:
             raise HTTPException(status_code=422, detail=f"{e}（可选：{', '.join(project_ids())}）")
 
+    # —— 账号并发配额（ADR-013）：业务用户同时最多 1 个 pending/running 任务 ——
+    # 先在上传前快速拒绝；真正权威的检查在 launch 前、进程锁内再做一次。
+    ensure_can_submit(user, request=request, task_type="completeness")
+
     # —— 创建 Job 与目录（正向与反向共用 output/v4/{job_id}/ 结构）——
     # 不登记：保存上传可能抛错（413/422），登记了就会留下停在「等待开始」的
     # 幽灵任务。登记推迟到 launch_forward_pipeline（见 JobManager.new_job）。
@@ -216,18 +222,23 @@ async def completeness_analysis(
 
     # —— 后台线程跑正向管线 ——
     try:
-        launch_forward_pipeline(
-            job=job,
-            job_dir=job_dir,
-            hlr_path=hlr_path,
-            publisher_path=pub_path,
-            subscriber_path=sub_path,
-            analysis_mode=analysis_mode,
-            trace_files=tuple(trace_paths),
-            use_mock_llm=use_mock_llm,
-            controller_profile=controller_profile,
-            security_levels=security_level_entries,
-        )
+        with submission_slot(user, request=request, task_type="completeness"):
+            launch_forward_pipeline(
+                job=job,
+                job_dir=job_dir,
+                hlr_path=hlr_path,
+                publisher_path=pub_path,
+                subscriber_path=sub_path,
+                analysis_mode=analysis_mode,
+                trace_files=tuple(trace_paths),
+                use_mock_llm=use_mock_llm,
+                controller_profile=controller_profile,
+                security_levels=security_level_entries,
+            )
+    except QuotaExceeded:
+        # 上传期间账号可能有另一个任务开始；任务尚未登记，清掉本次目录。
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
     except Exception as exc:  # noqa: BLE001
         record_event(
             request=request,

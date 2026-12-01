@@ -108,6 +108,8 @@ Content-Type: multipart/form-data
 
 需登录（未登录 → 401）。创建成功后后端把当前登录用户写入任务归属（`owner_id` / `owner_username`），后续任务级接口按该归属校验。
 
+账号并发配额（ADR-013）：业务用户同一时刻最多 1 个 `pending` / `running` 任务；已有活动任务时创建返回 **429**。管理员不受每账号限制，运行总数由 20 个 Worker 子进程自然限制。
+
 请求字段（multipart）：
 
 | 字段 | 类型 | 必填 | 含义 |
@@ -435,6 +437,8 @@ Content-Type: multipart/form-data
 
 需登录（未登录 → 401）。创建成功后任务归属写入当前用户，与反向任务同一套归属 / 访问规则。
 
+账号并发配额（ADR-013）：业务用户同一时刻最多 1 个 `pending` / `running` 任务；已有活动任务时创建返回 **429**。管理员不受每账号限制，运行总数由 20 个 Worker 子进程自然限制。
+
 请求字段（multipart）：
 
 | 字段 | 类型 | 必填 | 含义 |
@@ -602,6 +606,8 @@ POST /api/v4/jobs/{job_id}/resume
 可继续的任务状态为 `interrupted`（进程中断）与 `canceled`（用户终止）；其余状态一律 409。续跑前会先**复位取消标志**（`cancel_requested` 与内部取消事件）—— 被终止的任务仍带着上次置位的取消标志，不复位则第一个检查点会立即再次取消。
 
 Celery 模式下续跑额外校验 Worker 租约：控制面仍显示该任务被 Worker 占用且心跳新鲜（< 300 秒）→ **409**（任务可能还在跑，不允许重复启动）；租约已过期/不存在 → 清理旧租约后以新 `run_token` 重新投递。控制面不可达 → **503**。旧队列消息因 `run_token` 不匹配会被 Worker 丢弃，续跑不会被执行两次。正向任务续跑在 Celery 模式下 → **503**（第 18 节）。
+
+账号并发配额（ADR-013）：续跑同样占用业务用户的同时任务额度；若账号已有其他 `pending` / `running` 任务 → **429**。被续跑的任务本身处于 `interrupted` / `canceled`，不计入配额。管理员不受每账号限制。
 
 按 manifest 中的参数快照（`judge_providers` / `use_mock_llm` / `controller_profile` / `no_refine` / `analysis_mode` / 追溯表等）重跑，走与新建任务完全相同的启动路径。前端不接受也不传递任何覆盖参数。
 

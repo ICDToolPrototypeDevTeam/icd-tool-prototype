@@ -59,12 +59,13 @@ class DegradationConfig:
     case_total_timeout: float = 300.0       # seconds, extreme fallback ceiling
     extra_wait: float = 120.0              # extra wait for third provider after t2
     drain_budget: float = 300.0            # total wait for late (timed-out) judgments
-    drain_max_workers: int = 8             # background thread pool size for drained tasks
+    # ADR-012：单任务额度上限 10 × 3 个 provider = 30，40 留余量。这两个闸门
+    # 只限制单任务提交量，全局在飞 case 数由 execution/control.py 的硬闸控制。
+    drain_max_workers: int = 40            # background thread pool size for drained tasks
     drain_max_tasks: int = 60              # max timed-out tasks kept for draining; excess cancelled
-    max_inflight: int = 8                  # max tasks submitted to executor simultaneously
-    # 反向管线任务内并行度。同一任务同一时刻只处于一个阶段，因此每模型峰值
-    # ≈ ICD_WORKER_CONCURRENCY × max(case_concurrency, label_concurrency)。
-    # 首版部署取 2/2（20 × 2 = 40 ≤ 每模型 50）。
+    max_inflight: int = 40                 # max tasks submitted to executor simultaneously
+    # 反向管线任务内并行度（inline / CLI / 回滚路径）。Celery 模式下由 ADR-012
+    # 的全局每模型预算动态分配；同一任务同一时刻只处于一个阶段。
     case_concurrency: int = 1              # Step 4 / 5 / 5.5 / 5.6 同时处理的 case 数
     label_concurrency: int = 1             # Step 2 同时标注的 HLR 数
     # 模型服务端「每模型并发上限」的署名声明的值（默认 50）。只用于启动自检：
@@ -100,13 +101,13 @@ class DegradationConfig:
                 "DEGRADATION_DRAIN_BUDGET", 300.0
             ),
             drain_max_workers=_positive_int_default(
-                "DEGRADATION_DRAIN_WORKERS", 8
+                "DEGRADATION_DRAIN_WORKERS", 40
             ),
             drain_max_tasks=_non_negative_int(
                 "DEGRADATION_DRAIN_MAX_TASKS", 60
             ),
             max_inflight=_positive_int_default(
-                "DEGRADATION_MAX_INFLIGHT", 8
+                "DEGRADATION_MAX_INFLIGHT", 40
             ),
             case_concurrency=_positive_int("REVERSE_CASE_CONCURRENCY", "1"),
             label_concurrency=_positive_int("REVERSE_LABEL_CONCURRENCY", "1"),

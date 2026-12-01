@@ -40,7 +40,7 @@ from app.v4.comparison.semantic_judge import (
 from app.v4.comparison.ssm_knowledge import append_ssm_knowledge
 from app.v4.matching.glossary_index import append_glossary_section
 from app.v4.config import JUDGE_PROVIDERS
-from app.v4.concurrency import run_parallel_ordered
+from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
 from app.v4.degradation.budget import CaseBudget
 from app.v4.degradation.config import DegradationConfig
 from app.v4.degradation.concurrency import (
@@ -421,6 +421,7 @@ def re_review_judgments(
     providers: list[str] | None = None,
     cache=None,
     tracker=None,
+    dynamic: DynamicConcurrency | None = None,
 ) -> tuple[MultiJudgeOutput, set[str]]:
     """Re-review every low-confidence (1★/2★) case with each judging provider.
 
@@ -465,7 +466,12 @@ def re_review_judgments(
     # case_concurrency。每个 case 内部仍沿用「每 provider 一个 future + 共享
     # inflight 信号量」的既有背压，因此并发 case 共享同一份预算。
     cfg = DegradationConfig.from_env()
-    workers = max(1, int(cfg.case_concurrency))
+    # ADR-012：Celery 模式下使用全局公平分配的动态额度；inline / CLI 仍用 env。
+    workers = (
+        max(1, int(dynamic.max_workers))
+        if dynamic is not None
+        else max(1, int(cfg.case_concurrency))
+    )
     ordered_ids = sorted(low_confidence_ids)
     case_total = len(ordered_ids)
     completed = 0
@@ -627,6 +633,9 @@ def re_review_judgments(
         max_workers=workers,
         thread_name_prefix="re-review-case",
         on_result=_on_re_reviewed,
+        limit_provider=dynamic.limit_provider if dynamic else None,
+        acquire_lease=dynamic.acquire_lease if dynamic else None,
+        release_lease=dynamic.release_lease if dynamic else None,
     )
     # 结果已按输入顺序归位，meta 顺序与 sorted(low_confidence_ids) 一致
     re_review_meta = [entry for entry in entries if entry is not None]

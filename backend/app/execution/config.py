@@ -42,6 +42,13 @@ DEFAULT_STALE_SECONDS = 300.0
 DEFAULT_REAPER_INTERVAL_S = 60.0
 DEFAULT_CONTROL_POLL_S = 5.0
 
+# 反向管线动态并发（ADR-012）：全局每模型预算 + 单任务保底/上限。
+# 预算独立于 ICD_WORKER_CONCURRENCY，不随 Worker 数量自动变化。
+DEFAULT_LLM_CONCURRENCY_BUDGET = 40
+DEFAULT_CASE_SLOT_CAP = 10
+MIN_CASE_SLOTS = 2
+DEFAULT_CASE_SLOT_TTL_S = 1800
+
 
 def job_executor() -> str:
     """当前执行模式；非法值回退 inline 并打一行警告（不让服务起不来）。"""
@@ -125,6 +132,44 @@ def reaper_interval_s() -> float:
 
 def lease_ttl_s() -> int:
     return int(_float_env("JOB_LEASE_TTL_S", float(DEFAULT_LEASE_TTL_S), 3600.0))
+
+
+def dynamic_concurrency_enabled() -> bool:
+    """动态并发开关（ADR-012）。未配置默认开启。"""
+    raw = (os.getenv("ICD_DYNAMIC_CONCURRENCY") or "").strip().lower()
+    if not raw:
+        return True
+    return raw in {"1", "true", "yes", "on"}
+
+
+def llm_concurrency_budget() -> int:
+    """全局每模型 LLM 并发预算；独立于 Worker 数量。"""
+    return _int_env(
+        "ICD_LLM_CONCURRENCY_BUDGET",
+        DEFAULT_LLM_CONCURRENCY_BUDGET,
+        MIN_CASE_SLOTS,
+    )
+
+
+def case_slot_min() -> int:
+    """单任务保底额度（常量，不做 env 配置）。"""
+    return MIN_CASE_SLOTS
+
+
+def case_slot_cap() -> int:
+    """单任务额度上限；非法值回落，且不允许超过总预算。"""
+    budget = llm_concurrency_budget()
+    cap = _int_env("ICD_CASE_SLOT_CAP", DEFAULT_CASE_SLOT_CAP, MIN_CASE_SLOTS)
+    return max(MIN_CASE_SLOTS, min(cap, budget))
+
+
+def case_slot_ttl_s() -> int:
+    """全局硬闸 case 租约过期时间（秒）。"""
+    return int(
+        _float_env(
+            "ICD_CASE_SLOT_TTL_S", float(DEFAULT_CASE_SLOT_TTL_S), 60.0
+        )
+    )
 
 
 def masked_broker_url() -> str:
@@ -217,4 +262,32 @@ def config_snapshot() -> list[str]:
             f"{deg.llm_per_model_limit}：请调小 ICD_WORKER_CONCURRENCY 或 "
             "REVERSE_CASE_CONCURRENCY / REVERSE_LABEL_CONCURRENCY"
         )
+
+    # —— ADR-012：动态并发额度 ——
+    dynamic = dynamic_concurrency_enabled()
+    budget = llm_concurrency_budget()
+    cap = case_slot_cap()
+    snapshot.append(
+        "[config] DYNAMIC_CONCURRENCY enabled={} budget={} cap={} min={} ttl={}s".format(
+            "yes" if dynamic else "no",
+            budget,
+            cap,
+            MIN_CASE_SLOTS,
+            case_slot_ttl_s(),
+        )
+    )
+    if dynamic:
+        if worker_conc * MIN_CASE_SLOTS > budget:
+            snapshot.append(
+                f"[config][WARN] Worker 并发 {worker_conc} × 保底 "
+                f"{MIN_CASE_SLOTS} = {worker_conc * MIN_CASE_SLOTS} 超过预算 "
+                f"{budget}：全局硬闸仍限制在飞 case ≤ {budget}，"
+                "部分任务需要等待额度；请调大 ICD_LLM_CONCURRENCY_BUDGET "
+                "或降低 ICD_WORKER_CONCURRENCY"
+            )
+        if budget > deg.llm_per_model_limit:
+            snapshot.append(
+                f"[config][WARN] 动态并发预算 {budget} 超过每模型上限 "
+                f"{deg.llm_per_model_limit}"
+            )
     return snapshot

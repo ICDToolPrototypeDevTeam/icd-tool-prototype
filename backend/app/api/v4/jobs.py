@@ -58,6 +58,7 @@ from app.execution import control as job_control
 from app.execution import dispatcher
 from app.job_log import LOG_FILE_NAME, job_log_store
 from app.job_manager import Job, JobStatus, job_manager
+from app.task_quota import ensure_can_submit, submission_slot
 from app.v4.config import get_output_root
 
 import json
@@ -372,6 +373,17 @@ def resume_v4_job(
             detail='正向完整性分析在当前部署中未启用（仅启用反向管线）',
         )
 
+    # —— 账号并发配额（ADR-013）：续跑同样占用业务用户的同时任务额度 ——
+    # 续跑前任务处于 interrupted / canceled，不占用配额；若账号已有别的
+    # pending / running 任务，这里返回 429。
+    ensure_can_submit(
+        user,
+        request=request,
+        task_type=job.task_type,
+        action='task_resume',
+        target_id=job.job_id,
+    )
+
     if execution_config.use_celery():
         ctl = _control_or_503(job_id)
         if ctl.get('claimed_token'):
@@ -391,7 +403,14 @@ def resume_v4_job(
 
     job_dir = get_output_root() / 'v4' / job_id
     try:
-        relaunch_from_manifest(job, job_dir)
+        with submission_slot(
+            user,
+            request=request,
+            task_type=job.task_type,
+            action='task_resume',
+            target_id=job.job_id,
+        ):
+            relaunch_from_manifest(job, job_dir)
     except FileNotFoundError as e:
         raise HTTPException(
             status_code=409,

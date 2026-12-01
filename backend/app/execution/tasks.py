@@ -160,6 +160,23 @@ def run_reverse_job(self, job_id: str, run_token: str) -> None:
         job.cancel_event.set()
 
     prev_binding = bind_job_log(job_id, job)
+
+    # ADR-012：认领后按当前活跃任务数分配本任务的 case 额度；失败不阻断任务，
+    # 管线侧会回落到保底 2。
+    if execution_config.dynamic_concurrency_enabled():
+        try:
+            allocation = control.reallocate_case_slots(job_id)
+            print(
+                f"[concurrency] job={job_id} active={len(allocation)} "
+                f"slots={allocation.get(job_id, 0)}"
+            )
+        except Exception as exc:  # noqa: BLE001 — 额度分配失败不阻断任务
+            print(
+                f"[concurrency] allocate failed for {job_id}: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+
     heartbeat = ctl.start_heartbeat(run_token, on_cancel=_on_cancel)
     try:
         from app.api.v4.runner import execute_reverse_job
@@ -182,3 +199,14 @@ def run_reverse_job(self, job_id: str, run_token: str) -> None:
                 f"[worker] release lease failed for {job_id}: {exc}",
                 file=sys.stderr,
             )
+        # ADR-012：本任务退出后把额度让给剩余任务；失败由 reaper / 下次
+        # 重分配兜底。
+        if execution_config.dynamic_concurrency_enabled():
+            try:
+                control.reallocate_case_slots(job_id)
+            except Exception as exc:  # noqa: BLE001 — 收尾重分配失败不改变任务结果
+                print(
+                    f"[concurrency] reallocate after release failed for "
+                    f"{job_id}: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )

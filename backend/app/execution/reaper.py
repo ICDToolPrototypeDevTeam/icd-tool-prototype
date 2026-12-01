@@ -123,7 +123,17 @@ def _clear_quietly(job_id: str) -> None:
     try:
         control.clear(job_id)
     except control.RedisUnavailable:
-        pass
+        return
+    # ADR-012：失联任务释放后把 case 额度让给剩余任务。inline 模式没有
+    # 动态额度，跳过以免测试环境无 Redis 时多一次连接尝试。
+    if (
+        execution_config.use_celery()
+        and execution_config.dynamic_concurrency_enabled()
+    ):
+        try:
+            control.reallocate_case_slots(job_id)
+        except Exception:  # noqa: BLE001 — 巡检收尾不因重分配失败而中断
+            pass
 
 
 def start_reaper(v4_root: Path) -> threading.Event:
