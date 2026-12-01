@@ -2,6 +2,18 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-01
+
+### Added
+
+- **反向管线支持 Excel 需求清单（HLR → EoICD）**：`.xlsx` SWHLR 输入按 Sheet 表头定位字段，与 Word 共用 `profile.hlr_parser.field_map`（Word 按行标签、Excel 按表头，同一份别名表）；表头字段可比 Word 多、少或一致，未映射列忽略、缺失字段留空，仅需求编号与需求正文必需。四类内置控制器按各自 profile 别名解析（FGMC 补充 `需求正文/entrycontent` 表头别名），其他控制器复用自定义 HLR 表格样式手动标注；`.xlsx` 系统类型自动识别按各 profile 别名匹配 Sheet 表头，命中多个时要求手动选择。旧 RPDU A/B/C 布局保留为兜底，解析结果不变；Word 解析路径与产物不受影响 — `parsers/hlr_excel_parser.py`、`parsers/hlr_parser_factory.py`、`profiles/fgmc/config.yaml`、`api/v4/coverage.py`。
+- **自定义 HLR 表格样式支持 Excel**：样式扫描 / 试解析接受 `.xlsx`（返回每个 Sheet 的表头标签 + 首条数据值预览），同一份字段映射用于 Word 行标签与 Excel 表头 — `parsers/hlr_schema.py`、`api/v4/hlr_schemas.py`。
+- **正确性分析上传入口统一接受 Word / Excel**：HLR 需求文件槽位接受 `.docx` / `.xlsx`，解析规则卡片按文件类型切换「读取文档表格 / 读取 Excel 表头」提示 — 前端 `CorrectnessFileUpload` / `HlrSchemaEditor`。
+
+### 文档
+
+- 同步更新 `scope.md`、`workflow.md`、`current-architecture.md`、`api.md`、`README.md` 的 HLR 输入范围与 Excel 表头解析说明。
+
 ## [Unreleased] - 2026-11-30
 
 ### Added

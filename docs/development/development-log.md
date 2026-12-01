@@ -5199,3 +5199,60 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
   2. `DegradationConfig.from_env()` 的 8 个裸读取字段全部收口到校验函数：非数字 / 负数回落默认值。按用户确认的方案 B，`DEGRADATION_EXTRA_WAIT`、`DEGRADATION_DRAIN_BUDGET`、`DEGRADATION_DRAIN_MAX_TASKS` 保留 0 语义（不额外等待 / 不后台收尾 / 不保留迟到任务），其余字段仍要求大于 0。
   3. `backend/tests/verify_timeout_mechanisms.py` 新增 C6e、C7、扩展 E2、E4、E5；先观察 C6e / C7 / E4 / E5 四项 RED，实现后 `67 checks, 0 failed`、`ALL PASS`（**已验证**）。
   4. 按用户确认，仅将 `LLM_STREAM_READ_TIMEOUT` 默认值从 60s 调到 120s（`backend/.env`、`.env.example`、`factory` 读取默认值与 `DegradationConfig` 默认值同步），用于覆盖长 prompt + thinking on 的首包慢场景；未拆分首包与块间超时，仍受 `DEGRADATION_CASE_TIMEOUT` / `LLM_TOTAL_BUDGET` 封顶。相关测试先 RED（4 个脚本共 7 项）→ GREEN（**已验证**）。
+
+## 2026-12-01：反向管线支持 Excel 需求清单（HLR Word / Excel 统一解析）
+
+### 任务目标
+
+让反向（HLR → EoICD）管线支持 Excel 形式的高层需求清单，并且不改变现有 Word 输入的解析结果与产物。
+
+### 完成内容
+
+1. `HLRExcelParser` 改为表头驱动：按 `profile.hlr_parser.field_map` 定位每个 Sheet 的表头行（Word 用同一份别名表匹配行标签）；表头可以比 Word 多 / 少 / 一致，未映射列忽略、缺失字段留空，只有 id + content 必需。
+2. 字段歧义处理：同一字段命中多列时按别名顺序取优先级最高的列（如 `需求编号` 优先于 `ID`），同优先级取最左列（兼容 RPDU 重复表头）；`rationale` 等字段逐行取第一个非空列。
+3. RPDU 旧 A/B/C 布局保留为兜底：profile 为 xlsx 原生且表头无法识别时走旧逻辑；新旧解析结果逐字段一致。
+4. `.xlsx` 系统类型自动识别改为按各 profile 的 `field_map` 匹配 Sheet 表头（不写死控制器），命中多个时要求手动选择；`.docx` 的 `auto_detect` 不变。
+5. 自定义 HLR 表格样式支持 Excel：scan 返回每个 Sheet 的表头标签 + 首条数据值预览，preview 按扩展名分派解析器；Word / Excel 共用同一份字段映射。
+6. 前端正确性分析上传槽位统一接受 `.docx / .xlsx`，解析规则卡片按文件类型切换「读取文档表格 / 读取 Excel 表头」提示。
+7. FGMC profile 仅补充一个 Excel 表头别名 `需求正文/entrycontent`（其余字段复用现有别名；`安全性相关` / `是否是需求` 未加：前者下游未使用，后者非需求行无需求编号会被跳过）。
+
+### 修改文件
+
+1. `backend/app/v4/parsers/hlr_excel_parser.py`
+2. `backend/app/v4/parsers/hlr_parser_factory.py`
+3. `backend/app/v4/parsers/hlr_schema.py`
+4. `backend/app/api/v4/coverage.py`
+5. `backend/app/api/v4/hlr_schemas.py`
+6. `backend/app/v4/profiles/fgmc/config.yaml`
+7. `frontend/src/components/CorrectnessFileUpload.tsx`
+8. `frontend/src/components/HlrSchemaEditor.tsx`
+9. `frontend/src/pages/CorrectnessPage.tsx`
+10. 文档：`README.md`、`CHANGELOG.md`、`docs/project/scope.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/architecture/api.md`
+
+### 新增文件
+
+1. `backend/tests/test_hlr_excel_parser.py`（本地测试目录已 gitignore，不进入仓库）
+
+### 验证方式与结果
+
+1. `python -m pytest tests/test_hlr_excel_parser.py -q` → 8 passed（**已验证**）。
+2. `python -m pytest tests/test_hlr_word_parser_adaptivity.py tests/test_hlr_word_parser_glossary.py tests/test_hlr_custom_schema.py -q` → 50 passed / 1 skipped / 1 failed；失败项为 `test_t12_requirement_before_catalog_all_tables`，属既有 HSCU 适配测试与当前解析行为的漂移，与本次改动无关（**已验证，既有失败**）。
+3. 样例 Excel（FGMC，`[公开] 【公开】燃油远程数据集中器OFP软件高层需求20261119164319.xlsx`）→ 607 条，首条 `FRDC_OFP_CSCI_HLR_002209`，无内部序号 `ID` 混入（**已验证**）。
+4. RPDU 旧 Excel（`RPDU软高需求_注入故障v1.0.xlsx`）→ 新旧解析器输出逐字段一致（11 条，**已验证**）。
+5. FGMC Word（`FGMC软件高层需求-1103.docx`）→ 改动前后解析结果（排除 `generated_at`）逐字段一致（15 条，**已验证**）。
+6. 容器内（backend 镜像 + 宿主代码挂载）调用 `_detect_system_type`：FGMC 样例 → `fgmc`，RPDU 样例 → `rpdu`（**已验证**）。
+7. 前端 `npm run build`（tsc + vite）→ 通过（**已验证**）。
+8. 未运行完整后端 API 测试套件：本机 Python 缺少 beanie；容器镜像未安装 pytest，故 API 层仅验证了 `_detect_system_type` 导入与结果（**部分验证**）。
+9. AMS 跨控制器转换测试：将 `test-input/AMSC/1019测试1.docx`（10 条需求）转换为参考版式的 `test-input/AMSC/1019测试1-需求清单.xlsx`（AMS 表头：需求ID / 需求正文 / 对象类型 / 是否衍生 / 基本原理 / 安全相关 / 验证方法 / 实现方法，并保留参考文件的额外列与章节标题行）。AMS profile 解析 Excel → 10 条，`requirement_id` / `content` / `object_type` / `is_derived` / `rationale` / `is_safety_related` / `verification_method` / `implementation_method` 与 Word 解析**逐字段一致**；无内部 `ID` 混入，章节标题行被跳过（**已验证**）。该文件的 `_detect_system_type` 同时匹配 `ams` / `hscu`（两者共享 `需求ID` + `需求正文` 别名），按设计返回「请手动选择系统类型」；手动选择 AMS 后解析正常。
+
+### 遗留问题
+
+1. 两行合并表头未支持（当前按单行表头识别，表头行在前 10 行内）。
+2. AMS / HSCU 暂无 Excel HLR 样例，`field_map` 未针对其 Excel 表头补充别名；拿到实际文件后按同样方式补一行别名即可。
+3. 自定义样式的 `mode` 仍为历史值 `docx_vertical`，但映射已对 Word / Excel 通用；未新增 `xlsx_header` 类型标签。
+4. Excel 解析暂不应用 `requirement_scan.id_pattern`：需求表的定位已由 Sheet 表头完成，按行套用 ID 正则可能静默丢弃需求；配置保留兼容，后续如需要再按行校验并登记 parse_warnings。
+
+### 下一步建议
+
+1. 用用户实际的其他控制器 Excel 文件补充表头别名并回归。
+2. 如需在页面上区分 Word / Excel 样式，再评估是否增加 `xlsx_header` 标签与样式列表过滤。

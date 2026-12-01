@@ -34,6 +34,9 @@ hlr_parser:
       - "需求描述"
       - "需求中文"
       - "Description"
+      # Excel 需求清单的表头写法（如"需求正文/entrycontent"）。Excel 解析器
+      # 与 Word 解析器共用本别名表：Word 按行标签、Excel 按表头匹配。
+      - "需求正文/entrycontent"
     code:
       # ``需求编号`` deliberately omitted here. ``_build_field_map_index``
       # stores one std_field per header text, so listing ``需求编号`` under
