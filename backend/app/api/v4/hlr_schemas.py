@@ -39,7 +39,7 @@ from app.v4.parsers.hlr_schema import (
     HLRSchemaValidationError,
     builtin_templates,
     preview_parse,
-    scan_docx_tables,
+    scan_document_tables,
     schema_to_config,
     validate_schema_payload,
 )
@@ -90,21 +90,30 @@ def _item_from_stored(stored: store.StoredSchema) -> V4HLRSchemaItem:
     )
 
 
-def _require_docx(filename: str | None) -> None:
-    """校验上传文件名：缺失或非 .docx 一律 422（后缀不区分大小写）。"""
+_ALLOWED_HLR_SUFFIXES = (".docx", ".xlsx")
+
+
+def _require_hlr_file(filename: str | None) -> str:
+    """校验上传文件名并返回小写扩展名（.docx / .xlsx）。
+
+    表格样式是通用的「标签 → 标准字段」映射：Word 按行标签、Excel 按表头
+    生效，因此扫描 / 试解析对两种文件都开放。
+    """
     if not filename:
         raise HTTPException(
             status_code=422,
-            detail="上传文件缺少文件名，无法识别格式；请选择 .docx 格式的 Word 文档",
+            detail="上传文件缺少文件名，无法识别格式；请选择 .docx 或 .xlsx 文件",
         )
-    if not filename.lower().endswith(".docx"):
+    suffix = Path(filename).suffix.lower()
+    if suffix not in _ALLOWED_HLR_SUFFIXES:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"仅支持 .docx 文件（当前文件：{filename}）；"
-                "请另存为 .docx 后重试"
+                f"仅支持 .docx / .xlsx 文件（当前文件：{filename}）；"
+                "请另存为受支持的格式后重试"
             ),
         )
+    return suffix
 
 
 async def _write_upload(file: UploadFile, path: Path) -> None:
@@ -122,7 +131,7 @@ async def _write_upload(file: UploadFile, path: Path) -> None:
             if total > _MAX_UPLOAD_BYTES:
                 raise HTTPException(
                     status_code=422,
-                    detail="文件过大，请上传不超过 50 MB 的 Word 文档",
+                    detail="文件过大，请上传不超过 50 MB 的 HLR 文件",
                 )
             fh.write(chunk)
 
@@ -191,17 +200,17 @@ async def scan_hlr_schema(
     file: UploadFile = File(...),
     _user: User = Depends(current_user),
 ) -> V4HLRSchemaScanResponse:
-    """扫描上传 .docx 的表格结构；只做本地解析，不调用 LLM。"""
-    _require_docx(file.filename)
+    """扫描上传文件的结构（.docx 表格 / .xlsx Sheet 表头）；不调用 LLM。"""
+    suffix = _require_hlr_file(file.filename)
     with tempfile.TemporaryDirectory() as td:
-        path = Path(td) / "scan.docx"
+        path = Path(td) / f"scan{suffix}"
         await _write_upload(file, path)
         try:
-            tables = scan_docx_tables(path)
+            tables = scan_document_tables(path)
         except Exception as exc:  # noqa: BLE001 — 解析器异常统一映射为 422
             raise HTTPException(
                 status_code=422,
-                detail="无法解析该 Word 文档，请确认文件为有效的 .docx",
+                detail="无法解析该 HLR 文件，请确认文件为有效的 .docx / .xlsx",
             ) from exc
     return V4HLRSchemaScanResponse(tables=tables)
 
@@ -213,8 +222,8 @@ async def preview_hlr_schema(
     controller_profile: str = Form(...),
     _user: User = Depends(current_user),
 ) -> V4HLRSchemaPreviewResponse:
-    """用指定样式试解析上传 .docx；只做本地解析，不调用 LLM。"""
-    _require_docx(file.filename)
+    """用指定样式试解析上传的 HLR 文件（.docx / .xlsx）；不调用 LLM。"""
+    suffix = _require_hlr_file(file.filename)
     if controller_profile not in ALLOWED_CONTROLLER_PROFILES:
         raise HTTPException(
             status_code=422,
@@ -254,14 +263,14 @@ async def preview_hlr_schema(
 
     schema_obj = None if resolved.mode == "native" else resolved.schema
     with tempfile.TemporaryDirectory() as td:
-        path = Path(td) / "preview.docx"
+        path = Path(td) / f"preview{suffix}"
         await _write_upload(file, path)
         try:
             result = preview_parse(path, profile, schema_obj)
         except Exception as exc:  # noqa: BLE001 — 解析器异常统一映射为 422
             raise HTTPException(
                 status_code=422,
-                detail="无法解析该 Word 文档，请确认文件为有效的 .docx",
+                detail="无法解析该 HLR 文件，请确认文件为有效的 .docx / .xlsx",
             ) from exc
     return V4HLRSchemaPreviewResponse(**result)
 

@@ -64,8 +64,8 @@ API 设计应遵守以下原则：
 | `/api/v4/hlr-schemas`                          | `POST` | 新建自定义 HLR 表格样式（201） |
 | `/api/v4/hlr-schemas/{schema_id}`              | `PUT`  | 更新自定义样式（内置模板只读） |
 | `/api/v4/hlr-schemas/{schema_id}`              | `DELETE` | 删除自定义样式（内置模板只读） |
-| `/api/v4/hlr-schemas/scan`                     | `POST` | 扫描上传 .docx 的表格结构（不调用 LLM） |
-| `/api/v4/hlr-schemas/preview`                  | `POST` | 用指定样式试解析 .docx（不调用 LLM） |
+| `/api/v4/hlr-schemas/scan`                     | `POST` | 扫描上传 .docx 的表格 / .xlsx 的 Sheet 表头（不调用 LLM） |
+| `/api/v4/hlr-schemas/preview`                  | `POST` | 用指定样式试解析 .docx / .xlsx（不调用 LLM） |
 | `/api/v4/audit/logs`                           | `GET`  | 审计日志查询（登录日志 / 操作日志，服务端分页与筛选，第 19 节） |
 | `/api/v4/audit/logs/{log_id}`                  | `GET`  | 单条审计日志详情（含业务明细与原始 User-Agent） |
 | `/api/v4/audit/meta`                           | `GET`  | 审计筛选词表（模块 / 动作 / 角色 / 结果，均为中文标签） |
@@ -112,7 +112,7 @@ Content-Type: multipart/form-data
 
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
-| `hlr_word_file` | UploadFile (.docx) | 是 | HLR Word 文档 |
+| `hlr_word_file` | UploadFile (.docx / .xlsx) | 是 | HLR 需求文件：Word 文档或 Excel 需求清单（Excel 按 Sheet 表头定位字段） |
 | `eoicd_publisher_file` | UploadFile (.xlsx) | 二选一 | EoICD Publisher PubSub Excel |
 | `eoicd_subscriber_file` | UploadFile (.xlsx) | 二选一 | EoICD Subscriber PubSub Excel |
 | `traceability_files` | list[UploadFile] (.xlsx) | 否 | 0-N 追溯 Excel；启用预筛选时必传 |
@@ -122,8 +122,8 @@ Content-Type: multipart/form-data
 | `enable_traceability_prefilter` | bool (form) | 否（默认 false） | 是否启用追溯预筛选 |
 | `controller_profile` | str (form) | 否（空 = 自动识别） | 系统类型 ∈ `{ams, fgmc, hscu, rpdu, generic}`，决定 HLR 解析规则、分类关键词、追溯表配置与 AI 标注示例；`generic`（其他系统/通用）必须同时提供 `hlr_schema`，且不会被自动识别命中 |
 | `no_refine` | bool (form) | 否（默认 false） | 仅 RPDU profile 生效；`true` 时关闭 Step 3.5 refine 后处理（matched ICD Block 无关过滤 + 精确/同义词补采），与最初版 RPDU 行为对齐做 A-B 对照 |
-| `hlr_schema` | str (form, JSON) | 否（默认不启用） | 自定义 HLR 表格样式引用（见下）；仅 `.docx` 且必须同时提供 `controller_profile` |
-| `hlr_word_file_security_level` | str (form) | 是 | SWHLR Word 文件密级 ∈ `{public, commercial_secret}`（公开 / 普通商密）；缺失或非法值 → 422 |
+| `hlr_schema` | str (form, JSON) | 否（默认不启用） | 自定义 HLR 表格样式引用（见下）；Word 按行标签、Excel 按表头生效，且必须同时提供 `controller_profile` |
+| `hlr_word_file_security_level` | str (form) | 是 | SWHLR 需求文件密级 ∈ `{public, commercial_secret}`（公开 / 普通商密）；缺失或非法值 → 422 |
 | `eoicd_publisher_file_security_level` | str (form) | 传了 publisher 时必填 | Publisher Excel 文件密级，取值同上 |
 | `eoicd_subscriber_file_security_level` | str (form) | 传了 subscriber 时必填 | Subscriber Excel 文件密级，取值同上 |
 | `traceability_files_security_levels` | list[str] (form) | 启用追溯预筛且传了追溯表时必填 | 每张追溯表一个密级，数量必须与 `traceability_files` 一致 |
@@ -139,11 +139,11 @@ Content-Type: multipart/form-data
 
 `judge_providers` 任一不在白名单 → 422。
 
-`controller_profile` 不在白名单 → 422（在创建任务前 fail fast）。不传该字段时按文档内容自动识别（只覆盖 `ams` / `fgmc` / `hscu` / `rpdu`；无法识别 → 422，提示手动选择）。
+`controller_profile` 不在白名单 → 422（在创建任务前 fail fast）。不传该字段时按文档内容自动识别（只覆盖 `ams` / `fgmc` / `hscu` / `rpdu`；`.xlsx` 按各 profile 的 `field_map` 匹配 Sheet 表头，命中多个时 422 要求手动选择；无法识别 → 422，提示手动选择）。
 
 `no_refine` 仅 RPDU profile 生效；非 RPDU profile 传入该字段被忽略。CLI 等价形参为 `reverse-analyze --no-refine`。
 
-`hlr_schema` 为可选的 HLR 表格样式引用（JSON 字符串），仅影响 Step 1 的 HLR 解析（行标签映射与需求表识别），不改变后续步骤的输入契约。接受三种形式：
+`hlr_schema` 为可选的 HLR 表格样式引用（JSON 字符串），仅影响 Step 1 的 HLR 解析（Word 行标签 / Excel 表头映射与需求表识别），不改变后续步骤的输入契约。接受三种形式：
 
 1. **完整样式配置**：`{"version": 1, "mode": "docx_vertical", "fields": {...}, "identify": {"id_pattern": "..."}}`（结构见第 16 节），可直接使用、无需先保存；
 2. **内置模板引用**：`{"template_id": "builtin_ams"}`（可选 `builtin_ams` / `builtin_fgmc` / `builtin_hscu` / `builtin_rpdu`）；模板所属控制器必须与 `controller_profile` 一致，否则 422；`builtin_rpdu` 不可用于自定义样式（422）；
@@ -151,7 +151,7 @@ Content-Type: multipart/form-data
 
 约束：
 
-- `hlr_schema` 仅支持 `hlr_word_file` 为 `.docx`；`.xlsx` → 422；
+- `hlr_schema` 是通用的「标签 → 标准字段」映射：`.docx` 按表格行标签、`.xlsx` 按 Sheet 表头生效，不限制文件类型；映射与文件实际标签/表头不匹配时，解析阶段按「无法识别需求表」任务失败（不会静默产出）；
 - 使用 `hlr_schema` 时必须在同一请求中显式提供 `controller_profile`（不会走自动识别），否则 422；
 - 样式在创建任务目录之前完成解析与校验，非法引用不会留下残留任务目录；
 - 解析后的样式快照写入任务目录 `input/hlr_schema.json` 与任务 manifest 的 `params.hlr_schema`；续跑（从 manifest 恢复）按快照重建解析配置，不依赖该样式之后是否被修改或删除；
@@ -353,7 +353,7 @@ Content-Type：
 
 | 场景 | HTTP | 备注 |
 | --- | --- | --- |
-| `hlr_word_file` 缺失或非 .docx | 422 | |
+| `hlr_word_file` 缺失或非 .docx / .xlsx | 422 | |
 | pub/sub Excel 都没传 | 422 | 至少传一个 |
 | 任意 Excel 非 .xlsx | 422 | |
 | 文件 >50 MB | 413 | 整请求 >200 MB |
@@ -362,7 +362,6 @@ Content-Type：
 | 任一上传文件缺少对应密级或密级不在 `{public, commercial_secret}` | 422 | 两个上传端点一致，创建任务前 fail fast |
 | 多文件密级数量与文件数不一致 | 422 | `traceability_files_security_levels` / `attachment_files_security_levels` / `trace_files_security_levels` 必须一个文件一个值 |
 | `controller_profile` 不在白名单 | 422 | `controller_profile: unsupported '<name>'; allowed: ams, fgmc, hscu, rpdu, generic` |
-| 使用 `hlr_schema` 但 `hlr_word_file` 非 .docx | 422 | `自定义表格样式仅支持 Word 文档` |
 | 使用 `hlr_schema` 但未提供 `controller_profile` | 422 | `使用自定义样式时请选择系统类型` |
 | `hlr_schema` 引用非法（JSON 损坏 / 未知 `template_id` 或 `schema_id` / 内置模板与系统类型不一致 / 配置校验失败） | 422 | 创建任务前 fail fast |
 | 以 `builtin_rpdu` 作为自定义样式引用 | 422 | RPDU 使用内置解析，不支持自定义表格样式 |
@@ -957,7 +956,7 @@ Content-Type: application/json
 
 ## 16. HLR 表格样式管理接口
 
-自定义 HLR 表格样式用于适配不同控制器 / 不同文档中 SWHLR Word 需求表的行标签写法与需求表位置。样式只影响 Step 1 的 HLR 解析（行标签映射与需求表识别），不改变后续步骤的输入契约（下游只消费 `requirement_id` / `content` / 可选 `rationale`）。
+自定义 HLR 表格样式用于适配不同控制器 / 不同文档中 SWHLR 需求表的标签写法与需求表位置：`.docx` 映射表格行标签，`.xlsx` 映射 Sheet 表头，两者共用同一套字段配置。样式只影响 Step 1 的 HLR 解析（标签/表头映射与需求表识别），不改变后续步骤的输入契约（下游只消费 `requirement_id` / `content` / 可选 `rationale`）。
 
 - **内置模板**：`builtin_ams` / `builtin_fgmc` / `builtin_hscu` / `builtin_rpdu`，由现有控制器 profile 派生，**只读**（`source=builtin`、`deletable=false`，修改 / 删除 → 403）；`usable_for_custom_style=false` 仅出现在 `builtin_rpdu`（RPDU 使用内置解析路径，不支持自定义表格样式）。
 - **自定义样式**：服务端持久化在 `OUTPUT_DIR/hlr_schemas.json`（Docker 中即挂载的 `./backend/output/hlr_schemas.json`），**全局共享**（所有登录用户可见，不按账号隔离）。权限：登录用户可查看、扫描、试解析；新建 / 更新 / 删除仅管理员（普通用户 → 403）。
@@ -978,12 +977,12 @@ Content-Type: application/json
 
 配置约束（校验失败 → 422）：
 
-- `version` 必须为 `1`；`mode` 必须为 `docx_vertical`（当前唯一支持的文档形态：纵向「行标签 / 值」表格）；
+- `version` 必须为 `1`；`mode` 必须为 `docx_vertical`（字段映射模式的名称，保留历史取值）：映射本身是通用的「标签 → 标准字段」，`.docx` 按表格行标签应用，`.xlsx` 按 Sheet 表头应用；
 - `fields` 必须为非空对象，键只能取以下 15 个标准字段名：`id`、`content`、`rationale`、`object_type`、`is_derived`、`is_safety_related`、`verification_method`、`implementation`、`code`、`source`、`covered_ids`、`notes`、`input_data`、`output_data`、`is_requirement`；值为行标签别名列表；
 - `id` 与 `content` 必须存在且至少包含一个非空标签；其余字段可为空列表；
 - 单个标签去首尾空格后 1–100 字符；每个字段最多 20 个别名（同字段内忽略大小写去重）；同一标签（忽略大小写）只能归属一个字段；
-- `is_requirement`（是否为需求）为可选过滤字段：映射后启用非需求过滤，该行值为「否」的表格不进入需求列表；未映射时即使所选系统原生带过滤（如 FGMC）也不过滤；
-- `identify.id_pattern` 可选（默认空串），须为合法正则、≤200 字符；作用于解析出的需求 ID。
+- `is_requirement`（是否为需求）为可选过滤字段：映射后启用非需求过滤，Word 中该行值为「否」的表格 / Excel 中该列值为「否」的行不进入需求列表；未映射时即使所选系统原生带过滤（如 FGMC）也不过滤；
+- `identify.id_pattern` 可选（默认空串），须为合法正则、≤200 字符；Word 解析用它拒绝不匹配的需求表；Excel 解析暂不应用该正则（Sheet 已由表头定位），仅保留配置兼容。
 
 ### 16.1 查询样式列表
 
@@ -1059,14 +1058,14 @@ DELETE /api/v4/hlr-schemas/{schema_id}
 
 仅管理员可调用（普通用户 → 403）。成功 → `{"deleted": true}`。内置模板 → **403**；未知 `schema_id` → **404**。
 
-### 16.5 扫描文档表格
+### 16.5 扫描文档表格 / Excel 表头
 
 ```text
 POST /api/v4/hlr-schemas/scan
 Content-Type: multipart/form-data
 ```
 
-需登录（任意登录用户可调用）。请求字段：`file`（UploadFile，仅 `.docx`，非 `.docx` → 422）。本地解析，**不调用 LLM**。
+需登录（任意登录用户可调用）。请求字段：`file`（UploadFile，`.docx` / `.xlsx`，其他类型 → 422）。本地解析，**不调用 LLM**。`.docx` 返回表格行标签；`.xlsx` 返回每个 Sheet 的表头标签（`table_index` = Sheet 序号），`value_preview` 取该列首条非空数据。
 
 预期返回（`V4HLRSchemaScanResponse`）：
 
@@ -1087,8 +1086,8 @@ Content-Type: multipart/form-data
 }
 ```
 
-- 最多返回前 30 张表、每表前 30 行；`label` 与 `value_preview` 均截断到 200 字符。
-- `looks_like_requirement` 判定：至少 2 列 2 行，且第 0 列任一行标签命中内置模板的 `id` 别名（忽略大小写）或包含「需求」。
+- 最多返回前 30 张表 / 30 个 Sheet、每表前 30 行（Excel 为前 30 个有表头的列）；`label` 与 `value_preview` 均截断到 200 字符。
+- `looks_like_requirement` 判定：Word 为至少 2 列 2 行且第 0 列任一行标签命中内置模板的 `id` 别名（忽略大小写）或包含「需求」；Excel 为表头行存在命中 `id` 别名或包含「需求」的标签。
 - 上传文件只写临时目录，请求结束自动清理，不落 `OUTPUT_DIR`。
 
 ### 16.6 试解析
@@ -1102,7 +1101,7 @@ Content-Type: multipart/form-data
 
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
-| `file` | UploadFile (.docx) | 是 | 待试解析的 SWHLR Word 文档 |
+| `file` | UploadFile (.docx / .xlsx) | 是 | 待试解析的 SWHLR 需求文件（Word 表格 / Excel 表头） |
 | `schema` | str (form, JSON) | 是 | 样式引用，三种形式同第 4 节 `hlr_schema`（完整配置 / `template_id` / `schema_id`） |
 | `controller_profile` | str (form) | 是 | 系统类型 ∈ `{ams, fgmc, hscu, rpdu, generic}` |
 
@@ -1136,9 +1135,9 @@ Content-Type: multipart/form-data
 | 未登录 | 401 |
 | 普通用户新建 / 更新 / 删除样式（仅管理员） | 403 |
 | 新建 / 更新时名称非法（空 / 超 50 字符 / 含控制字符、不可见格式字符或孤立代理项）或 `config` 校验失败 | 422 |
-| `scan` / `preview` 上传文件非 `.docx` | 422 |
+| `scan` / `preview` 上传文件非 `.docx` / `.xlsx` | 422 |
 | `scan` / `preview` 上传文件超过 50 MB（分块读取，超限即拒绝） | 422（`文件过大`） |
-| `scan` / `preview` 上传的 Word 无法解析（损坏 zip / python-docx / lxml 错误） | 422（`无法解析该 Word 文档`） |
+| `scan` / `preview` 上传的 HLR 文件无法解析（损坏 zip / python-docx / openpyxl 错误） | 422（`无法解析该 HLR 文件`） |
 | `preview` 的 `controller_profile` 不在白名单，或内置模板与所选控制器不一致 | 422 |
 | 名称与已有自定义样式或内置模板显示名重复（忽略大小写） | 409 |
 | 修改 / 删除内置模板 | 403 |

@@ -9,22 +9,25 @@
 反向管线的总体流程（6 步）如下：
 
 ```text
-用户上传 HLR Word + EoICD PubSub Excel (Publisher 或 Subscriber 至少一个) + 可选追溯 Excel
+用户上传 HLR 需求文件（Word / Excel）+ EoICD PubSub Excel (Publisher 或 Subscriber 至少一个) + 可选追溯 Excel
     ↓
 Step 0: Profile 加载
     根据 controller_profile 字段从 backend/app/v4/profiles/{id}/config.yaml 加载
     ControllerProfile（HLR 字段映射、分类关键词、追溯表配置、AI 标注示例）
-    默认 controller_profile = ams；白名单 {ams, fgmc}
+    默认 controller_profile = ams；白名单 {ams, fgmc, hscu, rpdu, generic}
     模块: profiles/__init__.py（ProfileRegistry）+ profiles/base.py
     ↓
 Step 1: 解析输入
-    HLR Word + EoICD PubSub Excel → 结构化需求列表
+    HLR 需求文件（Word / Excel）+ EoICD PubSub Excel → 结构化需求列表
     HLR Word 同时按表头语义识别「缩略语表」（缩写/英文全称/中文全称）与
     「术语表」（术语/定义），不依赖固定表序号、列数或列顺序；识别结果写入
     hlr_requirements.json 的 glossary / terms（terms 为空时不写该字段）
-    可选：提供自定义 HLR 表格样式（完整配置 / 内置模板 / 已保存样式）时，本步按该样式映射行标签与识别需求表；样式只影响解析，不改变后续步骤的输入与产物结构
+    HLR Excel 按 Sheet 表头定位字段：复用 profile 的 field_map（与 Word 同一份
+    别名表），表头字段可比 Word 多、少或一致；未映射列忽略、缺失字段留空，
+    仅需求编号与需求正文必需；只有 id+content 的 Sheet 才识别为需求表
+    可选：提供自定义 HLR 表格样式（完整配置 / 内置模板 / 已保存样式）时，本步按该样式映射行标签（Word）或表头（Excel）并识别需求表；样式只影响解析，不改变后续步骤的输入与产物结构
     自定义样式与系统类型：「其他系统（通用）」没有内置解析规则，必须提供样式；样式映射「是否为需求」后才启用非需求过滤
-    模块: parsers/{eoicd_excel_parser,hlr_word_parser,glossary_tables}.py
+    模块: parsers/{eoicd_excel_parser,hlr_word_parser,hlr_excel_parser,glossary_tables}.py
 
 Step 2: HLR AI 标注
     DeepSeek 对每条 HLR 标注 bus_types / labels / devices / signal_keywords

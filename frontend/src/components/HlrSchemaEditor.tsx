@@ -164,6 +164,10 @@ export default function HlrSchemaEditor({
   const prevFileRef = useRef<File | null>(null)
   const dialogRef = useRef<HTMLDialogElement | null>(null)
 
+  // Word 按表格行标签、Excel 按 Sheet 表头映射；两者共用同一套字段映射。
+  const isExcelFile = hlrFile?.name.toLowerCase().endsWith('.xlsx') ?? false
+  const labelKind = isExcelFile ? '表头' : '行标签'
+
   const customTemplates = templates.filter((t) => t.source === 'custom')
   const savedTemplate =
     source.kind === 'saved'
@@ -900,9 +904,13 @@ export default function HlrSchemaEditor({
                 className="btn btn--secondary hlr-btn"
                 onClick={handleScan}
                 disabled={!hlrFile || isBusy}
-                title={hlrFile ? undefined : '请先上传 SWHLR Word 文件'}
+                title={hlrFile ? undefined : '请先上传 SWHLR 需求文件'}
               >
-                {busy === 'scan' ? '读取中…' : '读取文档表格'}
+                {busy === 'scan'
+                  ? '读取中…'
+                  : isExcelFile
+                    ? '读取 Excel 表头'
+                    : '读取文档表格'}
               </button>
               {scanTables.length > 0 && (
                 <select
@@ -920,8 +928,8 @@ export default function HlrSchemaEditor({
                 >
                   {scanTables.map((table) => (
                     <option key={table.table_index} value={table.table_index}>
-                      表 {table.table_index + 1} · {table.row_count} 行 ×{' '}
-                      {table.column_count} 列
+                      {isExcelFile ? 'Sheet' : '表'} {table.table_index + 1} ·{' '}
+                      {table.row_count} 行 × {table.column_count} 列
                       {table.looks_like_requirement ? ' · 疑似需求表' : ''}
                     </option>
                   ))}
@@ -929,17 +937,22 @@ export default function HlrSchemaEditor({
               )}
               {!hlrFile ? (
                 <span className="hlr-editor__tip">
-                  请先上传 SWHLR Word 文件，再读取文档表格。
+                  {`请先上传 SWHLR 需求文件，再读取${
+                    isExcelFile ? ' Excel 表头' : '文档表格'
+                  }。`}
                 </span>
               ) : !scanned ? (
                 <span className="hlr-editor__tip">
                   {controllerProfile === 'generic'
-                    ? '该文档没有内置规则：读取表格后手动映射编号与正文。'
-                    : '需要更换行标签时，先读取文档表格。'}
+                    ? `该文件没有内置规则：读取${labelKind}后手动映射编号与正文。`
+                    : `需要更换${labelKind}时，先读取${isExcelFile ? '表头' : '文档表格'}。`}
                 </span>
               ) : null}
               {scanned && scanTables.length === 0 && !error && (
-                <span className="hlr-editor__tip">未在文档中识别到表格</span>
+                <span className="hlr-editor__tip">
+                  未在{isExcelFile ? ' Excel 中' : '文档中'}识别到
+                  {isExcelFile ? '表头' : '表格'}
+                </span>
               )}
               <button
                 type="button"
@@ -958,7 +971,7 @@ export default function HlrSchemaEditor({
               <section className="hlr-panel">
                 <div className="hlr-panel__head">
                   <span>字段映射</span>
-                  <span className="hlr-panel__sub">先选字段，再点右侧行标签</span>
+                  <span className="hlr-panel__sub">先选字段，再点右侧{labelKind}</span>
                 </div>
                 <div className="hlr-map">
                   {visibleFields.map((field) => {
@@ -1086,17 +1099,19 @@ export default function HlrSchemaEditor({
                 </div>
                 {fields.is_requirement && fields.is_requirement.length > 0 && (
                   <p className="hlr-panel__note">
-                    已启用非需求过滤：该行值为「否」的表格会被跳过。
+                    {`已启用非需求过滤：该${
+                      isExcelFile ? '列值为「否」的行' : '行值为「否」的表格'
+                    }会被跳过。`}
                   </p>
                 )}
               </section>
 
               <section className="hlr-panel">
                 <div className="hlr-panel__head">
-                  <span>文档行标签</span>
+                  <span>{isExcelFile ? 'Excel 表头' : '文档行标签'}</span>
                   {selectedTable && (
                     <span className="hlr-panel__sub">
-                      表 {selectedTable.table_index + 1} ·{' '}
+                      {isExcelFile ? 'Sheet' : '表'} {selectedTable.table_index + 1} ·{' '}
                       {selectedTable.row_count} 行
                     </span>
                   )}
@@ -1105,8 +1120,10 @@ export default function HlrSchemaEditor({
                   {!selectedTable ? (
                     <div className="hlr-empty">
                       {scanned
-                        ? '未识别到可用的表格'
-                        : '读取文档表格后，这里会列出每行标签。'}
+                        ? `未识别到可用的${isExcelFile ? '表头' : '表格'}`
+                        : `读取${isExcelFile ? ' Excel 表头' : '文档表格'}后，这里会列出每${
+                            isExcelFile ? '列' : '行'
+                          }标签。`}
                     </div>
                   ) : (
                     selectedTable.rows.map((row, idx) => {

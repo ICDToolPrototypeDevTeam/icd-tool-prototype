@@ -52,7 +52,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 1. 提供登录页、登录状态维持与退出登录；登录成功后按角色跳转（审计管理员 → `/audit`，其余 → 业务页）；
 2. 提供路由守卫（`RequireAuth` / `RequireAdmin` / `RequireAuditor` / `RequireBusiness`）：未登录跳转登录页；系统管理员不能进入审计中心，审计管理员只能进入审计中心；
 3. 提供文件上传页面；
-4. 支持上传 HLR Word 文件（必填）；
+4. 支持上传 HLR 需求文件（Word / Excel，必填）；
 5. 支持上传 EoICD Publisher / Subscriber PubSub Excel（二选一）；
 6. 支持上传一个或多个追溯 Excel（可选）；
 7. 调用后端 `/api/v4/coverage-analysis` 创建任务；
@@ -81,7 +81,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 1. 接收前端上传的输入文件；
 2. 提供登录 / 登出 / 当前用户接口与四角色权限；系统管理员的账号与组织机构写操作创建审批工单，授权管理员审批后执行（MongoDB 账号库、组织集合、工单集合）；
 3. 创建并维护本地分析任务，创建时写入当前登录用户的归属；
-4. 解析 HLR Word 文件与 EoICD PubSub Excel；
+4. 解析 HLR 需求文件（Word / Excel）与 EoICD PubSub Excel；
 5. 用 DeepSeek 对每条 HLR 做 AI 标注；
 6. 执行反向匹配（含追溯表预筛选）；
 7. 编排多智能体裁判（DeepSeek / MiniMax / Qwen）与降级保护；
@@ -108,14 +108,14 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `execution/` | 任务执行层（ADR-008）：`config.py`（执行模式与 env 解析）、`celery_app.py`（Celery 应用与长任务参数、worker 启停时启停指标上报）、`dispatcher.py`（投递 / revoke）、`tasks.py`（Worker 侧入口：认领、心跳、执行反向管线，认领后上报任务进程 PID）、`control.py`（Redis 控制面与 Lua 原子操作、活动任务快照）、`reaper.py`（失联 Worker 巡检）、`metrics.py`（cgroup 内存 / CPU 采样、任务子进程资源、Redis 指标快照与 1 小时历史，供审计中心系统运行页读取）；只被 `api/v4/runner.py`、`api/v4/jobs.py`、`main.py` 调用，不反向依赖路由层 |
 | `runtime_settings.py` | 运行时模型设置：三个模型名与三个思考开关原子落盘到 `OUTPUT_DIR/settings.json`，保存时写入 `os.environ`，启动时回读；不依赖任何业务管线 |
 | `api/v4/`      | V4 路由层：`router.py`（聚合）、`schemas.py`（响应模型）、`runner.py`（经 `job_scheduler` 入队 + 7 个 derive_*）、`coverage.py` / `jobs.py` / `outputs.py` / `settings.py` |
-| `api/v4/hlr_schemas.py` | HLR 表格样式管理与辅助接口：样式列表 / 新建 / 更新 / 删除、文档表格扫描与试解析（扫描与试解析均不调用 LLM）；内置模板只读（403），未知样式 404、重名 409、配置非法 422 |
+| `api/v4/hlr_schemas.py` | HLR 表格样式管理与辅助接口：样式列表 / 新建 / 更新 / 删除、Word 表格 / Excel 表头扫描与试解析（扫描与试解析均不调用 LLM）；内置模板只读（403），未知样式 404、重名 409、配置非法 422 |
 | `v4/pipeline.py` | V4 反向管线编排（`run_reverse_pipeline`，6 步）；正向管线不在 `v4/` 内（见 `forward/` 与 `app/forward/` 两行） |
 | `v4/config.py` | V4 env 加载（DEEPSEEK_* / USE_MOCK_LLM / JUDGE_PROVIDERS）+ 业务常量 |
 | `v4/concurrency.py` | 通用任务内并行执行器 `run_parallel_ordered`：固定窗口提交、结果按输入顺序归位、线程上下文绑定、取消时停止调度未提交条目；不依赖任何降级模块 |
 | `v4/errors.py` | 管线异常 → 面向用户的错误分类与建议；复用 `degradation.fallback.classify_exception` |
 | `v4/models.py` | V4 Pydantic 模型（EoICDRequirement / HLRLabel / ReverseCase / ConsensusResult 等） |
-| `v4/parsers/`  | EoICD PubSub Excel + HLR Word 解析；`glossary_tables.py` 按表头语义识别缩略语表/术语表（不依赖固定表序号、列数或列顺序） |
-| `v4/parsers/hlr_schema.py` | HLR 表格样式模型与辅助：样式配置校验与序列化、内置模板派生（AMS/FGMC/HSCU/RPDU）、样式叠加到 `HLRParserConfig` / `ControllerProfile`、文档表格扫描与试解析辅助 |
+| `v4/parsers/`  | EoICD PubSub Excel + HLR 需求文件（Word / Excel）解析：Word 按行标签、Excel 按 Sheet 表头，共用 profile 的 `field_map`；`glossary_tables.py` 按表头语义识别缩略语表/术语表（不依赖固定表序号、列数或列顺序） |
+| `v4/parsers/hlr_schema.py` | HLR 表格样式模型与辅助：样式配置校验与序列化、内置模板派生（AMS/FGMC/HSCU/RPDU）、样式叠加到 `HLRParserConfig` / `ControllerProfile`、Word 表格 / Excel 表头扫描与试解析辅助 |
 | `v4/hlr_schema_store.py` | 自定义 HLR 表格样式的持久化与引用解析：`OUTPUT_DIR/hlr_schemas.json` 原子读写、CRUD、名称唯一校验、`template_id` / `schema_id` / 内联配置三种引用的解析与快照序列化 |
 | `v4/matching/` | HLR 标注、条目过滤、信号画像、Block 聚合、HLR 分类、反向匹配、追溯预筛选；`glossary_index.py` 为每条 case 选取命中的文档术语（只供裁判/复查 prompt，不参与匹配评分）；`internal_channel.py` 为 AMS 内部通道需求前置判断（命中按无匹配 + 内部接口标注，不进入 Block 评分与裁判）；`internal_bus.py` 为全控制器共享的内部串行总线前置判断（RS422/RS232/RS485/SCI/UART/串口等，命中同样按无匹配 + 内部接口标注，可用 `matcher.enable_internal_bus_detection=false` 关闭） |
 | `v4/comparison/` | 多模型裁判、Review Agent 共识、一星复查、报告生成 |
@@ -129,7 +129,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `app/forward/` | 正向适配层：`root` / `projects` / `config_builder` / `mock_server` / `execution` / `artifacts` / `adapter`；编排与翻译、零业务算法、**不 import `app.v4.*` 业务模块**（唯一例外：零业务算法的纯 I/O 工具 `v4/parsers/zip_entry_normalize`，BUG-20261010-001） |
 | `output/`      | 运行时生成的输出文件存放目录                |
 
-**HLR 表格样式与 controller profile 的分工**：自定义样式只覆盖解析器的 `field_map`（行标签映射）与 `requirement_scan`（需求表识别与 `id_pattern` 校验）；controller profile 继续负责匹配关键词、追溯表配置、AI 标注示例与 preprocess hook —— `build_profile_with_schema` 只替换 `hlr_parser` 配置，profile 的其余配置原样保留。内置模板由各 profile 的 `config.yaml` 派生，未修改的模板按该控制器的原生解析路径执行（native），因此默认行为与样式能力引入前一致。下游管线只消费 `requirement_id` + `content`（可选 `rationale`），样式变化不影响 Step 2 及之后的输入与产物结构。
+**HLR 表格样式与 controller profile 的分工**：自定义样式只覆盖解析器的 `field_map`（Word 行标签 / Excel 表头映射）与 `requirement_scan`（需求表识别与 `id_pattern` 校验）；controller profile 继续负责匹配关键词、追溯表配置、AI 标注示例与 preprocess hook —— `build_profile_with_schema` 只替换 `hlr_parser` 配置，profile 的其余配置原样保留。内置模板由各 profile 的 `config.yaml` 派生，未修改的模板按该控制器的原生解析路径执行（native），因此默认行为与样式能力引入前一致。下游管线只消费 `requirement_id` + `content`（可选 `rationale`），样式变化不影响 Step 2 及之后的输入与产物结构。
 
 ### 5.1 认证、三员分权与授权审批（ADR-007 / ADR-010 / ADR-011）
 
@@ -260,10 +260,11 @@ backend/app/audit/
 上传文件
     ↓
 Step 1 解析输入
-   HLR Word + EoICD PubSub Excel → hlr_requirements.json + eoicd_requirements.json
+   HLR 需求文件（Word / Excel）+ EoICD PubSub Excel → hlr_requirements.json + eoicd_requirements.json
    HLR Word 按表头语义识别缩略语表/术语表 → glossary / terms（terms 为空不写字段）
+   HLR Excel 按 Sheet 表头定位字段（复用 profile 的 field_map；未映射列忽略、缺失字段留空）
    可选自定义 HLR 表格样式只替换解析层 field_map / requirement_scan，不改变下游契约
-   模块: v4/parsers/{eoicd_excel_parser,hlr_word_parser,glossary_tables,hlr_schema}.py
+   模块: v4/parsers/{eoicd_excel_parser,hlr_word_parser,hlr_excel_parser,glossary_tables,hlr_schema}.py
     ↓
 Step 2 HLR AI 标注
    DeepSeek 标注 bus_types / labels / devices / signal_keywords → hlr_labels.json
@@ -491,7 +492,7 @@ backend/app/
     ├── hlr_schema_store.py # 自定义 HLR 表格样式：output/hlr_schemas.json 持久化 + 引用解析
     ├── models.py           # V4 Pydantic 模型
     ├── pipeline.py         # V4 反向管线编排（run_reverse_pipeline）
-    ├── parsers/            # EoICD Excel + HLR Word 解析（含 glossary_tables 表头语义识别、hlr_schema 自定义表格样式）
+    ├── parsers/            # EoICD Excel + HLR Word/Excel 解析（Excel 按表头；含 glossary_tables 表头语义识别、hlr_schema 自定义表格样式）
     ├── profiles/           # Controller profile registry（Issue #63 引入）
     │   ├── __init__.py     # ProfileRegistry 单例 + init_registry / get_registry
     │   ├── base.py         # ControllerProfile + 4 个 Config dataclass
@@ -540,10 +541,11 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
 
 ```text
 1. 解析输入
-   EoICD PubSub Excel + HLR Word → 结构化需求列表
+   EoICD PubSub Excel + HLR 需求文件（Word / Excel） → 结构化需求列表
    说明: EoICD 解析生成多层级属性（HL 高层 / DP 数据点 / RP 接收参数，带 layer_type / side）
    说明: HLR Word 按表头语义识别缩略语表/术语表 → glossary / terms（不依赖表序号/列数/列顺序）
-   模块: parsers/{eoicd_excel_parser,hlr_word_parser,glossary_tables}.py
+   说明: HLR Excel 按 Sheet 表头定位字段（复用 profile 的 field_map；未映射列忽略、缺失字段留空）
+   模块: parsers/{eoicd_excel_parser,hlr_word_parser,hlr_excel_parser,glossary_tables}.py
 
 2. HLR AI 标注
    DeepSeek 对每条 HLR 标注 bus_types / labels / devices / signal_keywords

@@ -31,9 +31,11 @@ def create_hlr_parser(
 
     Args:
         source_path: HLR file path (.docx or .xlsx).
-        profile: Optional ``ControllerProfile`` passed to ``HLRWordParser``
-            for field-map resolution. Ignored by ``HLRExcelParser`` (which
-            has a fixed column mapping).
+        profile: Optional ``ControllerProfile`` used for field-map resolution.
+            ``HLRWordParser`` resolves row labels through it;
+            ``HLRExcelParser`` resolves the sheet's header row through the
+            same ``hlr_parser.field_map`` (and falls back to the legacy
+            A/B/C layout when no profile is given).
 
     Returns:
         A parser instance ready for ``.parse()``.
@@ -51,14 +53,15 @@ def create_hlr_parser(
             f"Supported: {supported}"
         )
 
-    # ``HLRWordParser`` requires a profile; ``HLRExcelParser`` ignores it.
+    # ``HLRWordParser`` requires a profile; ``HLRExcelParser`` accepts one
+    # (header-driven mapping) and keeps its legacy A/B/C layout when omitted.
     if parser_cls is HLRWordParser:
         if profile is None:
             raise ValueError(
                 "HLRWordParser requires a ControllerProfile (profile=None given)"
             )
         return parser_cls(source_path, profile=profile)
-    return parser_cls(source_path)
+    return parser_cls(source_path, profile=profile)
 
 
 def registered_extensions() -> tuple[str, ...]:

@@ -85,7 +85,7 @@ export default function CorrectnessPage() {
 
   function handleStart() {
     if (!hlrWordFile) {
-      alert('请上传 SWHLR Word 文件')
+      alert('请上传 SWHLR 需求文件（Word / Excel）')
       return
     }
     if (!publisherFile && !subscriberFile) {

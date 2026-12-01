@@ -8,7 +8,8 @@
 - 从内置 profile 派生可参考的内置模板（``builtin_templates``）；
 - 将样式叠加到既有 ``HLRParserConfig`` / ``ControllerProfile`` 上
   （``build_parser_config`` / ``build_profile_with_schema``）；
-- 文档表格扫描与试解析辅助（``scan_docx_tables`` / ``preview_parse``）。
+- 文档表格扫描与试解析辅助（``scan_document_tables`` / ``preview_parse``）；
+  Word 扫描表格、Excel 扫描 Sheet 表头，样式映射两者通用。
 
 不包含存储或 API 逻辑——那些由后续任务实现。
 """
@@ -20,9 +21,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import openpyxl
 from docx import Document  # type: ignore
 
-from app.v4.parsers.hlr_word_parser import HLRWordParser, _cell_text
+from app.v4.parsers.hlr_parser_factory import create_hlr_parser
+from app.v4.parsers.hlr_word_parser import _cell_text
 from app.v4.parsers.zip_entry_normalize import ensure_standard_zip
 from app.v4.profiles import apply_hlr_preprocess_hook
 from app.v4.profiles.base import (
@@ -417,6 +420,142 @@ def scan_docx_tables(
     return tables
 
 
+_EXCEL_HEADER_SCAN_ROWS = 10
+
+
+def _excel_cell_str(value) -> str:
+    """Excel cell -> stripped text (None uniformly yields "")."""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _builtin_field_aliases() -> set[str]:
+    """All row-label/header aliases declared by the builtin controller templates."""
+    aliases: set[str] = set()
+    for template in builtin_templates():
+        for raw in template.config.get("fields", {}).values():
+            for alias in raw:
+                if isinstance(alias, str) and alias.strip():
+                    aliases.add(alias.strip().casefold())
+    return aliases
+
+
+def _find_sheet_header_row(rows: list[list[str]], aliases: set[str]) -> int:
+    """Best-effort header row for the style editor (display only).
+
+    The parser itself resolves the header through the selected profile/style;
+    here we only need a sensible row to show the user.  A row with at least
+    two cells exactly matching a builtin alias is treated as the header
+    (RPDU has a title row above its real header; a plain "需求" substring is
+    not enough because that title row also contains it).
+    """
+    for row_index, row in enumerate(rows[:_EXCEL_HEADER_SCAN_ROWS]):
+        hits = sum(
+            1 for cell in row if cell and cell.casefold() in aliases
+        )
+        if hits >= 2:
+            return row_index
+    return 0
+
+
+def scan_xlsx_sheets(
+    path: Path,
+    max_sheets: int = 30,
+    max_rows: int = 30,
+    max_text: int = 200,
+) -> list[dict]:
+    """扫描 .xlsx 的 Sheet 表头，供用户配置表格样式时参考。
+
+    返回每个 Sheet 的表头行（``label``）+ 该列首条数据值预览
+    （``value_preview``），结构与 ``scan_docx_tables`` 一致，前端可复用同一
+    套「点标签映射字段」交互。``table_index`` 为 Sheet 序号。
+    """
+    path, _ = ensure_standard_zip(Path(path))
+    wb = openpyxl.load_workbook(str(path), data_only=True)
+    aliases = _builtin_field_aliases()
+    id_aliases = _builtin_id_aliases()
+
+    tables: list[dict] = []
+    try:
+        for sheet_index, ws in enumerate(wb.worksheets[:max_sheets]):
+            rows = [
+                [_excel_cell_str(cell) for cell in row]
+                for row in ws.iter_rows(values_only=True)
+            ]
+            header_index = _find_sheet_header_row(rows, aliases)
+            header = rows[header_index] if rows else []
+            data_rows = rows[header_index + 1:] if rows else []
+
+            # Only labelled columns are useful to the style editor; trailing
+            # empty sheet columns (WPS/Excel sometimes keep hundreds) are cut.
+            width = 0
+            for col, label in enumerate(header):
+                if label:
+                    width = col + 1
+            if width == 0:
+                width = min(
+                    max((len(row) for row in rows), default=0),
+                    max_rows,
+                )
+
+            row_items: list[dict] = []
+            for col in range(min(width, max_rows)):
+                label = header[col] if col < len(header) else ""
+                value_preview = ""
+                for data_row in data_rows[:max_rows]:
+                    if col < len(data_row) and data_row[col]:
+                        value_preview = data_row[col][:max_text]
+                        break
+                row_items.append(
+                    {
+                        "label": label[:max_text],
+                        "value_preview": value_preview,
+                    }
+                )
+
+            looks_like_requirement = any(
+                ("需求" in label) or (label.casefold() in id_aliases)
+                for label in header
+                if label
+            )
+            tables.append(
+                {
+                    "table_index": sheet_index,
+                    "row_count": max(0, len(rows) - header_index - 1),
+                    "column_count": width,
+                    "looks_like_requirement": looks_like_requirement,
+                    "rows": row_items,
+                }
+            )
+    finally:
+        wb.close()
+    return tables
+
+
+def scan_document_tables(
+    path: Path,
+    max_tables: int = 30,
+    max_rows: int = 30,
+    max_text: int = 200,
+) -> list[dict]:
+    """按扩展名扫描 HLR 文件的表格结构（.docx 表格 / .xlsx Sheet 表头）。"""
+    ext = Path(path).suffix.lower()
+    if ext == ".xlsx":
+        return scan_xlsx_sheets(
+            path,
+            max_sheets=max_tables,
+            max_rows=max_rows,
+            max_text=max_text,
+        )
+    return scan_docx_tables(
+        path,
+        max_tables=max_tables,
+        max_rows=max_rows,
+        max_text=max_text,
+    )
+
+
 def _preview_extra_fields(requirement) -> dict:
     """预览主字段之外的非空字段（``implementation_method`` 改名为 ``implementation``）。"""
     extra_fields: dict = {}
@@ -459,10 +598,11 @@ def preview_parse(
     schema: HLRSchema | None = None,
     limit: int = 5,
 ) -> dict:
-    """用给定样式试解析 .docx，返回供界面预览的概要结果。
+    """用给定样式试解析 HLR 文件（.docx 表格 / .xlsx 表头），返回预览概要。
 
     ``schema`` 为 ``None`` 时按 ``base_profile`` 的原生规则解析；否则先
-    用 ``build_profile_with_schema`` 套用自定义样式。流程与
+    用 ``build_profile_with_schema`` 套用自定义样式。解析器按文件扩展名
+    分派：Word 按行标签、Excel 按表头行使用同一份字段映射。流程与
     ``pipeline._parse_hlr`` 保持一致：先归一化非规范 zip 包，解析后临时
     暴露完整路径调用 HLR 预处理 hook，再恢复 ``source_file`` 的文件名，
     避免 hook 异常时泄漏完整路径。
@@ -475,7 +615,7 @@ def preview_parse(
     profile = (
         build_profile_with_schema(base_profile, schema) if schema else base_profile
     )
-    out = HLRWordParser(path, profile=profile).parse()
+    out = create_hlr_parser(path, profile=profile).parse()
 
     saved_source_file = out.source_file
     hook_rewritten = 0

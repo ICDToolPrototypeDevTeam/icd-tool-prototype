@@ -36,6 +36,7 @@ from app.v4.hlr_schema_store import (
     resolve_schema_reference,
 )
 from app.v4.parsers import registered_extensions
+from app.v4.parsers.hlr_excel_parser import sheet_matches_profile
 from app.v4.parsers.hlr_schema import HLRSchemaValidationError
 from app.v4.parsers.zip_entry_normalize import ensure_standard_path
 from app.v4.profiles import get_registry, init_registry, _registry
@@ -289,10 +290,15 @@ def _match_auto_detect(tables: list[list[list[str]]], auto_detect: dict) -> bool
 
 
 def _detect_system_type(hlr_path: Path) -> str:
-    """Auto-detect HLR file system type by scanning tables against profile auto_detect configs.
+    """Auto-detect HLR file system type.
 
-    Loads the HLR file (.docx or .xlsx) into a uniform list-of-2D-arrays via
-    ``_load_hlr_tables`` and matches each profile's auto_detect rule.
+    ``.docx`` files keep the existing per-profile ``auto_detect`` rules.
+    ``.xlsx`` files are matched by header semantics first: every profile's
+    ``hlr_parser.field_map`` is tried against each sheet's header row (the
+    same rules the Excel parser uses), so detection needs no controller-
+    specific branch.  A unique match wins; multiple matches require a manual
+    choice; no match falls back to the legacy ``auto_detect`` rules (keeps
+    existing RPDU Excel workbooks detectable exactly as before).
 
     Ensures registry is initialized before scanning (coverage.py is synchronous,
     while init_registry() is called in the background runner thread).
@@ -302,6 +308,24 @@ def _detect_system_type(hlr_path: Path) -> str:
 
     tables = _load_hlr_tables(hlr_path)
     reg = get_registry()
+
+    if hlr_path.suffix.lower() == ".xlsx":
+        matches = [
+            pid
+            for pid in reg.list_ids()
+            if any(
+                sheet_matches_profile(table, reg.get(pid).hlr_parser.field_map)
+                for table in tables
+            )
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(
+                "无法唯一识别 SWHLR Excel 所属系统类型（同时匹配："
+                + "、".join(matches)
+                + "），请手动选择系统类型上传。"
+            )
 
     for pid in reg.list_ids():
         cfg = reg.get(pid)
@@ -396,8 +420,9 @@ async def coverage_analysis(
     # 直接调用路由函数的场景不经过 FastAPI 表单解析，缺省值仍是 Form(...) 哨兵；
     # 只有真正的字符串才算「传了样式」（空串按未传处理）。
     if isinstance(hlr_schema, str) and hlr_schema:
-        if _hlr_ext != ".docx":
-            raise HTTPException(status_code=422, detail="自定义表格样式仅支持 Word 文档")
+        # 表格样式是通用的「标签 → 标准字段」映射：Word 按行标签生效，
+        # Excel 按表头行生效，因此不再限制文件类型。映射与文件不匹配时
+        # 由解析器给出明确错误，或由用户在「解析规则」中修正。
         if not controller_profile:
             raise HTTPException(status_code=422, detail="使用自定义样式时请选择系统类型")
         try:

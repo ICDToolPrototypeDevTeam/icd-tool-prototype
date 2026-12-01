@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | **已接受**（部分被 ADR-007 取代：2026-11-12 起系统引入登录与账号隔离，样式写入限管理员；本文「无数据库、无鉴权」的限制不再成立） |
+| 状态 | **已接受**（部分被 ADR-007 取代：2026-11-12 起系统引入登录与账号隔离，样式写入限管理员；本文「无数据库、无鉴权」的限制不再成立；2026-12-01 起同一字段映射扩展至 `.xlsx` Sheet 表头，`mode` 取值保留历史名 `docx_vertical`） |
 | 生效范围 | 后端（解析层 / API / 持久化）+ 前端上传页 + 文档 |
 | 提议日期 | 2026-11-06 |
 | 关联 ADR | ADR-001（V4 后端接入策略）；本决策不改变评分体系与输出文档格式 |
@@ -33,7 +33,7 @@ controller profile 继续负责匹配关键词、追溯表配置、AI 标注示�
 
 ### D2：样式模型固定为「纵向行标签 / 值表格」
 
-样式配置为 `{version: 1, mode: "docx_vertical", fields: {标准字段: [行标签别名]}, identify: {id_pattern}}`；`id` 与 `content` 必填，其余为标准可选字段（rationale / verification_method / implementation 等）。样式仅支持 `.docx`。
+样式配置为 `{version: 1, mode: "docx_vertical", fields: {标准字段: [行标签别名]}, identify: {id_pattern}}`；`id` 与 `content` 必填，其余为标准可选字段（rationale / verification_method / implementation 等）。样式最初仅支持 `.docx`；2026-12-01 起同一映射也适用于 `.xlsx` Sheet 表头（`mode` 取值保留历史名 `docx_vertical`）。
 
 ### D3：内置模板由 profile 派生、只读
 
@@ -45,7 +45,7 @@ controller profile 继续负责匹配关键词、追溯表配置、AI 标注示�
 
 ### D5：创建任务接口新增可选样式引用
 
-`POST /api/v4/coverage-analysis` 新增可选表单字段 `hlr_schema`，支持完整样式配置、内置模板引用、已保存样式引用三种形式；仅 `.docx`，使用时必须显式选择系统类型，内置模板须与所选控制器一致。校验在创建任务目录之前完成，非法引用不会留下残留任务目录。不传该字段时走原路径，行为不变。
+`POST /api/v4/coverage-analysis` 新增可选表单字段 `hlr_schema`，支持完整样式配置、内置模板引用、已保存样式引用三种形式；2026-12-01 起 `.docx` / `.xlsx` 通用，使用时必须显式选择系统类型，内置模板须与所选控制器一致。校验在创建任务目录之前完成，非法引用不会留下残留任务目录。不传该字段时走原路径，行为不变。
 
 ### D6：样式快照随任务落盘
 
@@ -77,7 +77,7 @@ controller profile 继续负责匹配关键词、追溯表配置、AI 标注示�
 - **前端**：上传页新增样式编辑器（扫描、标签映射、试解析、保存 / 修改 / 删除）；系统类型下拉新增「其他系统（通用，需自定义样式）」；不选样式时请求内容不变。
 - **持久化**：新增 `OUTPUT_DIR/hlr_schemas.json`（全局共享）；带样式的任务目录新增 `input/hlr_schema.json` 快照。
 - **兼容性**：不传样式时行为与改动前一致；历史任务 / 历史结果不受影响。
-- **限制**：样式仅支持 `.docx`；无鉴权与用户隔离；RPDU 不支持自定义样式；通用系统无内置增强配置、不支持追溯预筛，匹配质量需按实际文档验证。
+- **限制**：样式最初仅支持 `.docx`，2026-12-01 起同一映射也适用于 `.xlsx` Sheet 表头（`mode` 保留 `docx_vertical`）；无鉴权与用户隔离；RPDU 不支持自定义样式；通用系统无内置增强配置、不支持追溯预筛，匹配质量需按实际文档验证。
 - **文档**：`docs/architecture/api.md`、`docs/architecture/current-architecture.md`、`docs/project/workflow.md`、`CHANGELOG.md`、`docs/development/development-log.md` 与本 ADR。
 
 ## 替代方案

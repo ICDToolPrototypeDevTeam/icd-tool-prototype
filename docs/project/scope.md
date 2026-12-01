@@ -22,7 +22,7 @@ ICD工具原型 是一套双向覆盖性分析工具：
 
 工具输入包括：
 
-1. **HLR 需求文件**（必填）：反向管线为 .docx（从「软件需求」章节下的需求表中提取字段），正向管线 V4.1 起额外支持 .xlsx 扁平需求清单；统一命名为 `hlr_word_file`。
+1. **HLR 需求文件**（必填）：反向管线支持 .docx（从「软件需求」章节下的需求表中提取字段）与 .xlsx 需求清单（按 Sheet 表头定位字段，表头映射复用各控制器 profile 的 `field_map`；其他系统通过自定义表格样式手动标注，详见第 8.2.2 节）；正向管线支持 .docx 与 .xlsx 扁平需求清单；统一命名为 `hlr_word_file`。
 2. **EoICD Publisher PubSub Excel**（与 Subscriber 二选一）：`.xlsx`，命名为 `eoicd_publisher_file`。
 3. **EoICD Subscriber PubSub Excel**（与 Publisher 二选一）：`.xlsx`，命名为 `eoicd_subscriber_file`。
 4. **追溯 Excel**（可选，0-N 个）：设备→HLR / 设备→ICD 追溯表，启用预筛选时必填，命名为 `traceability_files`。
@@ -104,9 +104,11 @@ V4 通过 `controller_profile` 字段控制输入解析规则（默认 `ams`）�
 | `ams` | 空气管理系统控制器（默认） | `tables[0]` | ≥ 8 行 × ≥ 2 列 | `设备需求与系统ICD追溯表.xlsx` + `单模块需求矩阵分析（设备2软件高层）-裁剪.xlsx`（精确名） |
 | `fgmc` | 燃油测量管理计算机 | `tables[1]` | ≥ 12 行 × ≥ 2 列（含"是否为需求"= "否" 过滤） | `*追溯*.xlsx` + `*矩阵分析*.xlsx`（glob 模式） |
 | `hscu` | 液压系统控制单元 | 关键字扫描（首行含"缩略语/缩写"的表；未命中 → 空） | 全表扫描；「需求ID」行头 + 值以 `FSF29` 开头；跳过登记写入 `parse_warnings`（行标签用 `需求正文` 而非 `需求中文`） | `附件1*需求*ICD*.xlsx` + `*液压*单模块需求矩阵*.xlsx` |
-| `rpdu` | 远程功率分配单元（Issue #74） | N/A（Excel 无术语表） | `.xlsx` 工作簿（列 A/B/C → 需求编号 / 模块名称 / 需求内容） | `*配电系统需求与EoICD追溯表*.xlsx` + `*单模块需求矩阵分析*.xlsx`（header 关键字自适应） |
+| `rpdu` | 远程功率分配单元（Issue #74） | N/A（Excel 无术语表） | `.xlsx` 需求清单：按表头定位（旧版式 A/B/C → 需求编号 / 模块名称 / 需求内容 作为兜底） | `*配电系统需求与EoICD追溯表*.xlsx` + `*单模块需求矩阵分析*.xlsx`（header 关键字自适应） |
 
 profile 配置位于 `backend/app/v4/profiles/{id}/config.yaml`，覆盖 HLR 字段映射、分类关键词（analog / discrete / bus 等）、追溯表配置和 AI 标注示例四类内容。
+
+Excel 需求清单与 Word 共用同一份 `hlr_parser.field_map`：Word 按行标签匹配，Excel 按表头行匹配；表头字段可比 Word 多、少或一致，未映射列忽略、缺失字段留空，仅需求编号与需求正文为必需。四类内置控制器按各自 profile 别名自动解析；其他控制器与 Word 一样，通过自定义表格样式手动标注（`.docx` 扫表格行标签、`.xlsx` 扫 Sheet 表头，映射规则相同）。
 
 追溯表文件定位为「模式优先 + 内容兜底」：先按上表模式匹配文件名；某张表未命中模式时按内容判型自动识别（表 1 = 任一 sheet 首个非空行同时含 ERD 与 ICD 列头关键词；表 2 = 前 50 行内含 `_HLR_` 高层需求编号），以适配改名（版本后缀、落盘清洗、编码降级）后的文件；两类判定均不命中时仍报「输入文件缺失」（任务失败）。候选池按 `.xlsx` 扩展名收集、不区分大小写。
 
@@ -118,7 +120,7 @@ profile 配置位于 `backend/app/v4/profiles/{id}/config.yaml`，覆盖 HLR 字
 
 Issue #74 在不破坏 AMS/FGMC/HSCU 既有行为（默认全部关闭）的前提下，为后续 controller 接入预留了三个 profile 维度的扩展点：
 
-1. **HLR 解析驱动**：`hlr_parser_driver.driver` 选择 `docx`（默认，`HLRWordParser`）或 `xlsx`（RPDU，`HLRExcelParser`），由 `parsers/hlr_parser_factory.py::create_hlr_parser` 按扩展名分发。
+1. **HLR 解析驱动**：`hlr_parser_driver.driver` 声明 profile 的原生 HLR 格式（`docx` 默认 / `xlsx`，如 RPDU）。`parsers/hlr_parser_factory.py::create_hlr_parser` 按扩展名分发；`.xlsx` 一律走表头驱动解析（复用 `field_map`），`driver: xlsx` 的 profile 在表头无法识别时回退旧版 A/B/C 布局，保证存量 Excel 文件行为不变。
 2. **追溯表解析策略**：`trace_strategy` 选择 `profile_columns`（默认，硬编码列索引，AMS/FGMC/HSCU）或 `header_adaptive`（RPDU，按 header 关键字扫描定位列）。
 3. **反向匹配增强开关**：`matcher` 段四个 boolean/int 开关（中文后缀剥离、方向软约束、信号编号加分、top_k 候选窗口），RPDU 全部启用，其余 profile 全部默认关闭。
 4. **HLR 整篇文档适配维度**（HSCU 整篇 HLR 适配）：`hlr_parser.glossary_locate.mode` 选择 `index`（默认，= 现状）或 `keyword_scan`（关键字全表扫描定位术语表）；`hlr_parser.requirement_scan` 选择 `after_glossary`（默认，= 现状）或 `all_tables` 需求表全表扫描，并可选 `id_pattern` 值形态校验与 `register_skipped` 跳过登记（写入解析产物 `hlr_requirements.json` 的 `parse_warnings` 字段，**非空才出现**）；`hlr_preprocess.label_catalog` 将标签总览目录表识别参数声明化（`min_columns` / `min_rows` / 表头关键字角色定位 `header_keywords` / `channel_suffix_pattern`）。仅 HSCU 启用；其余 profile 默认关闭。
@@ -129,7 +131,7 @@ Issue #74 在不破坏 AMS/FGMC/HSCU 既有行为（默认全部关闭）的前�
 
 | 字段 | 扩展名 | 大小限制 | 必填 |
 | --- | --- | --- | --- |
-| `hlr_word_file` | `.docx`（反向） / `.docx`、`.xlsx`（正向，V4.1 起） | ≤ 50 MB | 是 |
+| `hlr_word_file` | `.docx` / `.xlsx`（反向与正向均支持） | ≤ 50 MB | 是 |
 | `eoicd_publisher_file` | `.xlsx` | ≤ 50 MB | 二选一 |
 | `eoicd_subscriber_file` | `.xlsx` | ≤ 50 MB | 二选一 |
 | `traceability_files` (list) | `.xlsx` | ≤ 50 MB / 文件 | 0-N；启用 `enable_traceability_prefilter=true` 时建议 ≥1 |

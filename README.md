@@ -15,7 +15,7 @@ ICD工具原型Ver4.1是一个面向EoICD源文件和软件高层需求（HLR）
 - **三员分立与授权审批**：业务用户 / 系统管理员 / 授权管理员 / 审计管理员四种互斥角色。系统管理员的账号与组织机构写操作（新建、修改、重置密码、锁定 / 解锁、角色、密级、删除、组织增删改）提交变更工单，由授权管理员审批后生效；工单可查看、撤回、驳回与撤销，密码重置不可撤销。授权管理员仅能审批并只读查看审计管理员的登录 / 操作日志；审计管理员只能进入审计中心。新增组织机构树、用户密级（公开 / 普通商密）与用户软删除（信息保留、用户名不可复用）（详见 [ADR-011](docs/decisions/ADR-011-三员分立与授权审批.md)）。
 - **审计中心**：审计管理员可查看业务用户、系统管理员与授权管理员的登录日志、操作日志，以及 API 容器、Worker 容器、任务进程的内存 / CPU 与 Redis 队列、依赖健康、最近 1 小时趋势；系统管理员不能进入审计中心。日志信息项含时间、IP、客户端、操作人 / 角色、模块、动作、类型、内容、结果、对象、详情与耗时，代码值统一翻译为中文，支持按信息项组合查询与中文关键词检索（详见 [ADR-010](docs/decisions/ADR-010-审计管理员与审计日志.md)）。
 - **HLR→EoICD 可追溯性分析**：从软件高层需求（HLR）出发，逐条验证每条 HLR 需求是否能在 EoICD 接口定义中找到对应项，从而判断 HLR 到 EoICD 的追溯与覆盖情况。
-- **输入解析与 HLR 标注**：解析 HLR Word 和 EoICD PubSub Excel，得到结构化的 HLR 需求列表与 EoICD 接口清单；用 DeepSeek 为每条 HLR 需求标注总线类型、Label 号、关联设备、信号关键词，作为匹配线索。
+- **输入解析与 HLR 标注**：解析 HLR 需求文件（Word / Excel）和 EoICD PubSub Excel，得到结构化的 HLR 需求列表与 EoICD 接口清单；用 DeepSeek 为每条 HLR 需求标注总线类型、Label 号、关联设备、信号关键词，作为匹配线索。
 - **反向匹配（含追溯表预筛选）**：根据标注线索为每条 HLR 需求寻找最可能对应的 EoICD 接口定义（Block）；支持上传追溯表预先缩小匹配范围，匹配失败时自动回退到全量匹配。
 - **三模型裁判与共识评分**：DeepSeek / MiniMax / Qwen 三模型并行独立判定，Review Agent 综合复核并给出 1-3★ 星级评分。
 - **多维度报告输出**：输出条目化清单（.xlsx）和单模型/多模型一致性分析报告（.docx），含不一致属性栏等分析明细。
@@ -28,7 +28,7 @@ ICD工具原型Ver4.1是一个面向EoICD源文件和软件高层需求（HLR）
 
 | 文件 | 格式 | 说明 |
 |------|------|------|
-| HLR 需求文件 | .docx / .xlsx | **必填**；反向管线仅支持 .docx，正向管线 V4.1 起额外支持 .xlsx 扁平需求清单 |
+| HLR 需求文件 | .docx / .xlsx | **必填**；反向管线支持 Word 需求表与 Excel 需求清单（Excel 按表头定位字段，映射复用各控制器 profile；其他系统通过自定义表格样式手动标注），正向管线支持 .docx 与 .xlsx 扁平需求清单 |
 | EoICD Publisher Excel | .xlsx | 与 Subscriber 二选一，发送侧接口定义 |
 | EoICD Subscriber Excel | .xlsx | 与 Publisher 二选一，接收侧接口定义 |
 | 追溯 Excel | .xlsx | 选填（0-N 个），设备需求（ERD）→HLR / 设备需求（ERD）→ICD 追溯表 |
@@ -57,7 +57,7 @@ ICD工具原型Ver4.1是一个面向EoICD源文件和软件高层需求（HLR）
          → 三模型判定（是否对应一致） → 共识复核 → 生成报告
 ```
 
-1. **解析输入**：读取 HLR Word（提取"软件需求"章节的每条需求）和 EoICD PubSub Excel（提取接口信号），整理成结构化的"HLR 需求列表"和"EoICD 接口清单"。
+1. **解析输入**：读取 HLR 需求文件（Word 提取"软件需求"章节的每条需求；Excel 按 Sheet 表头提取需求清单）和 EoICD PubSub Excel（提取接口信号），整理成结构化的"HLR 需求列表"和"EoICD 接口清单"。
 2. **HLR 需求标注**：用 DeepSeek 为每条 HLR 需求自动标注关键信息（总线类型、Label 号、关联设备、信号关键词），作为后续匹配的线索。
 3. **反向匹配**：根据标注线索，为每条 HLR 需求在 EoICD 接口清单中寻找最可能对应的接口定义（Block），得到候选匹配结果。
 4. **三模型判定**：DeepSeek / MiniMax / Qwen 三个模型分别独立判断"每条 HLR 需求是否在 EoICD 中找到了正确对应的接口，且两者描述（数据类型、方向、范围等）是否一致"，各自给出结论。
@@ -240,7 +240,7 @@ icd-tool-prototype/
 │   │   │   ├── matching/         #   反向匹配（HLR 标注、信号画像、Block 聚合）
 │   │   │   ├── llm/              #   LLM 抽象层（DeepSeek / MiniMax / Qwen Client + Mock）
 │   │   │   ├── doc_generators/   #   xlsx + 单模型 docx + 共识 docx
-│   │   │   ├── parsers/          #   EoICD PubSub Excel + HLR Word 解析
+│   │   │   ├── parsers/          #   EoICD PubSub Excel + HLR Word/Excel 解析
 │   │   │   ├── traceability/     #   追溯表预筛选
 │   │   │   └── prompts/          #   V4 Prompt 文本资产
 │   │   ├── job_manager.py        # 内存任务状态管理（JobStatus / Job / JobManager）
