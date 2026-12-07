@@ -1,6 +1,6 @@
 # ICD工具原型Ver4.1
 
-ICD工具原型Ver4.1是一个面向EoICD源文件和软件高层需求（HLR）文件的智能化差异分析与需求生成工具。
+ICD工具原型Ver4.1是一个面向EoICD源文件和软件高层需求（HLR）文件的智能化差异分析与需求生成工具。对外部署显示名称为 **ICD工具平台(受控)**。
 
 当前工具运行版本为 **V4.1**，提供两个方向的智能化分析：
 
@@ -14,6 +14,8 @@ ICD工具原型Ver4.1是一个面向EoICD源文件和软件高层需求（HLR）
 - **用户登录与账号隔离**：用户名 + 密码登录，账号由管理员创建、重置密码、锁定 / 解锁、软删除，不开放自注册；普通用户只能查看、下载、继续、终止、放弃自己的任务与结果（历史删除仅管理员），管理员可管理全部账号的任务与历史。账号保存在 MongoDB，任务与产物仍落本地任务目录（详见 [ADR-007](docs/decisions/ADR-007-用户登录与账号隔离.md)）。
 - **三员分立与授权审批**：业务用户 / 系统管理员 / 授权管理员 / 审计管理员四种互斥角色。系统管理员的账号与组织机构写操作（新建、修改、重置密码、锁定 / 解锁、角色、密级、删除、组织增删改）提交变更工单，由授权管理员审批后生效；工单可查看、撤回、驳回与撤销，密码重置不可撤销。授权管理员仅能审批并只读查看审计管理员的登录 / 操作日志；审计管理员只能进入审计中心。新增组织机构树、用户密级（公开 / 普通商密）与用户软删除（信息保留、用户名不可复用）（详见 [ADR-011](docs/decisions/ADR-011-三员分立与授权审批.md)）。
 - **审计中心**：审计管理员可查看业务用户、系统管理员与授权管理员的登录日志、操作日志，以及 API 容器、Worker 容器、任务进程的内存 / CPU 与 Redis 队列、依赖健康、最近 1 小时趋势；系统管理员不能进入审计中心。日志信息项含时间、IP、客户端、操作人 / 角色、模块、动作、类型、内容、结果、对象、详情与耗时，代码值统一翻译为中文，支持按信息项组合查询与中文关键词检索（详见 [ADR-010](docs/decisions/ADR-010-审计管理员与审计日志.md)）。
+- **使用说明帮助弹层**：登录后顶栏提供「使用说明」按钮，按章节展示使用说明全文；支持目录锚点跳转、Esc / 点击遮罩关闭和移动端全屏，内容构建期静态打包、按需加载。
+- **文件密级与输入文件下载**：正确性 / 完整性两个上传页的 HLR、EoICD 发布 / 订阅方与每张追溯表逐个选择密级（公开 / 普通商密），正确性页的其他支撑材料同样逐个选择；强制手选并随任务保存。管理员可在历史结果页下载上传的原始输入文件与支撑材料，普通用户只能访问自己任务的产物。
 - **HLR→EoICD 可追溯性分析**：从软件高层需求（HLR）出发，逐条验证每条 HLR 需求是否能在 EoICD 接口定义中找到对应项，从而判断 HLR 到 EoICD 的追溯与覆盖情况。
 - **输入解析与 HLR 标注**：解析 HLR 需求文件（Word / Excel）和 EoICD PubSub Excel，得到结构化的 HLR 需求列表与 EoICD 接口清单；用 DeepSeek 为每条 HLR 需求标注总线类型、Label 号、关联设备、信号关键词，作为匹配线索。
 - **反向匹配（含追溯表预筛选）**：根据标注线索为每条 HLR 需求寻找最可能对应的 EoICD 接口定义（Block）；支持上传追溯表预先缩小匹配范围，匹配失败时自动回退到全量匹配。
@@ -21,6 +23,8 @@ ICD工具原型Ver4.1是一个面向EoICD源文件和软件高层需求（HLR）
 - **多维度报告输出**：输出条目化清单（.xlsx）和单模型/多模型一致性分析报告（.docx），含不一致属性栏等分析明细。
 - **EoICD→HLR 完整性分析（漏写检测）**：从 EoICD 源文件出发，逐个检查业务对象（业务信号/字段）是否在 HLR 正文中被对应描述；由多个判官模型（judge）各自完整执行正向检查，结果按信号对齐聚合（多数投票 + 共识 + 星级），分歧处由仲裁模型复核，每个对象判定为 已落实 / 部分落实 / 未落实（其余归入「不一致」，需人工判断）。
 - **正向报告与明细输出**：输出正向一致性多模型共识分析报告（.docx：一致性分析总结 + 判定/星级分布 + 处置建议 + 分析明细）与 Excel 明细（.xlsx：一致性分析总结 + 汇总页 + 按判定分类分表）。
+- **任务进度看板**：处理页以阶段轨道、条目进度矩阵、关键数据、复核结果分布和实时动态展示反向 / 正向任务；条目数超过 240 时矩阵按段聚合，错误页支持复制诊断信息和下载运行日志。
+- **并发与稳定性**：业务用户同一时刻最多 1 个 `pending` / `running` 任务，管理员不做每账号限制，超限返回 429 并写审计（ADR-013）；反向管线在 20 个 Worker 子进程内按全局每模型预算 40 动态分配 case 并发（单任务保底 2、上限 10），并用 Redis case 租约限制在飞 case（ADR-012）。LLM 传输支持 SSE 流式、分类熔断 / 半开恢复、总预算与 per-case 预算；`LLM_STREAM` 默认关闭，需按网关能力开启。
 
 ## 2. 输入输出
 
@@ -32,6 +36,8 @@ ICD工具原型Ver4.1是一个面向EoICD源文件和软件高层需求（HLR）
 | EoICD Publisher Excel | .xlsx | 与 Subscriber 二选一，发送侧接口定义 |
 | EoICD Subscriber Excel | .xlsx | 与 Publisher 二选一，接收侧接口定义 |
 | 追溯 Excel | .xlsx | 选填（0-N 个），设备需求（ERD）→HLR / 设备需求（ERD）→ICD 追溯表 |
+
+> 每个上传文件都需单独选择密级（公开 / 普通商密），密级随任务参数保存，并在历史列表和结果页按文件展示。
 
 > 正向完整性分析复用上述 HLR 需求文件 + EoICD Pub/Sub 作为输入；启用"追溯范围分析"时上传 0-N 张追溯表即可（AMS 约 2 张 / EPS 4 层链约 3 张），张数与类型由正向树按表头自动识别，接口不做成对约束。
 
@@ -154,7 +160,9 @@ docker compose up -d --build
 docker compose logs worker | grep concurrency   # 期望：concurrency: 20 (prefork)
 ```
 
-并发数与内存上限可用环境变量调整：`ICD_WORKER_CONCURRENCY`（默认 20）、`ICD_WORKER_MEM_LIMIT`（默认 10g）。20 路并行的内存预算与服务器部署步骤见 `部署说明.md` §5.4。
+并发数与内存上限可用环境变量调整：`ICD_WORKER_CONCURRENCY`（Worker 子进程数，默认 20）、`ICD_WORKER_MEM_LIMIT`（默认 10g）。反向管线在 Worker 内按 `ICD_LLM_CONCURRENCY_BUDGET`（全局每模型预算，默认 40）动态分配 case 并发，单任务保底 2、上限由 `ICD_CASE_SLOT_CAP` 控制（默认 10）；`ICD_DYNAMIC_CONCURRENCY` 默认开启。业务用户同一时刻最多 1 个 `pending` / `running` 任务，管理员不限。20 路并行的内存预算与服务器部署步骤见 `部署说明.md` §5.4。
+
+> 当前 `docker-compose.yml` / `docker-compose.server.yml` 默认设置 `FORWARD_PIPELINE_ENABLED=0`，正向完整性入口返回 503；本版服务器交付以反向可追溯性分析为主。正向能力保留在代码与本地运行路径中，启用前需确认执行方式与队列配置。
 
 > MongoDB 是登录、账号管理、组织机构与审批的硬依赖：`mongo` 未就绪时后端不会启动。账号、组织与变更工单保存在命名卷 `mongo_data`，容器重建不丢；备份与恢复见 `部署说明.md`。
 
@@ -171,48 +179,70 @@ docker compose logs worker | grep concurrency   # 期望：concurrency: 20 (pref
 
 ### 4.5 使用演示
 
-启动完成后，打开 `http://localhost:3000`，按以下步骤操作。
+启动完成后，打开 `http://localhost:3000`，按以下步骤操作。以下截图取自 V4.1 实际界面（反向分析示例）。
 
 #### 步骤 0：登录
 
-首次访问会跳转登录页，使用 `ICD_ADMIN_USERNAME` / `ICD_ADMIN_PASSWORD` 配置的初始管理员登录。登录后顶栏显示当前用户名与「退出」；管理员可在「用户管理」页创建普通账号。普通账号看不到「模型设置」「用户管理」以及历史删除等管理员入口。
+首次访问会跳转登录页，使用 `ICD_ADMIN_USERNAME` / `ICD_ADMIN_PASSWORD` 配置的初始管理员登录；账号由管理员统一创建，不开放自注册。普通账号看不到「模型设置」「用户管理」以及历史删除等管理员入口。
 
-#### 步骤 1：打开前端界面
+![登录页](docs/images/v4.1/01-login.png)
 
-页面顶部为三步工作流导航（上传文件 → 文件处理 → 查看结果），右上角显示后端服务连接状态。
-![alt text](docs/images/image-1.png)
+#### 步骤 1：选择分析类型
+
+登录后进入工具入口页，提供「正确性分析」与「完整性分析」两个入口。当前服务器部署默认只启用反向（正确性）分析；完整性分析入口保留，但提交会返回 503。页面右上角显示后端服务连接状态。
+
+![工具入口](docs/images/v4.1/02-landing.png)
 
 #### 步骤 2：上传文件
 
-在"文件上传"卡片中，按需上传三类文件：
+在“文件上传”卡片中，按需上传三类文件：
 
 | 文件 | 必填性 | 说明 |
 |------|------|------|
-| HLR 需求文件 | 必填 | 软件高层需求文件（反向 .docx；正向 V4.1 起支持 .docx / .xlsx） |
+| HLR 需求文件 | 必填 | 软件高层需求文件（反向 / 正向均支持 .docx / .xlsx；Excel 按 Sheet 表头解析） |
 | EoICD Publisher Excel | 与 Subscriber 至少填一 | 发送侧接口定义（.xlsx/.xls） |
 | EoICD Subscriber Excel | 与 Publisher 至少填一 | 接收侧接口定义（.xlsx/.xls） |
 | 追溯表 | 选填（0-N 个） | 设备需求（ERD）→HLR / 设备需求（ERD）→ICD 追溯表，可多选 |
 
-点击文件条目可在右侧"文件预览"卡片查看内容；点击文件旁的 ✕ 可移除已选文件。
-![alt text](docs/images/image-2.png)
+> 每个上传文件都需要单独选择密级（公开 / 普通商密）：HLR、Publisher、Subscriber、每张追溯表，以及正确性页的其他支撑材料；未选择时前端不允许提交。
+
+点击文件条目可在右侧“文件预览”卡片查看内容；点击文件旁的 ✕ 可移除已选文件。
+
+![上传文件与逐文件密级](docs/images/v4.1/03-upload.png)
 
 #### 步骤 3：开始处理
 
-点击底部"开始处理"按钮。若未上传 HLR 需求文件，或 Publisher/Subscriber 均未填写，前端会弹窗提示。进入"文件处理"页面，显示六步进度（解析文件 → HLR标注 → 反向匹配 → 多模型裁判 → 共识复核 → 报告生成）及当前处理的 Case 计数。
-![alt text](docs/images/image-3.png)
+点击底部“开始处理”按钮。若未上传 HLR 需求文件、Publisher/Subscriber 均未填写，或有文件未选择密级，前端会弹窗提示。进入“文件处理”页面后，以结构化任务进度看板展示阶段轨道、条目进度矩阵、关键数据、复核结果分布与实时动态；反向任务对应六步流程（解析文件 → HLR 标注 → 反向匹配 → 多模型裁判 → 共识复核 → 报告生成）。业务用户已有 1 个活动任务时，再次提交会返回 429 并提示等待或终止现有任务。
 
-#### 步骤 5：查看结果与下载
+![任务进度看板](docs/images/v4.1/04-progress.png)
+
+#### 步骤 4：查看结果与下载
 
 处理完成后自动进入"查看结果"页面，包含三部分：
 
 1. **统计卡片与星级评价分布**：EoICD 条目数、HLR 需求数，以及已覆盖 / 不一致 / 待确认 / 无匹配的数量分布，1-3★ 星级分布与平均星级。
-![alt text](docs/images/image-4.png)
-2. **EoICD 条目化清单与多模型差异分析报告预览**：展示条目化需求 Excel 清单和三模型差异分析报告的预览
-![alt text](docs/images/image-5.png)
+
+   ![结果统计与星级分布](docs/images/v4.1/05-result-summary.png)
+
+2. **EoICD 条目化清单与多模型差异分析报告预览**：展示条目化需求 Excel 清单和三模型差异分析报告的预览。
+
+   ![结果预览](docs/images/v4.1/06-result-preview.png)
+
 3. **下载输出文档**：点击下方下载卡片即可下载对应产物（条目化清单 XLSX、三份单模型分析报告、多模型共识报告）。
-![alt text](docs/images/image-6.png)
+
+   ![下载输出文档](docs/images/v4.1/07-result-download.png)
 
 处理完成后如需再次分析，点击"处理新文件"按钮即可回到上传界面重新开始。
+
+#### 步骤 5：历史结果、输入文件下载与使用说明
+
+「历史结果」页保留服务器上的全部分析结果，可按任务重新下载产物、匹配中间产物与运行日志，也可勾选后删除以释放磁盘。管理员在历史结果页还能通过「上传文件」「支撑材料」菜单下载原始输入文件与附件。
+
+![历史结果与输入文件下载](docs/images/v4.1/08-history.png)
+
+顶栏「使用说明」按章节展示 V4.1 使用说明全文，支持目录锚点跳转、Esc / 点击遮罩关闭。
+
+![使用说明](docs/images/v4.1/09-usage-guide.png)
 
 ## 5. 工程结构
 
@@ -221,7 +251,13 @@ icd-tool-prototype/
 ├── frontend/                     # 前端工程
 │   ├── src/                      #   源代码
 │   │   ├── api/                  #     后端 API 调用封装
-│   │   ├── components/           #     页面组件
+│   │   ├── auth/                 #     登录状态与路由守卫
+│   │   ├── components/           #     页面组件（progress/ 进度看板、audit/ 审计）
+│   │   ├── content/              #     构建期静态内容（使用说明）
+│   │   ├── hooks/                #     任务轮询等 hooks
+│   │   ├── pages/                #     页面级组件
+│   │   ├── styles/               #     全局与组件样式
+│   │   ├── utils/                #     工具函数
 │   │   ├── App.tsx               #     应用入口
 │   │   └── types.ts              #     TypeScript 类型定义
 │   ├── Dockerfile
@@ -229,6 +265,7 @@ icd-tool-prototype/
 ├── backend/                      # 后端工程
 │   ├── app/
 │   │   ├── api/v4/               # V4 API 路由（router / schemas / runner / coverage / jobs / outputs）
+│   │   ├── execution/            # Celery 执行层（任务、控制面、动态额度、reaper、指标）
 │   │   ├── auth/                 # 登录 / 账号管理 / 角色 / 任务归属校验（MongoDB 账号库）
 │   │   ├── approval/             # 授权审批（change_requests 工单 / 四眼 / 乐观锁 / 撤销）
 │   │   ├── orgs/                 # 组织机构（树形 / 软删除 / 成员归属 / 审批操作）
@@ -236,14 +273,18 @@ icd-tool-prototype/
 │   │   ├── forward/              # 正向适配层（配置构建 / MOCK 服务 / 子进程执行 / 产物收集；编排与翻译，零业务算法）
 │   │   ├── v4/                   # V4 反向业务模块
 │   │   │   ├── comparison/       #   多模型裁判 + Review Agent 共识 + 一星复查 + 报告生成
+│   │   │   ├── concurrency.py    #   任务内并行调度与额度感知
 │   │   │   ├── degradation/      #   多智能体降级保护（超时、熔断、星级降级）
 │   │   │   ├── matching/         #   反向匹配（HLR 标注、信号画像、Block 聚合）
 │   │   │   ├── llm/              #   LLM 抽象层（DeepSeek / MiniMax / Qwen Client + Mock）
 │   │   │   ├── doc_generators/   #   xlsx + 单模型 docx + 共识 docx
 │   │   │   ├── parsers/          #   EoICD PubSub Excel + HLR Word/Excel 解析
+│   │   │   ├── profiles/         #   控制器 profile（ams/eps/fgmc/hscu/rpdu/fsecu/generic）
+│   │   │   ├── refine/           #   Block 过滤与匹配结果细化
 │   │   │   ├── traceability/     #   追溯表预筛选
 │   │   │   └── prompts/          #   V4 Prompt 文本资产
 │   │   ├── job_manager.py        # 内存任务状态管理（JobStatus / Job / JobManager）
+│   │   ├── task_quota.py         # 按账号任务并发配额（ADR-013）
 │   │   └── main.py               # FastAPI 入口（thin shell，仅 CORS + 路由装载）
 │   ├── forward/                  # 正向多 judge 一致性管线原样代码树（唯一事实源；每任务整树复制到 <job_dir>/forward/ 运行）
 │   ├── output/                   # 运行时输出文件（v4/{job_id}/）
@@ -258,6 +299,9 @@ icd-tool-prototype/
 ├── .github/                      # GitHub Issue 模板与 PR 模板
 ├── .claude/                      # Claude Code 规则
 ├── docker-compose.yml
+├── docker-compose.server.yml
+├── 部署说明.md
+├── 更新说明.md
 ├── CLAUDE.md
 ├── CHANGELOG.md
 ├── LICENSE.md
@@ -271,6 +315,9 @@ icd-tool-prototype/
 | 文档 | 说明 |
 |------|------|
 | `CLAUDE.md` | Claude Code 工作入口和项目规则 |
+| `CHANGELOG.md` | 版本级变更记录 |
+| `部署说明.md` | Docker 部署、升级、备份与恢复 |
+| `更新说明.md` | 当前交付包的部署层变化与升级步骤 |
 | `LICENSE.md` | ICD工具使用许可协议 |
 | `docs/project/scope.md` | 项目范围、输入输出边界、V4 能力说明 |
 | `docs/project/workflow.md` | 业务流程、各阶段输入输出 |
@@ -278,9 +325,13 @@ icd-tool-prototype/
 | `docs/architecture/api.md` | API 接口定义 |
 | `docs/decisions/ADR-001-V4后端接入策略.md` | V4 后端工程化集成关键决策（Partially Superseded） |
 | `docs/decisions/ADR-002-移除V3.md` | 移除 V3 旧版代码决策 |
+| `docs/decisions/ADR-007-用户登录与账号隔离.md` | 登录、账号隔离与任务归属决策 |
 | `docs/decisions/ADR-008-Celery-Redis任务执行层.md` | Celery + Redis 任务执行层决策 |
+| `docs/decisions/ADR-009-会话吊销与Token版本号.md` | 重置密码 / 禁用账号立即吊销会话 |
 | `docs/decisions/ADR-010-审计管理员与审计日志.md` | 审计管理员角色、审计日志与运行监控决策 |
 | `docs/decisions/ADR-011-三员分立与授权审批.md` | 授权管理员、变更工单、组织机构与用户密级决策 |
+| `docs/decisions/ADR-012-反向管线动态并发与全局额度.md` | 反向 case 动态并发与全局额度决策 |
+| `docs/decisions/ADR-013-按账号任务并发限制.md` | 业务用户任务并发配额决策 |
 | `docs/development/development-log.md` | 开发纪要 |
 | `docs/development/debug-log.md` | 问题排查记录 |
 | `.claude/rules/context-rules.md` | Claude Code 上下文读取规则 |
@@ -296,20 +347,25 @@ icd-tool-prototype/
 | 文件处理 | openpyxl、python-docx、PyYAML、python-dotenv |
 | AI/LLM | DeepSeek、MiniMax、Qwen / DashScope |
 | 任务执行 | Celery（prefork，默认 20 并发）+ Redis（队列 + 跨进程控制面） |
+| 并发控制 | Redis case 租约 + 全局每模型预算（ADR-012）、按账号任务配额（ADR-013） |
+| LLM 传输 | OpenAI 兼容 HTTP / 可选 SSE 流式、分类熔断与半开恢复 |
 | 账号库 / 审批 / 审计日志 | MongoDB 7.0（独立容器，存账号、组织机构、变更工单与 `audit_logs`；任务与产物仍落本地任务目录） |
 | 运行监控 | psutil + Redis 短期指标（cgroup 内存 / CPU、任务进程、1 小时趋势） |
 | 部署 | Docker Compose（redis / backend / worker / mongo 四服务） |
 
 ## 8. 当前阶段
 
-工程处于 ICD 工具 4.1 端到端原型验证阶段。
+工程处于 ICD 工具 4.1 试运行与交付验证阶段。
 
 - **V4.0**：已完成 HLR→EoICD 可追溯性分析全流程（6 步），三模型并行裁判 + 星级评分共识，输出 5 份产物。DeepSeek 为必填（同时用于 HLR 标注和 Review Agent），MiniMax / Qwen 为可选（未配置时从 `JUDGE_PROVIDERS` 中移除即可）。
 - **V4.1 正向完整性分析**：已完成 EoICD→HLR 完整性分析全流程（多 judge 一致性管线：阶段1 共享解析 → 各 judge 并行判定 → 共识复核（仲裁 + 复查）→ 生成报告），输出 1 份 Word 报告 + 1 份 Excel 明细。
+- **V4.1 试运行增强**：反向支持 Excel 需求清单与自定义 HLR 表格样式；上传文件逐个密级；历史结果页管理员可下载上传的原始输入文件；新增使用说明帮助弹层与结构化任务进度看板；业务用户任务并发限制（ADR-013）；反向动态并发与全局额度（ADR-012）；LLM 传输支持可选 SSE 流式、分类熔断 / 半开恢复、总预算与 per-case 预算。
 - **用户登录与账号隔离（阶段 A）**：已完成登录、账号管理、任务归属与访问隔离，MongoDB 作为独立账号库随交付包部署。任务与产物不入库（阶段 B 后续设计）；Windows 桌面打包本阶段暂停交付（见 [ADR-007](docs/decisions/ADR-007-用户登录与账号隔离.md)）。
 - **审计管理员与审计中心（ADR-010）**：已完成审计管理员角色、登录 / 操作审计（中文词表 + 组合查询）、容器与任务级运行监控（纯 SVG / CSS 图表）。审计日志永久保留，v1 不提供删除与导出；不做宿主机级监控。
 - **三员分立与授权审批（ADR-011）**：已完成四角色互斥、账号与组织机构写操作审批闭环（提交 / 通过 / 驳回 / 撤回 / 撤销）、用户密级、用户软删除与组织机构树。四角色为系统内置，不提供运行期角色增删改、角色权限与菜单权限配置；密级仅记录展示，不参与访问控制。
-- **前端**：默认使用 V4.0 界面（含登录页、用户管理页、组织机构页、授权审批页、审计中心与审计管理员日志页）。
+- **当前服务器交付配置**：`docker-compose.server.yml` 默认 `FORWARD_PIPELINE_ENABLED=0`，对外仅开放反向可追溯性分析；正向完整性分析代码保留，启用前需确认执行方式与队列配置。
+- **前端**：默认使用 V4.1 界面（含登录页、用户管理、组织机构、授权审批、审计中心与审计管理员日志页，以及使用说明弹层和任务进度看板）。
+- **版本记录**：版本级变更见 [CHANGELOG.md](CHANGELOG.md)。
 - **V3.0 旧版代码**：已移除（见 [ADR-002](docs/decisions/ADR-002-移除V3.md)）。
 
 ## 9. 贡献者
@@ -378,6 +434,10 @@ Part of #4
 2. 当该 PR 只与某个 Issue 相关，但尚未完成验收时，应使用 `Related to #编号`；
 3. 当该 PR 只完成某个 Issue 的一部分时，应使用 `Part of #编号`；
 4. 不得关闭尚未验收通过的 Issue。
+
+## 12. 版本与发布
+
+当前版本为 **V4.1**，版本级变更见 [CHANGELOG.md](CHANGELOG.md)。GitHub Release 标签与构建产物以仓库 Releases 页面为准。
 
 ---
 
