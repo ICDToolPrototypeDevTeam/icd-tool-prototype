@@ -4,8 +4,9 @@
 The HLR parser family supports two implementations dispatched by
 ``create_hlr_parser``:
 
-  - ``.docx`` -> ``HLRWordParser`` (existing, profile-driven).
-  - ``.xlsx`` -> ``HLRExcelParser`` (RPDU-style controllers).
+  - ``.docx`` -> ``HLRWordParser`` (profile-driven row labels).
+  - ``.xlsx`` -> ``HLRExcelParser`` (profile-driven sheet headers; legacy
+    RPDU A/B/C layout kept as a fallback).
 
 EoICD Excel parsing is unchanged (``EoICDExcelParser``).
 """

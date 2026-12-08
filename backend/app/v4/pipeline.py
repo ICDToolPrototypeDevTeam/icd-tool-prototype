@@ -1,13 +1,21 @@
 # -*- coding: utf-8 -*-
 """Pipeline orchestration: reverse analysis workflow."""
 
+# 取消检查点策略：每个 Step 开头 + Step 4 / Step 5.5 的每个 case 边界
+# + Step 1 的子步骤边界（解析发布方 / 解析订阅方 / 解析 HLR / 生成条目化清单，
+#   其中 Excel 解析另在 parsers/eoicd_excel_parser 里按行间隔埋点）。
+# 取消是协作式的——已发出的 HTTP 请求无法中断，其结果会被丢弃。
+# 模块级 raise_if_cancelled / report_progress 在未绑定 job（CLI 路径）时静默 no-op。
+
 from __future__ import annotations
 
 import concurrent.futures
 import json
 import sys
+import textwrap
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 from app.v4.comparison.multi_judge import (
@@ -18,25 +26,33 @@ from app.v4.comparison.report_generator import generate_consensus_reverse_report
 from app.v4.comparison.re_review import re_review_judgments
 from app.v4.comparison.review_agent import review_judgments, _build_summary
 from app.v4.config import JUDGE_PROVIDERS
+from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
 from app.v4.degradation import DegradationConfig, DegradationContext
-from app.v4.degradation.concurrency import _get_drain_executor, _submit_with_gate
+from app.v4.degradation.budget import CaseBudget
+from app.v4.degradation.concurrency import (
+    _get_drain_executor,
+    _submit_with_gate,
+)
 from app.v4.degradation.fallback import classify_exception, make_error_judgment
 from app.v4.doc_generators.excel_generator import generate_eoicd_excel
 from app.v4.doc_generators.word_generator import generate_consistency_report
 from app.v4.doc_generators.consensus_word_generator import generate_consensus_report as gen_consensus_word
-from app.job_manager import Job, JobStatus
+from app.job_manager import Job, JobStatus, raise_if_cancelled, report_progress
+from app.v4.matching.glossary_index import (
+    attach_glossary_hits,
+    build_glossary_index,
+)
 from app.v4.matching.hlr_classifier import enrich_all_labels
 from app.v4.matching.hlr_labeler import label_hlrs
-from app.v4.llm.mock_llm import forward_label_context
+from app.v4.matching.internal_bus import is_internal_match_evidence
 from app.v4.matching.reverse_case_builder import build_reverse_cases
 from app.v4.matching.reverse_matcher import match_reverse
 from app.v4.matching.signal_profiler import build_profiles, build_blocks, ICDBlock
 from app.v4.matching.entry_filter import should_keep
-from app.v4.llm_cache import KIND_FORWARD_HLR_LABEL, ReuseTracker, open_llm_cache
+from app.v4.llm_cache import ReuseTracker, open_llm_cache
 from app.v4.models import (
     ConsensusOutput,
     EoICDOutput,
-    ForwardAIReviewOutput,
     HLROutput,
     HLRLabelOutput,
     MultiJudgeOutput,
@@ -44,27 +60,16 @@ from app.v4.models import (
     ReverseJudgmentOutput,
     ReverseMatchOutput,
 )
-from app.v4.parsers.eoicd_excel_parser import EoICDExcelParser
+from app.v4.parsers.eoicd_excel_parser import (
+    EoICDExcelParser,
+    load_side_pairs,
+    write_side_pairs,
+)
 from app.v4.parsers import create_hlr_parser
+from app.v4.parsers.zip_entry_normalize import ensure_standard_zip
 from app.v4.profiles.base import ControllerProfile, TraceabilityConfig
 from app.v4.profiles import apply_hlr_preprocess_hook
 from app.v4.traceability import build_trace_index, name_to_block_key
-
-
-# ── Forward completeness (EoICD → HLR) imports ────────────────────────────
-from app.v4.comparison.coverage_reviewer import (
-    consolidate_forward_coverage,
-    review_blocks_with_ai,
-)
-from app.v4.doc_generators.forward_excel_generator import generate_forward_excel
-from app.v4.doc_generators.forward_word_generator import generate_forward_word
-from app.v4.matching.forward_block_builder import build_forward_blocks
-from app.v4.matching.forward_matcher import (
-    build_deterministic_results,
-    build_forward_candidates,
-)
-from app.v4.matching.hlr_identity_index import build_hlr_identity_index
-from app.v4.traceability.forward_scope import build_forward_scope
 
 
 def _resolve_profile(profile: ControllerProfile | None) -> ControllerProfile:
@@ -89,6 +94,61 @@ def _resolve_profile(profile: ControllerProfile | None) -> ControllerProfile:
         ) from e
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    """先写同目录临时文件再原子改名，避免留下半截 JSON。
+
+    续跑会把落盘的解析产物直接当成解析结果加载（见 runner._reuse_parse_inputs），
+    因此半截文件不只是让本次运行失败 —— 该任务此后每次续跑都会解析失败，只能
+    放弃重传。退出码非 0 或容器在写盘窗口内被重启都会造成这种残留。
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)  # POSIX/Windows 均为原子替换
+
+
+_JSON_CHUNK_ROWS = 2000  # 每块约 1.4MB，12 万条 → 62 块
+
+
+def _write_json_streaming(path: Path, model, big_field: str = "requirements") -> None:
+    """分块写出「标量头部 + 一个超大列表」的模型，峰值内存与条目数无关。
+
+    ``_write_text_atomic(path, model.model_dump_json(indent=2, ensure_ascii=False))``
+    等价但更省内存：12 万条时 ``model_dump_json`` 先在堆上造 171MB 的 str
+    （含中文时 CPython 按 UCS-2 存，2 字节/字符），``write_text`` 再编出 88MB 的
+    bytes —— 实测 Step 1 的 630MB 峰值里有 ~254MB 来自这一步（BUG-20260923-008）。
+    分块后每块只驻留约 1.4MB，峰值不再随 EoICD 条数线性放大。
+
+    原子性同 ``_write_text_atomic``（先写 ``.tmp`` 再改名），续跑复用同样安全。
+    输出与 ``indent=2`` **逐字节一致**（已用 7 组用例验证：空列表 / 单条 / 整块边界 /
+    跨块余数 / 多块小尺寸 / 无其它字段 / 中文与嵌套结构），因此对下游
+    ``json.loads`` 与 ``model_validate_json`` 完全透明。``big_field`` 在文件中排在最后。
+    """
+    head = model.model_dump(mode="json", exclude={big_field})
+    items = getattr(model, big_field)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:  # TextIOWrapper 增量编码，不整份编 bytes
+        head_text = json.dumps(head, indent=2, ensure_ascii=False)
+        # {"a": 1\n} → 去掉尾部的 "\n}" 换成逗号，把大列表接在后面
+        fh.write("{" if head_text == "{}" else head_text[:-2] + ",")
+        if not items:
+            fh.write(f'\n  "{big_field}": []\n')
+            fh.write("}")
+        else:
+            fh.write(f'\n  "{big_field}": [\n')
+            for start in range(0, len(items), _JSON_CHUNK_ROWS):
+                chunk = [
+                    r.model_dump(mode="json")
+                    for r in items[start:start + _JSON_CHUNK_ROWS]
+                ]
+                # 缩进 +2：json.dumps 给整个列表加的 "[" / "]" 与首尾换行去掉后，
+                # 元素在块内是 2 空格，落到文件里应是 4 空格（与 indent=2 对齐）
+                body = json.dumps(chunk, indent=2, ensure_ascii=False)[1:-1].strip("\n")
+                fh.write(",\n" if start else "")
+                fh.write(textwrap.indent(body, "  "))
+            fh.write("\n  ]\n}")
+    tmp.replace(path)
+
+
 def _parse_eoicd(
     publisher_path: Path | None,
     subscriber_path: Path | None,
@@ -105,6 +165,18 @@ def _parse_eoicd(
         paths_desc.append(f"Subscriber={subscriber_path.name}")
     print(f"Parsing EoICD ({', '.join(paths_desc)})")
 
+    # WPS 等第三方 Office 保存的包可能用反斜杠作条目名分隔符，Linux 上读不出部件
+    # （见 parsers/zip_entry_normalize）。
+    zip_fixed = False
+    if publisher_path:
+        publisher_path, fixed = ensure_standard_zip(publisher_path)
+        zip_fixed = zip_fixed or fixed
+    if subscriber_path:
+        subscriber_path, fixed = ensure_standard_zip(subscriber_path)
+        zip_fixed = zip_fixed or fixed
+    if zip_fixed:
+        print("  [fix] Non-standard package entry names normalized")
+
     parser = EoICDExcelParser(
         publisher_path=publisher_path,
         subscriber_path=subscriber_path,
@@ -112,10 +184,11 @@ def _parse_eoicd(
     result: EoICDOutput = parser.parse()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        result.model_dump_json(indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    # 分块写：12 万条时整份序列化会额外占 ~254MB 堆（BUG-20260923-008）
+    _write_json_streaming(output_path, result)
+    # 反向分侧快照旁车：side_pairs 是内存字段，续跑只读主 JSON 会静默丢失
+    # （P2.4 已把 RP 原值覆盖成 DP 值，无法事后反推）。
+    write_side_pairs(output_path, result.side_pairs)
 
     print(f"  Output: {output_path}")
     print(f"  Generated (before any dedup): {result.total_generated}")
@@ -140,8 +213,13 @@ def _parse_hlr(
     When ``profile`` is ``None`` the registry's AMS default is used (so that
     pre-#63 callers get byte-identical output).
     """
-    print(f"Parsing HLR: {input_path}")
+    print(f"Parsing SWHLR: {input_path}")
     resolved = _resolve_profile(profile)
+    # WPS 等第三方 Office 保存的包可能用反斜杠作条目名分隔符，Linux 上读不出部件
+    # （见 parsers/zip_entry_normalize）。非规范包改用规范化副本解析；hook 也用它。
+    input_path, zip_fixed = ensure_standard_zip(input_path)
+    if zip_fixed:
+        print(f"  [fix] Non-standard package entry names normalized: {input_path}")
     parser = create_hlr_parser(input_path, profile=resolved)
     result: HLROutput = parser.parse()
 
@@ -162,16 +240,32 @@ def _parse_hlr(
     result.source_file = _saved_source_file
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        result.model_dump_json(indent=2, ensure_ascii=False),
-        encoding="utf-8",
+    # 解析登记（parse_warnings）与术语表（terms）仅在非空时写入 JSON：没有
+    # 对应维度的文档，产物与改动前逐字节一致。
+    exclude: set[str] = set()
+    if not result.parse_warnings:
+        exclude.add("parse_warnings")
+    if not result.terms:
+        exclude.add("terms")
+    text = result.model_dump_json(
+        indent=2, ensure_ascii=False, exclude=exclude or None
     )
+    _write_text_atomic(output_path, text)
 
     print(f"  Output: {output_path}")
     print(f"  Requirements: {result.total_count}")
     print(f"  Glossary entries: {len(result.glossary)}")
+    if result.terms:
+        print(f"  Terminology entries: {len(result.terms)}")
+    if result.parse_warnings:
+        kinds: dict[str, int] = {}
+        for w in result.parse_warnings:
+            kind = str(w.get("kind", "unknown"))
+            kinds[kind] = kinds.get(kind, 0) + 1
+        summary = ", ".join(f"{k}={v}" for k, v in kinds.items())
+        print(f"  HLR 解析登记：{len(result.parse_warnings)} 项（{summary}）")
     if rewritten:
-        print(f"  HLR preprocess: {rewritten} requirement(s) rewritten by profile hook")
+        print(f"  SWHLR preprocess: {rewritten} requirement(s) rewritten by profile hook")
     return result
 
 
@@ -250,6 +344,10 @@ def _merge_reverse_match_outputs(
         "hlr_已匹配": sum(1 for r in merged_results if r.match_type == "已匹配"),
         "hlr_待确定": sum(1 for r in merged_results if r.match_type == "待确定"),
         "hlr_无匹配": sum(1 for r in merged_results if r.match_type == "无匹配"),
+        "hlr_内部接口": sum(
+            1 for r in merged_results
+            if is_internal_match_evidence(r.match_evidence)
+        ),
         "eoicd_blocks_total": total_blocks if total_blocks > 0 else result_b.stats.get("eoicd_blocks_total", 0),
         "eoicd_blocks_matched": sum(1 for r in merged_results if r.matched_profile_keys),
         "eoicd_blocks_unmatched": len(unmatched_keys),
@@ -293,9 +391,9 @@ def _match_reverse_with_trace(
     pre-#63 / pre-#74 code).
     """
     trace_index = build_trace_index(trace_dir, trace_cfg, profile=profile)
-    print(f"  Traced HLRs: {trace_index.total_hlrs_traced}")
+    print(f"  Traced SWHLRs: {trace_index.total_hlrs_traced}")
     print(f"  ERDs: {trace_index.total_erds}")
-    print(f"  ICD FullNames: {trace_index.total_icd_fullnames}")
+    print(f"  EoICD FullNames: {trace_index.total_icd_fullnames}")
     print(f"  Mapped to blocks: {trace_index.icd_mapped_to_blocks}")
     print(f"  Unmapped: {len(trace_index.icd_unmapped)}")
 
@@ -315,8 +413,8 @@ def _match_reverse_with_trace(
         else:
             group_b_hlrs.append(hlr)
 
-    print(f"  Group A (traceable): {len(group_a_hlrs)} HLRs")
-    print(f"  Group B (fallback):  {len(group_b_hlrs)} HLRs")
+    print(f"  Group A (traceable): {len(group_a_hlrs)} SWHLRs")
+    print(f"  Group B (fallback):  {len(group_b_hlrs)} SWHLRs")
     print(f"  Union traced block_keys: {len(all_traced_block_keys)}")
 
     group_a_ids = {h.requirement_id for h in group_a_hlrs}
@@ -341,7 +439,7 @@ def _match_reverse_with_trace(
                 ]
             total_filtered = sum(len(v) for v in per_hlr_filtered.values())
             print(
-                f"  Per-HLR filtered EoICD total: {total_filtered} / "
+                f"  Per-SWHLR filtered EoICD total: {total_filtered} / "
                 f"{len(eoicd_requirements)} entries"
             )
             result_a = match_reverse_per_hlr(
@@ -374,12 +472,17 @@ def _match_reverse_with_trace(
         # any HLR, retry against the full EoICD set.  The traceability
         # table may be incomplete or its block_keys may be incompatible
         # with the HLR's matching path (e.g. label mismatch).
+        # 内部接口条目（内部通道 / 内部总线）是有意判无匹配，不应触发
+        # 全量 EoICD 重试。
         fallback_ids = {
-            r.hlr_id for r in result_a.results if r.match_type == "无匹配"
+            r.hlr_id
+            for r in result_a.results
+            if r.match_type == "无匹配"
+            and not is_internal_match_evidence(r.match_evidence)
         }
         if fallback_ids:
             fallback_hlrs = [h for h in group_a_hlrs if h.requirement_id in fallback_ids]
-            print(f"  Prefilter fallback: {len(fallback_hlrs)} HLR(s) retrying on full EoICD")
+            print(f"  Prefilter fallback: {len(fallback_hlrs)} SWHLR(s) retrying on full EoICD")
             result_fb = match_reverse(
                 fallback_hlrs,
                 {k: v for k, v in hlr_labels.items() if k in fallback_ids},
@@ -437,7 +540,10 @@ def _judge_case_with_timeout(
     ceiling: float,
     extra_wait: float,
     executor: ThreadPoolExecutor,
-) -> tuple[dict[str, dict], bool, list[tuple[str, Future]]]:
+    *,
+    drain_budget: float = 300.0,
+    total_budget: float = 900.0,
+) -> tuple[dict[str, dict], bool, list[tuple[str, Future]], CaseBudget]:
     """Run all providers in parallel with fixed extra-wait timeout (thread version).
 
     Waits for providers one-by-one (FIRST_COMPLETED). Once 2 valid (non-error)
@@ -451,14 +557,25 @@ def _judge_case_with_timeout(
 
     Timed-out tasks are NOT cancelled: they keep running in the shared drain
     executor, and the caller joins them after Step 4 via _drain_and_rereview()
-    so late-but-valid outputs are not wasted.
+    so late-but-valid outputs are not wasted. The returned ``CaseBudget``
+    carries both deadlines: ``wait_deadline`` ends the case, ``hard_deadline``
+    stops a drained worker so it cannot outlive the drain window.
     """
+    submit_at = time.monotonic()
+    budget = CaseBudget(
+        start=submit_at,
+        wait_deadline=submit_at + ceiling,
+        hard_deadline=submit_at + min(ceiling + drain_budget, total_budget),
+    )
+    judge = partial(_judge_with_provider_sync, budget=budget)
     futures = {
-        _submit_with_gate(executor, _judge_with_provider_sync, case, p, system_prompt): p
+        _submit_with_gate(executor, judge, case, p, system_prompt): p
         for p in providers
     }
-    # start 计时放在 submit 之后，避免信号量阻塞时间吃掉超时预算
+    # start 计时放在 submit 之后，避免信号量阻塞时间吃掉超时预算。
+    # budget 同步 rebase：gate 排队时间不计入 case 的等待/硬截止预算。
     start = time.monotonic()
+    budget.rebase(start, ceiling, drain_budget, total_budget)
 
     pending = set(futures.keys())
     results: dict[str, dict] = {}
@@ -467,12 +584,18 @@ def _judge_case_with_timeout(
 
     while pending:
         if len(valid_times) >= 2:
-            extra = extra_wait
-            deadline = start + valid_times[-1] + extra
+            wait_deadline = start + valid_times[-1] + extra_wait
+            budget.update(
+                wait_deadline,
+                start + min(
+                    (wait_deadline - start) + drain_budget,
+                    total_budget,
+                ),
+            )
         else:
-            deadline = start + ceiling
+            wait_deadline = budget.wait_deadline
 
-        remaining = deadline - time.monotonic()
+        remaining = wait_deadline - time.monotonic()
 
         if remaining <= 0:
             for f in pending:
@@ -503,7 +626,29 @@ def _judge_case_with_timeout(
     # Timed-out futures are handed back for draining; results already hold
     # their TIMEOUT placeholders.
     timed_out = [(futures[f], f) for f in pending]
-    return results, had_timeout, timed_out
+    return results, had_timeout, timed_out, budget
+
+
+class _StepClock:
+    """步骤耗时计时器：``mark(label)`` 报告 ``label`` 这一步用了多久。
+
+    每行命名并计时的是**刚结束**的那一步（第 1 次 mark 即第 1 步自己的耗时，不特殊），
+    mark 插在该步收尾处、与该步自己的 ``job.update(...)`` 相邻，因此它相对**下一步
+    横幅**的落点随插桩点而变：16 处中 2 处在其之前、12 处在其之后、末步 2 处落在输出末尾。
+
+    目的是让「慢在哪一步」在日志面板里直接可见——MOCK 模式耗时 65s 而真实模式
+    Step 4 要 11 分钟，此前日志里只有步骤横幅、没有耗时，无法判断。
+
+    用「插入一行 mark」而不是 ``with`` 包裹，是为了避免在 1300 行的既有函数里
+    做大规模重排缩进。
+    """
+
+    def __init__(self) -> None:
+        self._t = time.monotonic()
+
+    def mark(self, label: str) -> None:
+        print(f'  [timing] {label}: {time.monotonic() - self._t:.1f}s', flush=True)
+        self._t = time.monotonic()
 
 
 def _is_failure(judgment: dict) -> bool:
@@ -518,6 +663,7 @@ def _judge_with_degradation(
     profile=None,
     cache=None,
     tracker=None,
+    dynamic: DynamicConcurrency | None = None,
 ) -> MultiJudgeOutput:
     """Judge cases with provider health tracking, timeout, and circuit breaking.
 
@@ -542,11 +688,21 @@ def _judge_with_degradation(
 
     system_prompt = _build_judge_system_prompt(profile)
     total = len(cases)
-    results: list[MultiJudgeResult] = []
     executor = _get_drain_executor()
     models = {p: resolve_model(p) for p in providers} if cache is not None else {}
+    # case 维度并行：峰值 = 当前额度 ×（每 case 的 provider 数），provider 级
+    # 仍共用 executor + inflight 信号量这一份背压预算。ADR-012：Celery 模式下
+    # 额度由全局公平分配动态给出；inline / CLI 仍用 ctx 中的固定配置。
+    if dynamic is not None:
+        workers = max(1, int(dynamic.max_workers))
+        serial_delay = 0.0
+    else:
+        workers = max(1, int(ctx.config.case_concurrency))
+        serial_delay = 0.3 if workers <= 1 else 0.0
+    completed = 0
 
-    for idx, case in enumerate(cases):
+    def _judge_one(item: tuple[int, object]) -> tuple[MultiJudgeResult, int]:
+        _idx, case = item
         hit: dict[str, dict] = {}
         keys: dict[str, str] = {}
         if cache is not None:
@@ -582,18 +738,18 @@ def _judge_with_degradation(
         }
 
         # Parallel judge with adaptive timeout
-        gathered, had_timeout, timed_out = _judge_case_with_timeout(
+        gathered, had_timeout, timed_out, _budget = _judge_case_with_timeout(
             case, healthy_miss, system_prompt,
             ceiling=ctx.config.case_total_timeout,
             extra_wait=ctx.config.extra_wait,
             executor=executor,
+            drain_budget=ctx.config.drain_budget,
+            total_budget=ctx.config.total_budget,
         )
         if had_timeout:
             ctx.record_case_timeout()
             for p, f in timed_out:
-                if len(ctx.drain) < ctx.config.drain_max_tasks:
-                    ctx.drain.append((case.case_id, p, f))
-                else:
+                if not ctx.add_drain(case.case_id, p, f):
                     cancelled = f.cancel()
                     print(
                         f"  [degradation] drain limit ({ctx.config.drain_max_tasks}) reached, "
@@ -605,7 +761,9 @@ def _judge_with_degradation(
         # Update health per provider from actual results
         for provider, judgment in gathered.items():
             if _is_failure(judgment):
-                ctx.record_failure(provider)
+                ctx.record_failure(
+                    provider, judgment.get("error_type") or "UNKNOWN"
+                )
             else:
                 ctx.record_success(provider)
 
@@ -627,25 +785,42 @@ def _judge_with_degradation(
             p: hit[p] if p in hit else (skipped[p] if p in skipped else gathered[p])
             for p in providers
         }
-        results.append(MultiJudgeResult(
+        mjr = MultiJudgeResult(
             case_id=case.case_id,
             judgments=case_judgments,
-        ))
+        )
+        return mjr, len(hit)
 
-        statuses = {p: j.get("coverage_status", "?") for p, j in case_judgments.items()}
+    def _on_judged(pos: int, _item: tuple[int, object], outcome: tuple[MultiJudgeResult, int]) -> None:
+        # 进度按「已完成 case 数」上报；回调在主线程执行，串行/并行语义一致。
+        nonlocal completed
+        mjr, hit_count = outcome
+        completed += 1
+        report_progress(case_index=completed, case_total=total)
+        statuses = {p: j.get("coverage_status", "?") for p, j in mjr.judgments.items()}
         print(
-            f"  [multi] {case.case_id} ({idx + 1}/{total}) {statuses}",
+            f"  [multi] {mjr.case_id} ({pos + 1}/{total}) {statuses}",
             file=sys.stderr,
         )
         # 仅命中时打缓存行（miss 不打印）：首跑全未命中时不再出现 hit=0/3 噪声
-        if cache is not None and hit:
+        if cache is not None and hit_count:
             print(
-                f"  [cache] {case.case_id} hit={len(hit)}/{len(providers)}",
+                f"  [cache] {mjr.case_id} hit={hit_count}/{len(providers)}",
                 file=sys.stderr,
             )
 
-        if idx < total - 1:
-            time.sleep(0.3)
+    outcomes = run_parallel_ordered(
+        list(enumerate(cases)),
+        _judge_one,
+        max_workers=workers,
+        thread_name_prefix="multi-judge-case",
+        serial_delay=serial_delay,
+        on_result=_on_judged,
+        limit_provider=dynamic.limit_provider if dynamic else None,
+        acquire_lease=dynamic.acquire_lease if dynamic else None,
+        release_lease=dynamic.release_lease if dynamic else None,
+    )
+    results = [mjr for mjr, _ in outcomes]
 
     return MultiJudgeOutput(
         total_cases=total,
@@ -666,17 +841,23 @@ def _drain_and_rereview(
     consensus sees final judgments. Late valid results reset the provider's
     failure counter; late errors keep the counter as-is (the TIMEOUT
     placeholder already counted one failure).
+
+    The draining worker's own ``CaseBudget.hard_deadline`` is what actually
+    stops it; the caller passes the same ``drain_budget`` here and into
+    _judge_case_with_timeout, so the join window and the worker's remaining
+    lifetime expire together.
     """
-    if not ctx.drain:
+    drain = ctx.drain_snapshot()
+    if not drain:
         return multi_out, set()
 
-    futures = [f for _, _, f in ctx.drain]
+    futures = [f for _, _, f in drain]
     done, _ = concurrent.futures.wait(futures, timeout=budget)
 
     case_map = {r.case_id: r for r in multi_out.results}
     updated: set[str] = set()
 
-    for case_id, provider, future in ctx.drain:
+    for case_id, provider, future in drain:
         if future not in done:
             continue
         mjr = case_map.get(case_id)
@@ -709,7 +890,7 @@ def _drain_and_rereview(
                 file=sys.stderr,
             )
 
-    ctx.drain.clear()
+    ctx.clear_drain()
     return multi_out, updated
 
 
@@ -859,6 +1040,7 @@ def run_reverse_pipeline(
     trace_dir: Path | None = None,
     profile: ControllerProfile | None = None,
     refine: bool = False,
+    dynamic: DynamicConcurrency | None = None,
 ) -> PipelineResult:
     """Run reverse pipeline: parse → label → match → judge → report.
 
@@ -877,6 +1059,7 @@ def run_reverse_pipeline(
     cases for the standard Step 4-6. ``refine=False`` keeps byte-identical
     original behaviour.
     """
+    clock = _StepClock()
     if not (eoicd_json or publisher or subscriber):
         raise ValueError("need eoicd (parsed JSON) or publisher/subscriber (Excel)")
 
@@ -895,14 +1078,21 @@ def run_reverse_pipeline(
         print(f"  [skip] Using cached EoICD JSON: {eoicd_json}")
         eoicd_data = json.loads(eoicd_json.read_text(encoding="utf-8"))
         eoicd_out = EoICDOutput(**eoicd_data)
+        # 分侧快照不在主 JSON 里（exclude=True），从同名旁车恢复，保证续跑
+        # 与首跑的裁判输入一致；旧任务没有旁车时退化为空。
+        eoicd_out.side_pairs = load_side_pairs(eoicd_json)
     else:
         eoicd_out = _parse_eoicd(
             publisher, subscriber,
             output_dir / "eoicd_requirements.json",
         )
 
+    # Step 1 的子步骤边界检查点：解析十万行级的表要几十秒，而取消是协作式的，
+    # 没有检查点就只能等整步跑完（见 job_manager.raise_if_cancelled）
+    raise_if_cancelled()
+
     if hlr.suffix == ".json":
-        print(f"  [skip] Using cached HLR JSON: {hlr}")
+        print(f"  [skip] Using cached SWHLR JSON: {hlr}")
         hlr_data = json.loads(hlr.read_text(encoding="utf-8"))
         hlr_out = HLROutput(**hlr_data)
     else:
@@ -912,9 +1102,20 @@ def run_reverse_pipeline(
             profile=resolved_profile,
         )
 
+    raise_if_cancelled()
+
+    # Document glossary/terminology index: case-scoped hits are attached to
+    # the judge cases below.  An empty index leaves every prompt unchanged.
+    glossary_index = build_glossary_index(hlr_out)
+
     # Step 1: EoICD itemization Excel
+    # 传 eoicd_out 复用刚解析好的对象：12 万条时重读 JSON 峰值 +410MB（BUG-20260923-007）
     eoicd_json_path = output_dir / "eoicd_requirements.json"
-    generate_eoicd_excel(eoicd_json_path, output_dir / "EoICD条目化清单.xlsx")
+    generate_eoicd_excel(
+        eoicd_json_path,
+        output_dir / "EoICD条目化清单.xlsx",
+        eoicd_out=eoicd_out,
+    )
 
     # 同一 job 目录内的 LLM 判定缓存：内容寻址，命中即复用（见 app/v4/llm_cache.py）
     cache = open_llm_cache(output_dir)
@@ -924,9 +1125,11 @@ def run_reverse_pipeline(
     # Step 2: HLR labeling
     print()
     print("=" * 50)
-    print("Step 2/6: HLR AI labeling")
+    print("Step 2/6: SWHLR AI labeling")
     print("=" * 50)
-    job.update(JobStatus.RUNNING, "Step 2/6: HLR AI labeling")
+    clock.mark("Step 1/6: Parsing input files")
+    raise_if_cancelled()
+    job.update(JobStatus.RUNNING, "Step 2/6: SWHLR AI labeling")
     labels_cache = output_dir / "hlr_labels.json"
     hlr_labels = label_hlrs(
         hlr_out.requirements,
@@ -934,19 +1137,22 @@ def run_reverse_pipeline(
         profile=resolved_profile,
         cache=cache,
         tracker=tracker,
+        dynamic=dynamic,
     )
     hlr_labels = enrich_all_labels(
         hlr_out.requirements,
         hlr_labels,
         keywords=resolved_profile.classifier_keywords,
     )
-    print(f"  HLRs labeled: {len(hlr_labels)}")
+    print(f"  SWHLRs labeled: {len(hlr_labels)}")
 
+    clock.mark("Step 2/6: SWHLR AI labeling")
+    raise_if_cancelled()
     # Step 3: Reverse match
     print()
     print("=" * 50)
     if trace_dir:
-        print(f"Step 3/6: Traceability-filtered reverse matching ({len(hlr_out.requirements)} HLR → {len(eoicd_out.requirements)} EoICD)")
+        print(f"Step 3/6: Traceability-filtered reverse matching ({len(hlr_out.requirements)} SWHLR → {len(eoicd_out.requirements)} EoICD)")
         print("=" * 50)
         job.update(JobStatus.RUNNING, "Step 3/6: Traceability-filtered reverse matching")
         match_result = _match_reverse_with_trace(
@@ -958,7 +1164,7 @@ def run_reverse_pipeline(
             profile=resolved_profile,
         )
     else:
-        print(f"Step 3/6: Reverse matching ({len(hlr_out.requirements)} HLR → {len(eoicd_out.requirements)} EoICD)")
+        print(f"Step 3/6: Reverse matching ({len(hlr_out.requirements)} SWHLR → {len(eoicd_out.requirements)} EoICD)")
         print("=" * 50)
         job.update(JobStatus.RUNNING, "Step 3/6: Reverse matching")
         match_result = match_reverse(
@@ -980,9 +1186,9 @@ def run_reverse_pipeline(
     if refine:
         print()
         print("=" * 50)
-        print("Refine: 过滤无关 ICD Block + 精确补采 + 同义词补采")
+        print("Refine: 过滤无关 EoICD Block + 精确补采 + 同义词补采")
         print("=" * 50)
-        job.update(JobStatus.RUNNING, "Refine: 过滤无关 ICD Block + 补采")
+        job.update(JobStatus.RUNNING, "Refine: 过滤无关 EoICD Block + 补采")
         from app.v4.refine.runner import run_pipeline_refined_stage
         match_result, cases = run_pipeline_refined_stage(
             eoicd_out=eoicd_out,
@@ -1000,11 +1206,26 @@ def run_reverse_pipeline(
         # Build block index for case building
         eoicd_kept = [req for req in eoicd_out.requirements if should_keep(req)]
         eoicd_profiles = build_profiles(eoicd_kept)
-        blocks = build_blocks(eoicd_profiles)
+        blocks = build_blocks(
+            eoicd_profiles,
+            eoicd_out.protocol_anchors,
+            eoicd_out.side_pairs,
+        )
         block_index: dict[str, ICDBlock] = {b.block_key: b for b in blocks}
 
         cases = build_reverse_cases(match_result, block_index)
 
+    attach_glossary_hits(cases, glossary_index)
+    glossary_case_count = sum(1 for case in cases if case.glossary_hits)
+    if glossary_case_count:
+        print(
+            f"  Glossary hits: {glossary_case_count}/{len(cases)} case(s) "
+            "carry document terminology"
+        )
+
+    clock.mark("Step 3/6: Reverse matching")
+    raise_if_cancelled()
+    report_progress(message="Step 4/6: Multi-agent judging", stage="multi_judge", stage_index=4, stage_total=6, force_flush=True)
     # Step 4: Multi-agent judging (with degradation)
     print()
     print("=" * 50)
@@ -1014,7 +1235,7 @@ def run_reverse_pipeline(
     ctx = DegradationContext(config=DegradationConfig.from_env())
     multi_out = _judge_with_degradation(
         cases, JUDGE_PROVIDERS, ctx, profile=resolved_profile, cache=cache,
-        tracker=tracker,
+        tracker=tracker, dynamic=dynamic,
     )
 
     # Step 4.5: Drain timed-out judgments — late-but-valid outputs are kept
@@ -1056,8 +1277,12 @@ def run_reverse_pipeline(
     print("=" * 50)
     print(f"Step 5/6: Review agent consensus ({len(multi_out.results)} cases)")
     print("=" * 50)
+    clock.mark("Step 4/6: Multi-agent judging + drain")
+    raise_if_cancelled()
     job.update(JobStatus.RUNNING, "Step 5/6: Review agent consensus")
-    consensus_out = review_judgments(multi_out.results, cache=cache, tracker=tracker)
+    consensus_out = review_judgments(
+        multi_out.results, cache=cache, tracker=tracker, dynamic=dynamic
+    )
     consensus_out = _apply_degradation_review(consensus_out, ctx)
     consensus_path = output_dir / "consensus_results.json"
     consensus_data = json.loads(consensus_out.model_dump_json(indent=2, ensure_ascii=False))
@@ -1075,6 +1300,8 @@ def run_reverse_pipeline(
     print("=" * 50)
     print("Step 5.5/6: Re-review low-confidence cases (1★/2★)")
     print("=" * 50)
+    clock.mark("Step 5/6: Review agent consensus")
+    raise_if_cancelled()
     job.update(JobStatus.RUNNING, "Step 5.5/6: Re-review low-confidence cases")
     multi_out, re_reviewed_ids = re_review_judgments(
         multi_out=multi_out,
@@ -1084,6 +1311,7 @@ def run_reverse_pipeline(
         providers=frozen_providers,
         cache=cache,
         tracker=tracker,
+        dynamic=dynamic,
     )
 
     # Step 5.6: Re-run consensus only for re-reviewed cases
@@ -1091,18 +1319,27 @@ def run_reverse_pipeline(
     print("=" * 50)
     print("Step 5.6/6: Re-run consensus after re-review")
     print("=" * 50)
+    clock.mark("Step 5.5/6: Re-review")
+    raise_if_cancelled()
     job.update(JobStatus.RUNNING, "Step 5.6/6: Re-run consensus after re-review")
 
     if re_reviewed_ids:
-        # Partial update: re-run consensus only for re-reviewed cases
+        # Partial update: re-run consensus only for re-reviewed cases。
+        # 一次批量调用（内部按 case 并行）而不是逐 case 调用，避免每个 case
+        # 各自建一次线程池；结果顺序与 target_ids 一致，按下标回填。
         consensus_map = {r.case_id: r for r in consensus_out.results}
-        for case_id in sorted(re_reviewed_ids):
-            mr = next((m for m in multi_out.results if m.case_id == case_id), None)
-            if mr is None:
-                continue
-            new_consensus = review_judgments([mr], cache=cache, tag="consensus(5.6)", tracker=tracker)
-            if new_consensus.results:
-                consensus_map[case_id] = new_consensus.results[0]
+        mr_map = {m.case_id: m for m in multi_out.results}
+        target_ids = [cid for cid in sorted(re_reviewed_ids) if cid in mr_map]
+        if target_ids:
+            new_consensus = review_judgments(
+                [mr_map[cid] for cid in target_ids],
+                cache=cache,
+                tag="consensus(5.6)",
+                tracker=tracker,
+                dynamic=dynamic,
+            )
+            for case_id, cr in zip(target_ids, new_consensus.results):
+                consensus_map[case_id] = cr
         all_results = list(consensus_map.values())
         new_summary = _build_summary(all_results)
         consensus_out = ConsensusOutput(
@@ -1131,6 +1368,8 @@ def run_reverse_pipeline(
     print("=" * 50)
     print("Step 6/6: Generating report")
     print("=" * 50)
+    clock.mark("Step 5.6/6: Re-run consensus")
+    raise_if_cancelled()
     job.update(JobStatus.RUNNING, "Step 6/6: Generating report")
     report = generate_consensus_reverse_report(
         consensus_out,
@@ -1147,6 +1386,14 @@ def run_reverse_pipeline(
     print(f"  Summary: {report.summary}")
 
     # ── Word reports ──
+    # 总量与分模型用量在同一把锁内取一次快照：单模型报告写各自模型用量
+    # （同一 provider 的标注/裁判/共识调用都算它的），多模型报告写任务总量。
+    # 迟到 drain future 可能在本行之后继续累加；共用一次快照可保证 4 份文档
+    # 口径一致。未启用统计（CLI）时传 None，报告不写该行。
+    if getattr(job, "token_usage_tracked", False):
+        token_snapshot, tokens_by_model = job.token_usage_snapshot()
+    else:
+        token_snapshot, tokens_by_model = None, {}
     model_display = {"deepseek": "DeepSeek", "minimax": "MiniMax", "qwen": "Qwen"}
     for model in ("deepseek", "minimax", "qwen"):
         display = model_display[model]
@@ -1155,6 +1402,9 @@ def run_reverse_pipeline(
             report_path,
             output_dir / f"EoICD与SWHLR单模型差异分析报告_{display}.docx",
             model=model,
+            total_tokens=(
+                tokens_by_model.get(model, 0) if token_snapshot is not None else None
+            ),
         )
 
     print("  → 多模型报告")
@@ -1162,185 +1412,22 @@ def run_reverse_pipeline(
         consensus_path,
         output_dir / "reverse_matches.json",
         output_dir / "EoICD与SWHLR多模型差异分析报告.docx",
+        total_tokens=token_snapshot,
     )
 
     print()
     print("Reverse pipeline complete.")
 
+    clock.mark("Step 6/6: Generating report")
+    report_progress(force_flush=True)
     job.update(JobStatus.COMPLETED, "Reverse pipeline complete")
     return PipelineResult(
         parsed_count=len(hlr_out.requirements),
         match_count=len(match_result.results),
         judged_count=len(consensus_out.results),
         report_path=str(report_path),
-    )
-
-
-# ============================================================================
-# Forward completeness pipeline (EoICD → HLR)
-# ============================================================================
-
-
-def _save_forward(model, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(model.model_dump_json(indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"  Output: {path}")
-
-
-def run_forward_pipeline(
-    hlr: Path,
-    eoicd_json: Path | None,
-    publisher: Path | None,
-    subscriber: Path | None,
-    output_dir: Path,
-    job: Job,
-    analysis_mode: str = "full",
-    device_icd_trace_file: Path | None = None,
-    system_device_trace_file: Path | None = None,
-) -> PipelineResult:
-    """Run forward completeness pipeline: parse → scope → blocks → index → recall → judge → AI → report."""
-    if not (eoicd_json or publisher or subscriber):
-        raise ValueError("need eoicd (parsed JSON) or publisher/subscriber (Excel)")
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    # C1: parse
-    print("=" * 50)
-    print("Step 1/8: Parsing input files")
-    print("=" * 50)
-    job.update(JobStatus.RUNNING, "Step 1/8: Parsing input files")
-    if eoicd_json and eoicd_json.exists():
-        eoicd_out = EoICDOutput(**json.loads(eoicd_json.read_text(encoding="utf-8")))
-        print(f"  [skip] Using cached EoICD JSON: {eoicd_json}")
-    else:
-        eoicd_out = _parse_eoicd(publisher, subscriber, output_dir / "eoicd_requirements.json")
-    if hlr.suffix == ".json":
-        hlr_out = HLROutput(**json.loads(hlr.read_text(encoding="utf-8")))
-        print(f"  [skip] Using cached HLR JSON: {hlr}")
-    else:
-        hlr_out = _parse_hlr(hlr, output_dir / "hlr_requirements.json")
-
-    # C2: scope
-    print()
-    print("=" * 50)
-    print(f"Step 2/8: Forward scope ({analysis_mode} mode)")
-    print("=" * 50)
-    job.update(JobStatus.RUNNING, f"Step 2/8: Forward scope ({analysis_mode} mode)")
-    scope = build_forward_scope(
-        eoicd_out, hlr_out, analysis_mode,
-        device_icd_trace_file=device_icd_trace_file,
-        system_device_trace_file=system_device_trace_file,
-    )
-    _save_forward(scope, output_dir / "forward_scope.json")
-    if scope.input_errors:
-        print(f"  Input errors: {len(scope.input_errors)} (non-fatal)")
-    print(f"  Mode: {scope.analysis_mode} | scope items: {scope.total_scope_fullnames} | candidate HLRs: {scope.total_candidate_hlrs}")
-
-    # C3: blocks
-    print()
-    print("=" * 50)
-    print("Step 3/8: Building forward ICD blocks")
-    print("=" * 50)
-    job.update(JobStatus.RUNNING, "Step 3/8: Building forward ICD blocks")
-    blocks = build_forward_blocks(eoicd_out, scope)
-    _save_forward(blocks, output_dir / "forward_blocks.json")
-    print(f"  Total blocks: {blocks.total_blocks}")
-
-    # 同一 job 目录内的 LLM 调用缓存：内容寻址，命中即复用（见 app/v4/llm_cache.py）
-    cache = open_llm_cache(output_dir)
-    # 恢复运行才累计复用计数（首跑 tracker 为 None，行为与之前一致）
-    tracker = ReuseTracker(job.set_reuse_stats) if job.resumed else None
-
-    # C4: HLR identity index (deterministic) + optional AI label recall enhancement.
-    # label_hlrs() is recall-only and degrades gracefully to the deterministic
-    # index on any failure — it never fails the forward task.
-    print()
-    print("=" * 50)
-    print("Step 4/8: Building HLR identity index")
-    print("=" * 50)
-    job.update(JobStatus.RUNNING, "Step 4/8: Building HLR identity index")
-    hlr_labels: dict = {}
-    try:
-        # 正向缺陷修正 #3：正向管线需要非空 llm_label tokens（召回增强），
-        # 但 label_hlrs 与反向管线共享、prompt 完全一致。进入 forward_label_context
-        # 让 mock 仅为正向返回非空标签，反向保持空标签以维持基线不变。
-        with forward_label_context():
-            hlr_labels = label_hlrs(
-                hlr_out.requirements,
-                cache_path=output_dir / "hlr_labels.json",
-                cache=cache,
-                tracker=tracker,
-                cache_kind=KIND_FORWARD_HLR_LABEL,
-            )
-        hlr_labels = enrich_all_labels(hlr_out.requirements, hlr_labels)
-    except Exception as exc:  # noqa: BLE001 — label failure must not fail the task
-        hlr_labels = {}
-        print(f"  [warn] HLR labeling skipped ({type(exc).__name__}: {exc}); "
-              f"falling back to deterministic index only")
-    index = build_hlr_identity_index(hlr_out, hlr_labels or None)
-    _save_forward(index, output_dir / "hlr_identity_index.json")
-    print(f"  HLRs indexed: {index.total_hlrs} | deterministic tokens: {len(index.token_index)} "
-          f"| llm_label tokens: {len(index.llm_token_index)}")
-    print(f"  HLR label calls: {len(hlr_labels)} (separate from forward review calls)")
-
-    # C5: candidate recall
-    print()
-    print("=" * 50)
-    print("Step 5/8: Candidate recall")
-    print("=" * 50)
-    job.update(JobStatus.RUNNING, "Step 5/8: Candidate recall")
-    candidates = build_forward_candidates(blocks, index)
-    _save_forward(candidates, output_dir / "forward_candidates.json")
-
-    # C6: deterministic judgment
-    print()
-    print("=" * 50)
-    print("Step 6/8: Deterministic coverage judgment")
-    print("=" * 50)
-    job.update(JobStatus.RUNNING, "Step 6/8: Deterministic coverage judgment")
-    deterministic = build_deterministic_results(blocks, candidates, index)
-    _save_forward(deterministic, output_dir / "forward_deterministic.json")
-    print(f"  Deterministic stats: {deterministic.stats}")
-
-    # C7: AI three-state review (degrade gracefully if model unavailable)
-    print()
-    print("=" * 50)
-    print("Step 7/8: AI three-state review")
-    print("=" * 50)
-    job.update(JobStatus.RUNNING, "Step 7/8: AI three-state review")
-    hlr_content = {r.requirement_id: r.content for r in hlr_out.requirements}
-    try:
-        ai_review = review_blocks_with_ai(
-            blocks, deterministic, index, hlr_content,
-            cache=cache, tracker=tracker,
-        )
-    except Exception as exc:  # noqa: BLE001 — model unavailable / no API key
-        ai_review = ForwardAIReviewOutput(total_reviewed=0, stats={"skipped": 1}, results=[])
-        print(f"  [warn] AI review skipped ({type(exc).__name__}: {exc}); possible-tier blocks stay 'possible'")
-    _save_forward(ai_review, output_dir / "forward_ai_review.json")
-    print(f"  Forward review calls: {ai_review.total_reviewed} (separate from HLR label calls) | stats: {ai_review.stats}")
-
-    # C8: consolidate + report
-    print()
-    print("=" * 50)
-    print("Step 8/8: Consolidating coverage + generating reports")
-    print("=" * 50)
-    job.update(JobStatus.RUNNING, "Step 8/8: Consolidating coverage + generating reports")
-    coverage = consolidate_forward_coverage(blocks, scope, deterministic, ai_review)
-    # 正向缺陷修正 #8：两类独立 AI 调用计数（标签 + 正向复核）写入最终 coverage，
-    # 供 API / Excel / Word 审计展示。
-    coverage.hlr_label_calls = len(hlr_labels)
-    coverage.ai_review_calls = ai_review.total_reviewed
-    _save_forward(coverage, output_dir / "forward_coverage.json")
-    generate_forward_excel(coverage, blocks, output_dir / "EoICD至HLR正向完整性分析明细.xlsx")
-    generate_forward_word(coverage, blocks, output_dir / "EoICD至HLR正向完整性分析报告.docx")
-    print(f"  Final stats: {coverage.stats}")
-
-    job.update(JobStatus.COMPLETED, "Forward pipeline complete")
-    covered = coverage.stats.get("covered_direct", 0) + coverage.stats.get("covered_aggregate", 0)
-    return PipelineResult(
-        parsed_count=blocks.total_blocks,
-        match_count=covered,
-        judged_count=ai_review.total_reviewed,
-        report_path=str(output_dir / "forward_coverage.json"),
+        # 计数在手上直接回传：runner 收尾反读同一份 JSON 只为取这两个整数，
+        # 12 万条时峰值 +163~247MB（BUG-20260923-008）
+        eoicd_count=eoicd_out.total_after_dedup,
+        hlr_count=len(hlr_out.requirements),
     )

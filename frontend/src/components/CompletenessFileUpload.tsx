@@ -1,20 +1,23 @@
-import { useRef } from 'react'
-import type { FileItem, ForwardAnalysisMode } from '../types'
+import { useRef, type ReactNode } from 'react'
+import { Eye, FileSpreadsheet, FileText, FolderOpen, Paperclip, X } from 'lucide-react'
+import type { FileItem, ForwardAnalysisMode, SecurityLevel } from '../types'
 import FilePreview from './FilePreview'
+import FileSecurityLevelSelect from './FileSecurityLevelSelect'
 
 interface Props {
+  /** 某个上传文件的密级变更（按文件 id 定位） */
+  onFileSecurityLevelChange: (fileId: string, level: SecurityLevel | '') => void
   hlrWordFile: FileItem | null
   eoicdPublisherFile: FileItem | null
   eoicdSubscriberFile: FileItem | null
-  deviceIcdTraceFile: FileItem | null
-  systemDeviceTraceFile: FileItem | null
+  /** 追溯表：单槽多文件（0-N）。几张、各是什么表由正向树按表头自动识别。 */
+  traceFiles: FileItem[]
   analysisMode: ForwardAnalysisMode
   selectedPreviewFile: FileItem | null
   onHlrWordChange: (file: FileItem | null) => void
   onEoicdPublisherChange: (file: FileItem | null) => void
   onEoicdSubscriberChange: (file: FileItem | null) => void
-  onDeviceIcdTraceChange: (file: FileItem | null) => void
-  onSystemDeviceTraceChange: (file: FileItem | null) => void
+  onTraceFilesChange: (files: FileItem[]) => void
   onAnalysisModeChange: (mode: ForwardAnalysisMode) => void
   onPreviewSelect: (file: FileItem | null) => void
 }
@@ -37,26 +40,24 @@ function formatSize(bytes: number) {
 }
 
 export default function CompletenessFileUpload({
+  onFileSecurityLevelChange,
   hlrWordFile,
   eoicdPublisherFile,
   eoicdSubscriberFile,
-  deviceIcdTraceFile,
-  systemDeviceTraceFile,
+  traceFiles,
   analysisMode,
   selectedPreviewFile,
   onHlrWordChange,
   onEoicdPublisherChange,
   onEoicdSubscriberChange,
-  onDeviceIcdTraceChange,
-  onSystemDeviceTraceChange,
+  onTraceFilesChange,
   onAnalysisModeChange,
   onPreviewSelect,
 }: Props) {
   const hlrWordInputRef = useRef<HTMLInputElement>(null)
   const publisherInputRef = useRef<HTMLInputElement>(null)
   const subscriberInputRef = useRef<HTMLInputElement>(null)
-  const deviceIcdTraceInputRef = useRef<HTMLInputElement>(null)
-  const systemDeviceTraceInputRef = useRef<HTMLInputElement>(null)
+  const traceInputRef = useRef<HTMLInputElement>(null)
 
   function handleSingleFile(
     e: React.ChangeEvent<HTMLInputElement>,
@@ -70,10 +71,20 @@ export default function CompletenessFileUpload({
     }
   }
 
+  function handleTraceFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = e.target.files
+    if (!files || files.length === 0) return
+    const items = Array.from(files).map(makeFileItem)
+    onTraceFilesChange([...traceFiles, ...items])
+    onPreviewSelect(items[items.length - 1])
+    // 允许再次选择同一文件（否则 input 仍持有旧值，onChange 不触发）
+    e.target.value = ''
+  }
+
   function renderFileItem(
     file: FileItem | null,
     onChange: (f: FileItem | null) => void,
-    icon: string
+    icon: ReactNode
   ) {
     if (!file) return null
     return (
@@ -87,6 +98,10 @@ export default function CompletenessFileUpload({
             <div className="file-item__name">{file.name}</div>
             <div className="file-item__meta">{formatSize(file.size)} · {file.type === 'excel' ? 'Excel' : 'Word'}</div>
           </div>
+          <FileSecurityLevelSelect
+            value={file.securityLevel}
+            onChange={(level) => onFileSecurityLevelChange(file.id, level)}
+          />
           <button
             className="file-item__remove"
             onClick={(ev) => {
@@ -95,7 +110,7 @@ export default function CompletenessFileUpload({
               if (selectedPreviewFile?.id === file.id) onPreviewSelect(null)
             }}
           >
-            ✕
+            <X size={14} />
           </button>
         </div>
       </div>
@@ -130,10 +145,10 @@ export default function CompletenessFileUpload({
     <div className="content-grid">
       <div className="card" style={{ height: 480 }}>
         <div className="card__header">
-          <div className="card__icon card__icon--blue">📁</div>
+          <div className="card__icon card__icon--blue"><FolderOpen size={20} /></div>
           <div>
             <div className="card__title">文件上传</div>
-            <div className="card__subtitle">上传 HLR Word、EoICD Pub/Sub Excel 与追溯表</div>
+            <div className="card__subtitle">上传 HLR 需求文件（Word/Excel）、EoICD Pub/Sub Excel 与追溯表</div>
           </div>
         </div>
         <div className="card__body" style={{ height: 'calc(100% - 81px)', overflow: 'auto' }}>
@@ -153,14 +168,14 @@ export default function CompletenessFileUpload({
             </button>
           </div>
 
-          {/* HLR Word (required) */}
+          {/* HLR requirements file (required; V4.1 supports .docx / .xlsx) */}
           <div className="file-section">
             <div className="file-section__title">
-              📄 HLR Word 文件 <span className="file-section__required">*必填</span>
+              <FileText size={16} /> HLR 需求文件 <span className="file-section__required">*必填</span>
             </div>
-            {renderFileItem(hlrWordFile, onHlrWordChange, '📄')}
+            {renderFileItem(hlrWordFile, onHlrWordChange, <FileText size={18} />)}
             {!hlrWordFile &&
-              renderUploadButton('上传 HLR Word 文件', hlrWordInputRef, '.docx', (e) =>
+              renderUploadButton('上传 HLR 需求文件（Word/Excel）', hlrWordInputRef, '.docx,.xlsx', (e) =>
                 handleSingleFile(e, onHlrWordChange)
               )}
           </div>
@@ -168,9 +183,9 @@ export default function CompletenessFileUpload({
           {/* EoICD Publisher Excel */}
           <div className="file-section">
             <div className="file-section__title">
-              📊 EoICD Publisher Excel <span className="file-section__required">*至少填一</span>
+              <FileSpreadsheet size={16} /> EoICD Publisher Excel <span className="file-section__required">*至少填一</span>
             </div>
-            {renderFileItem(eoicdPublisherFile, onEoicdPublisherChange, '📊')}
+            {renderFileItem(eoicdPublisherFile, onEoicdPublisherChange, <FileSpreadsheet size={18} />)}
             {!eoicdPublisherFile &&
               renderUploadButton('上传 Publisher Excel', publisherInputRef, '.xlsx,.xls', (e) =>
                 handleSingleFile(e, onEoicdPublisherChange)
@@ -180,40 +195,57 @@ export default function CompletenessFileUpload({
           {/* EoICD Subscriber Excel */}
           <div className="file-section">
             <div className="file-section__title">
-              📊 EoICD Subscriber Excel <span className="file-section__required">*至少填一</span>
+              <FileSpreadsheet size={16} /> EoICD Subscriber Excel <span className="file-section__required">*至少填一</span>
             </div>
-            {renderFileItem(eoicdSubscriberFile, onEoicdSubscriberChange, '📊')}
+            {renderFileItem(eoicdSubscriberFile, onEoicdSubscriberChange, <FileSpreadsheet size={18} />)}
             {!eoicdSubscriberFile &&
               renderUploadButton('上传 Subscriber Excel', subscriberInputRef, '.xlsx,.xls', (e) =>
                 handleSingleFile(e, onEoicdSubscriberChange)
               )}
           </div>
 
-          {/* Trace files (trace mode only) */}
+          {/* Trace files (trace mode only, multi — 识别交给正向树，适配 AMS 2 张 / EPS 3 张) */}
           {analysisMode === 'trace' && (
-            <>
-              <div className="file-section">
-                <div className="file-section__title">
-                  📎 设备→ICD 追溯表 <span className="file-section__required">*追溯模式必填</span>
-                </div>
-                {renderFileItem(deviceIcdTraceFile, onDeviceIcdTraceChange, '📎')}
-                {!deviceIcdTraceFile &&
-                  renderUploadButton('上传 设备→ICD 追溯表', deviceIcdTraceInputRef, '.xlsx,.xls', (e) =>
-                    handleSingleFile(e, onDeviceIcdTraceChange)
-                  )}
+            <div className="file-section">
+              <div className="file-section__title">
+                <Paperclip size={16} /> 追溯表 <span className="file-section__required">*追溯模式必填（可多选）</span>
               </div>
-
-              <div className="file-section">
-                <div className="file-section__title">
-                  📎 设备→高层需求 追溯表 <span className="file-section__required">*追溯模式必填</span>
+              {traceFiles.length > 0 && (
+                <div className="file-list">
+                  {traceFiles.map((f) => (
+                    <div
+                      key={f.id}
+                      className={`file-item ${selectedPreviewFile?.id === f.id ? 'selected' : ''}`}
+                      onClick={() => onPreviewSelect(f)}
+                    >
+                      <div className="file-item__icon"><Paperclip size={18} /></div>
+                      <div className="file-item__info">
+                        <div className="file-item__name">{f.name}</div>
+                        <div className="file-item__meta">{formatSize(f.size)} · Excel</div>
+                      </div>
+                      <FileSecurityLevelSelect
+                        value={f.securityLevel}
+                        onChange={(level) => onFileSecurityLevelChange(f.id, level)}
+                      />
+                      <button
+                        className="file-item__remove"
+                        onClick={(ev) => {
+                          ev.stopPropagation()
+                          const next = traceFiles.filter((x) => x.id !== f.id)
+                          onTraceFilesChange(next)
+                          if (selectedPreviewFile?.id === f.id) {
+                            onPreviewSelect(next.length > 0 ? next[0] : null)
+                          }
+                        }}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ))}
                 </div>
-                {renderFileItem(systemDeviceTraceFile, onSystemDeviceTraceChange, '📎')}
-                {!systemDeviceTraceFile &&
-                  renderUploadButton('上传 设备→高层需求 追溯表', systemDeviceTraceInputRef, '.xlsx,.xls', (e) =>
-                    handleSingleFile(e, onSystemDeviceTraceChange)
-                  )}
-              </div>
-            </>
+              )}
+              {renderUploadButton('添加追溯表', traceInputRef, '.xlsx,.xls', handleTraceFiles, true)}
+            </div>
           )}
         </div>
       </div>
@@ -221,7 +253,7 @@ export default function CompletenessFileUpload({
       {/* Preview Panel */}
       <div className="card" style={{ height: 480 }}>
         <div className="card__header">
-          <div className="card__icon card__icon--blue">👁️</div>
+          <div className="card__icon card__icon--blue"><Eye size={20} /></div>
           <div>
             <div className="card__title">文件预览</div>
             <div className="card__subtitle">查看选中文件的内容</div>

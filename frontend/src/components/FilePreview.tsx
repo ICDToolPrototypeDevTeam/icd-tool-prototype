@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
+import { FileSpreadsheet, FileText, Hourglass, TriangleAlert } from 'lucide-react'
 import * as XLSX from 'xlsx'
 import mammoth from 'mammoth'
+import { normalizeZipEntryNames } from '../utils/zipEntryNames'
 
 interface Props {
   file: File | null
@@ -28,7 +30,9 @@ export default function FilePreview({ file }: Props) {
       const reader = new FileReader()
       reader.onload = (e) => {
         try {
-          const data = new Uint8Array(e.target?.result as ArrayBuffer)
+          const data = new Uint8Array(
+            normalizeZipEntryNames(e.target?.result as ArrayBuffer)
+          )
           const workbook = XLSX.read(data, { type: 'array' })
           const validNames = workbook.SheetNames.filter(
             (n) => !n.startsWith('WpsReserved_') && !n.startsWith('_') && !n.includes('CellImg')
@@ -59,7 +63,9 @@ export default function FilePreview({ file }: Props) {
       const reader = new FileReader()
       reader.onload = async (e) => {
         try {
-          const buf = e.target?.result as ArrayBuffer
+          // WPS 等第三方 Office 存出的包条目名可能用反斜杠，浏览器端解析器
+          // 同样按规范名查部件，这里先归一化（规范文件零开销直通）。
+          const buf = normalizeZipEntryNames(e.target?.result as ArrayBuffer)
           const result = await mammoth.convertToHtml({ arrayBuffer: buf })
           setHtmlContent(result.value)
           setLoading(false)
@@ -83,7 +89,7 @@ export default function FilePreview({ file }: Props) {
     return (
       <div className="preview-content">
         <div className="preview-empty">
-          <div className="preview-empty__icon">📄</div>
+          <div className="preview-empty__icon"><FileText size={48} /></div>
           <p>选择文件后即可预览内容</p>
         </div>
       </div>
@@ -94,7 +100,7 @@ export default function FilePreview({ file }: Props) {
     return (
       <div className="preview-content">
         <div className="preview-empty">
-          <div className="preview-empty__icon">⏳</div>
+          <div className="preview-empty__icon"><Hourglass size={48} /></div>
           <p>正在加载预览...</p>
         </div>
       </div>
@@ -105,7 +111,7 @@ export default function FilePreview({ file }: Props) {
     return (
       <div className="preview-content">
         <div className="preview-empty">
-          <div className="preview-empty__icon">⚠️</div>
+          <div className="preview-empty__icon"><TriangleAlert size={48} /></div>
           <p>{error}</p>
         </div>
       </div>
@@ -123,7 +129,7 @@ export default function FilePreview({ file }: Props) {
   return (
     <div>
       <div className="file-info">
-        <div className="file-icon">{isExcel ? '📊' : '📄'}</div>
+        <div className="file-icon">{isExcel ? <FileSpreadsheet size={20} /> : <FileText size={20} />}</div>
         <div className="file-details">
           <div className="file-name">{file.name}</div>
           <div className="file-size">{formatSize(file.size)} · 已加载</div>

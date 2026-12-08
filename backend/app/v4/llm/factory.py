@@ -6,14 +6,28 @@ from __future__ import annotations
 import os
 from typing import Protocol, TypedDict
 
+from app.runtime_context import current_runtime
+from app.v4.llm.thinking import thinking_enabled
+
 
 # 截断自适应重试的 max_tokens 上限（各模型的 max output 防止无限倍增）
 MAX_TOKEN_CAP = 16384
+
+# 各 provider 的默认模型名（.env 未配置对应 *_MODEL 时生效）。
+# 运行时模型设置页也复用该表，避免两处 fallback 漂移。
+DEFAULT_MODELS = {
+    "deepseek": "deepseek-v4-flash",
+    "minimax": "MiniMax-M2.5",
+    "qwen": "qwen3.6-35b-a3b",
+}
 
 
 class ChatResponse(TypedDict):
     content: str
     usage: dict
+    finish_reason: str
+    reasoning_content: str
+    streamed: bool
 
 
 class LLMClient(Protocol):
@@ -25,8 +39,60 @@ class LLMClient(Protocol):
 
 
 def use_mock_llm() -> bool:
-    """USE_MOCK_LLM=1 -> True, default 0."""
+    """当前任务是否 mock：优先读线程内绑定的运行上下文，未绑定则回落 env。
+
+    回落分支即 CLI / 测试路径（不绑定上下文），行为与改动前完全一致。
+    """
+    ctx = current_runtime()
+    if ctx is not None and ctx.use_mock_llm is not None:
+        return ctx.use_mock_llm
     return os.getenv("USE_MOCK_LLM", "0") == "1"
+
+
+def llm_timeout_seconds() -> int:
+    """单次请求超时（秒）：env LLM_TIMEOUT 供内网慢网关调大，未配置/非法值回落 120（历史行为）。"""
+    try:
+        value = int(os.getenv("LLM_TIMEOUT") or "120")
+    except ValueError:
+        return 120
+    return value if value > 0 else 120
+
+
+def _env_float(name: str, default: float) -> float:
+    """读取正浮点 env；未配置/非法/小于等于 0 时回落 default。"""
+    try:
+        value = float(os.getenv(name) or default)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def llm_stream_for(provider: str) -> bool:
+    """是否对该 provider 启用 SSE 流式。
+
+    ``LLM_STREAM_PROVIDERS`` 非空时按白名单覆盖；否则读全局 ``LLM_STREAM``。
+    默认关闭，只有服务器探测确认网关增量流式后才打开。
+    """
+    raw = (os.getenv("LLM_STREAM_PROVIDERS") or "").strip()
+    if raw:
+        allowed = {p.strip().lower() for p in raw.split(",") if p.strip()}
+        return provider.lower() in allowed
+    return (os.getenv("LLM_STREAM") or "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def llm_total_budget_seconds() -> float:
+    """单次模型调用总预算（秒），覆盖传输重试与截断翻倍。"""
+    return _env_float("LLM_TOTAL_BUDGET", 900.0)
+
+
+def llm_stream_read_timeout_seconds() -> float:
+    """流式首包 / 块间读超时（秒），不是整次生成的总时长。"""
+    return _env_float("LLM_STREAM_READ_TIMEOUT", 120.0)
+
+
+def llm_connect_timeout_seconds() -> float:
+    """HTTP 连接超时（秒），流式与非流式共用。"""
+    return _env_float("LLM_CONNECT_TIMEOUT", 5.0)
 
 
 def get_llm(provider: str = "deepseek") -> LLMClient:
@@ -40,6 +106,8 @@ def get_llm(provider: str = "deepseek") -> LLMClient:
         from app.v4.llm.mock_llm import MockLLMClient
         return MockLLMClient()
 
+    default_timeout = llm_timeout_seconds()
+
     if provider == "deepseek":
         from app.v4.llm.deepseek_client import DeepSeekClient
         api_key = os.getenv("DEEPSEEK_API_KEY", "")
@@ -51,7 +119,9 @@ def get_llm(provider: str = "deepseek") -> LLMClient:
         return DeepSeekClient(
             api_key=api_key,
             base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
-            model=os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash"),
+            model=os.getenv("DEEPSEEK_MODEL", DEFAULT_MODELS["deepseek"]),
+            default_timeout=default_timeout,
+            thinking=thinking_enabled("deepseek"),
         )
 
     if provider == "qwen":
@@ -65,7 +135,9 @@ def get_llm(provider: str = "deepseek") -> LLMClient:
         return QwenClient(
             api_key=api_key,
             base_url=os.getenv("QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-            model=os.getenv("QWEN_MODEL", "qwen3.6-35b-a3b"),
+            model=os.getenv("QWEN_MODEL", DEFAULT_MODELS["qwen"]),
+            default_timeout=default_timeout,
+            thinking=thinking_enabled("qwen"),
         )
 
     if provider == "minimax":
@@ -79,7 +151,9 @@ def get_llm(provider: str = "deepseek") -> LLMClient:
         return MiniMaxClient(
             api_key=api_key,
             base_url=os.getenv("MINIMAX_BASE_URL", "https://api.minimax.chat"),
-            model=os.getenv("MINIMAX_MODEL", "MiniMax-M2.5"),
+            model=os.getenv("MINIMAX_MODEL", DEFAULT_MODELS["minimax"]),
+            default_timeout=default_timeout,
+            thinking=thinking_enabled("minimax"),
         )
 
     raise ValueError(

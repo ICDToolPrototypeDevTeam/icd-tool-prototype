@@ -2,6 +2,365 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-01
+
+### Added
+
+- **登录后使用说明帮助弹层**：业务用户 / 管理员顶栏新增“使用说明”帮助按钮，打开弹层查看使用说明全文；内容按正文实际章节重排为 1–12，子节与 Q 编号连续，正文文字与表格与源文档一致；支持目录锚点在弹层内跳转、Esc / 点击遮罩关闭、移动端全屏。内容为构建期静态 HTML，按需懒加载 — `frontend/src/components/UsageGuideModal.tsx`、`frontend/src/content/usage-guide.html`、`frontend/src/styles/usage-guide.css`、`frontend/src/App.tsx`。
+- **按账号任务并发限制（ADR-013）**：业务用户同一时刻最多 1 个 `pending` / `running` 任务，覆盖正确性 / 完整性创建与续跑；管理员不做每账号限制，同时运行总数由 20 个 Worker 子进程自然限制。超限返回 429 并写审计；早期快速拒绝 + 进程锁内权威复检，防止并发提交绕过；`interrupted` / `canceled` 不占配额但续跑重新计数。前端提交失败优先展示后端 `detail` 文案 — `task_quota.py`、`coverage.py`、`completeness.py`、`jobs.py`、`useAnalysisJob.ts`。
+- **反向管线动态并发与全局额度（ADR-012）**：Celery 模式下 20 个 Worker 子进程保持不变，反向管线 Step 2 / 4 / 5 / 5.5 / 5.6 的 case 并发改为按全局每模型预算 40 公平分配——单任务保底 2、上限 10，任务认领 / 结束 / reaper 清理时原子重分配；新任务加入时旧任务自动让出额度，任务结束后剩余任务自动涨额度。新增 Redis case 租约全局硬闸（`icd:case_slots`，容量 40，TTL 1800s），限制任何时刻在飞 case ≤40；Redis 不可用时 fail-open 并回落到保底 2。新增 `ICD_LLM_CONCURRENCY_BUDGET` / `ICD_CASE_SLOT_CAP` / `ICD_CASE_SLOT_TTL_S` / `ICD_DYNAMIC_CONCURRENCY`，`DEGRADATION_MAX_INFLIGHT` / `DEGRADATION_DRAIN_WORKERS` 默认 8 → 40；inline / CLI 行为不变 — `execution/control.py`、`execution/tasks.py`、`execution/reaper.py`、`v4/concurrency.py`、`v4/pipeline.py`、`comparison/review_agent.py`、`comparison/re_review.py`、`matching/hlr_labeler.py`、`api/v4/runner.py`。
+- **反向管线支持 Excel 需求清单（HLR → EoICD）**：`.xlsx` SWHLR 输入按 Sheet 表头定位字段，与 Word 共用 `profile.hlr_parser.field_map`（Word 按行标签、Excel 按表头，同一份别名表）；表头字段可比 Word 多、少或一致，未映射列忽略、缺失字段留空，仅需求编号与需求正文必需。四类内置控制器按各自 profile 别名解析（FGMC 补充 `需求正文/entrycontent` 表头别名），其他控制器复用自定义 HLR 表格样式手动标注；`.xlsx` 系统类型自动识别按各 profile 别名匹配 Sheet 表头，命中多个时要求手动选择。旧 RPDU A/B/C 布局保留为兜底，解析结果不变；Word 解析路径与产物不受影响 — `parsers/hlr_excel_parser.py`、`parsers/hlr_parser_factory.py`、`profiles/fgmc/config.yaml`、`api/v4/coverage.py`。
+- **自定义 HLR 表格样式支持 Excel**：样式扫描 / 试解析接受 `.xlsx`（返回每个 Sheet 的表头标签 + 首条数据值预览），同一份字段映射用于 Word 行标签与 Excel 表头 — `parsers/hlr_schema.py`、`api/v4/hlr_schemas.py`。
+- **正确性分析上传入口统一接受 Word / Excel**：HLR 需求文件槽位接受 `.docx` / `.xlsx`，解析规则卡片按文件类型切换「读取文档表格 / 读取 Excel 表头」提示 — 前端 `CorrectnessFileUpload` / `HlrSchemaEditor`。
+
+### 文档
+
+- 同步更新 `scope.md`、`workflow.md`、`current-architecture.md`、`api.md`、`README.md` 的 HLR 输入范围与 Excel 表头解析说明。
+
+## [Unreleased] - 2026-11-30
+
+### Added
+
+- **内部串行总线前置过滤（全控制器共享）**：反向匹配在 Block 评分前识别 SCI / UART / RS422 / RS232 / RS485 / 串口 / 串行总线 / 内部总线等内部串行总线；命中且未引用显式 A429 Label 时直接输出 `match_type=无匹配` + `match_evidence.internal_bus=true`，不生成 case、不调用裁判，`stats.hlr_内部接口` 同时统计内部通道与内部总线。支持大小写不敏感、RS 分隔符变体、`SCIA/SCIB/SCIC/SCID`、`SCI1/SCI2`、`SCI-A/SCI_A/SCI A` 等写法；`SCIENTIFIC/SCISSOR/ASCII` 不误命中；否定语境（不通过/非/禁止/未使用/不是等）与混合需求（显式 Label）不判内部。所有 profile 默认开启，可用 `matcher.enable_internal_bus_detection=false` 关闭，`internal_bus_terms` 可追加字面词 — `matching/internal_bus.py`。
+- **ARINC 429 SSM 先验知识注入**：case 涉及 SSM / 状态矩阵 / 物理第 29~31 位时，初判与低星复查 user prompt 追加 BNR（00=FW/01=NCD/10=FT/11=NO，第29位为符号位）与离散量（00=正常/01=NCD/10=FT/11=FW）SSM 位定义及编码组装规则；非 SSM case 的 prompt 与缓存 key 逐字节不变 — `prompts/a429_ssm.md` + `comparison/ssm_knowledge.py`。
+- **历史结果页支持管理员下载上传的输入文件**：历史列表新增 `inputs` 清单（`{index, kind, name, size}`，仅管理员下发），新增 `GET /api/v4/jobs/{job_id}/inputs/{index}` 下载 HLR / EoICD 发布方 / 订阅方 / 追溯表。原始文件名优先取创建任务时的密级清单，旧任务退回保存文件名；文件缺失时下标不下移，避免下载错文件。历史页对应下载菜单为「上传文件」，原任务附件菜单改名为「支撑材料」。
+- **上传文件密级手选（正确性 / 完整性两个上传页）**：每个上传文件（HLR / Publisher / Subscriber / 每张追溯表 / 每个任务附件）行内各自选择密级，取值公开 / 普通商密，强制手选（前端提交前逐个校验；后端按文件字段接收，缺失 / 非法 / 数量不一致 → 422）。密级清单随任务参数写入 manifest 的 `params.security_levels`（条目 `{slot, name, security_level}`，保持上传顺序），续跑沿用原值；历史列表展示去重汇总，结果页逐个文件展示 `文件名（密级）`，旧任务显示「未设置」。
+
+### Changed
+
+- **前端工具名称标注「(受控)」**：顶栏、登录页、入口页与浏览器标题统一显示为 `ICD工具平台(受控)`。
+
+### Fixed
+
+- **FGMC 文档 table 1 需求被静默跳过**：FGMC 原 `glossary_table_index=1` 使扫描从 table 2 开始，且只救援 table 0；文档没有缩略语表、需求卡片从索引 0/1 连续排布时，table 1（如 `FGMC_OFP_CSCI_HLR_007967`）永远不被提取。FGMC profile 改为 `requirement_scan.mode=all_tables` + `required_fields=[id, content]`；真实 FGMC 三份样例解析结果逐条不变，测试集从 15 条恢复为 16 条 — `profiles/fgmc/config.yaml`。
+- **三方 covered 但最终判“不一致”**：共识最终状态原取 review LLM `consistent_agents` 中第一个 provider 的字面 `coverage_status`；弱模型按语义把不同字面状态的 provider 列入 consistent 时，2 covered + 1 inconsistent 会被翻转。现改为严格多数票（忽略 error/非法值），并归一化大小写、中文别名、尾随标点；无严格多数回落“待确认”，不再任取首个 provider。`agreement_level` 与 `field_disagreements.category` 同步归一化 — `comparison/review_agent.py`。
+
+### 文档
+
+- 同步更新 `docs/project/workflow.md`（Step 3e 内部总线前置过滤、Step 4 SSM 注入）与 `docs/architecture/current-architecture.md`（matching 模块、数据流 Step 4/5）。
+- 同步更新 `docs/architecture/api.md`（两个上传端点的逐文件密级请求字段、结果 / 历史响应的 `security_levels` 清单与 422 错误表；历史 `inputs` 清单、输入文件下载端点与权限矩阵）。
+
+## [Unreleased] - 2026-11-26
+
+### Added
+
+- **三员分立与授权审批（ADR-011）**：新增第四角色 `authorizer`（授权管理员），与业务用户 / 系统管理员 / 审计管理员互斥，严格独立账号（不能使用业务功能或管理系统）。系统管理员的账号与组织机构写操作不再直接落库，改为提交变更工单（**202** + 工单），由授权管理员审批通过后执行；工单支持查看、撤回、驳回、执行失败标记与撤销（撤销仍需审批）。实现四眼原则、同目标同操作待审批去重、基于 `User.version` 的审批乐观锁、最后一个活跃管理员 / 授权管理员保护、密码只存哈希且不可撤销。
+- **账号模型扩展**：用户新增 `display_name`（姓名）、`security_level`（公开 / 普通商密，本阶段只记录展示）、`org_id`（单组织归属）、软删除字段（`deleted_at` / `deleted_by` / `deleted_reason`，信息保留、用户名不可复用）与 `version`。新增删除账号能力（软删除，可撤销恢复）；`GET /admin/users` 支持 `include_deleted` / `role` / `org_id` 筛选。
+- **组织机构管理（ADR-011）**：新增 `organizations` 集合与 `backend/app/orgs/`，支持树形组织、软删除保留、重名 / 编码 / 环 / 成员与子组织删除校验；新建 / 修改 / 删除均提交审批工单。用户管理页支持组织归属与筛选。
+- **授权审批与审计日志页面**：前端新增"授权审批"页（待审批 / 已生效 / 已驳回 / 已撤销 / 执行失败 / 全部，字段级差异与通过 / 驳回操作）、"审计管理员日志"只读页（服务端固定过滤审计管理员日志）、"组织机构"页；用户管理页新增密级、组织、删除、我的申请与只读角色说明；登录后按角色分流。
+- **初始授权管理员**：新增 `ICD_AUTHORIZER_USERNAME` / `ICD_AUTHORIZER_PASSWORD`；启动时若不存在活跃授权管理员则播种（对已有部署升级同样生效），未配置只告警不阻断启动。
+- **审计词表**：新增 `approval` / `orgs` 模块与提交、撤回、审批通过、驳回、执行失败、撤销等动作；角色筛选新增"授权管理员"。
+- **LLM 调用总预算与 per-case 预算**：新增 `LLM_TOTAL_BUDGET`（默认 900s，覆盖传输重试与截断翻倍）、`LLM_CONNECT_TIMEOUT`（默认 5s）。新增 `degradation/budget.py` 的 `CaseBudget`：Step 4 每个 case 的 `wait_deadline` 只决定何时写 TIMEOUT 占位，`hard_deadline = min(wait + DEGRADATION_DRAIN_BUDGET, LLM_TOTAL_BUDGET)` 决定 worker 自停；drain 窗口与 worker 生命周期对齐。Step 5.5 复查同样使用 per-case budget（wait = hard，无 drain）。`run_parallel_ordered`、`_submit_with_gate`、共享 executor / 信号量均未改动。
+- **SSE 流式传输（默认关闭）**：新增 `llm/streaming.py` 与 `llm/deadline.py`，OpenAI 兼容传输支持非流式 / SSE；`LLM_STREAM` / `LLM_STREAM_PROVIDERS` / `LLM_STREAM_READ_TIMEOUT` 控制启用与块间读超时。流式成功时 `ChatResponse.streamed=True`；`stream_options` 被网关 400 拒绝时自动去参重试一次。默认 `LLM_STREAM=0`，需服务器探测确认增量流式后再启用。
+- **分类熔断与半开恢复**：`DegradationContext` 按错误类型计数——AUTH 立即熔断、NETWORK 连续 3 次、TIMEOUT 连续 5 次，BAD_OUTPUT / TRUNCATED / RATE_LIMITED 等软错误只统计不熔断；TTL 到期进入半开（预置阈值 -1），再次失败立即熔断，冷却按 2× 指数退避至 `DEGRADATION_MAX_UNHEALTHY_TTL`（默认 600s）。任务结果 `degradation` 新增 `provider_stats` 与 `drained_late_count`。
+
+### Changed
+
+- **账号管理接口语义**：`POST/PATCH/DELETE /api/v4/admin/users*` 由直接生效改为提交审批工单；`PATCH` 每次只接受一类变更（密码 / 状态 / 角色 / 密级 / 资料），混合提交 422。其他管理员直接操作（模型设置、HLR 样式、历史删除）保持原行为。
+- **权限与准入**：业务接口同时拒绝授权管理员（403）；系统管理员不能调用审批接口；授权管理员只能访问审批与审计管理员日志只读接口。`/auth/me` 增加 `is_authorizer` 与密级字段；软删除账号即使持有效 Cookie 也 401。
+- **角色为系统内置**：四个角色不提供运行期增删改、角色权限配置与菜单权限配置；新增 `GET /api/v4/admin/roles` 只读角色说明。
+- **重试收口到传输层**：`chat_with_retry` 成为唯一重试入口，语义层不再叠加 HTTP 重试，只对无效 JSON 重试一次。408/429/NETWORK 可重试，TIMEOUT、BAD_OUTPUT、400/401/403/404/422 直接终止；`finish_reason=length` 时 `max_tokens` 翻倍（上限 16384），非流式同步放大 read timeout，流式保持块间读超时不变。
+- **流式读超时默认 60s → 120s**：qwen3.8-flash 长 prompt + thinking on 时首包可能超过 60s（历史探针曾出现 180s 无 SSE 数据），因此把 `LLM_STREAM_READ_TIMEOUT` 默认值上调到 120s，与非流式 `LLM_TIMEOUT` 对齐。响应头、首包与块间仍共用该值，没有拆分首包超时；仍受 `DEGRADATION_CASE_TIMEOUT` 与 `LLM_TOTAL_BUDGET` 封顶。
+- **错误类型透传**：`TIMEOUT / NETWORK / AUTH / RATE_LIMITED / BAD_OUTPUT / TRUNCATED / STREAM_ABORTED / STREAM_INTERRUPTED / UNKNOWN` 写入 judgment 的 `error_type`，熔断与统计按类型区分，避免慢模型 3 次超时即熔断 300s。
+
+### Fixed
+
+- **SSE 缓冲网关的读超时被误判为 NETWORK**：requests 会把流中 `ReadTimeoutError` 包装成 `ConnectionError`，现沿异常因果链识别超时并归类 `TIMEOUT`，不再计入网络失败阈值。
+- **流式请求体缺少 `stream: true`**：真实调用时即使 `LLM_STREAM=1`，网关按请求体判定仍返回普通 JSON，`_stream` 静默得到空结果（`streamed=True` 但 content / reasoning / usage 全空）。现流式分支在请求体显式携带 `stream: true`，并在验证脚本中增加请求体断言防回归。
+- **网关忽略 `stream: true` 时的非 SSE 回退**：部分自建 OpenAI 兼容网关可能忽略流式开关、以 200 + `application/json` 返回普通 completion；此前会被当成非 SSE 行丢弃并静默返回空结果。现检测到非 `text/event-stream` 响应时按普通 completion 解析（`streamed=False`）并输出 WARNING；非 JSON body 则判 `BAD_OUTPUT`。
+- **流式读超时配置未生效**：`LLM_STREAM_READ_TIMEOUT` 此前只被读取、无消费点，流式实际使用 `LLM_TIMEOUT`（默认 120s）作为块间读超时。现在 `chat_with_retry` 的流式分支使用 `LLM_STREAM_READ_TIMEOUT`（当时默认 60s，后上调至 120s，见 Changed），非流式继续使用 `LLM_TIMEOUT`；流式截断重试保持该超时不变。
+- **降级配置非法值导致启动失败**：`DEGRADATION_CASE_TIMEOUT` / `EXTRA_WAIT` / `DRAIN_BUDGET` / `DRAIN_WORKERS` / `DRAIN_MAX_TASKS` / `MAX_INFLIGHT` / `CONSECUTIVE_FAILURES` / `UNHEALTHY_TTL` 原先直接 `float()` / `int()` 读取，`.env` 写错会抛 `ValueError`。现统一校验：非数字或负数回落默认值；其中 `EXTRA_WAIT`、`DRAIN_BUDGET`、`DRAIN_MAX_TASKS` 允许 0（分别表示不额外等待、不后台收尾、不保留迟到任务），其余字段 0 视为非法。
+- **Step 5.5 全超时仍打印「re-reviewed N providers」**：低星复查日志只按 provider 总数打印，全部超时时也会显示成功。现改为 `attempted / ok / timeout / error` 四项计数，`coverage_status=error` 的返回也计入 error；`[re-review] <case_id>:` 前缀保持不变，前端解析不受影响。
+
+### 文档
+
+- 新增 `docs/decisions/ADR-011-三员分立与授权审批.md`；同步更新 `docs/architecture/api.md`（权限矩阵、账号 / 组织 / 审批接口）、`docs/architecture/current-architecture.md`（approval / orgs 模块与认证章节）、`backend/.env.example`、`docs/development/development-log.md`。
+
+## [Unreleased] - 2026-11-24
+
+### Changed
+
+- **处理页进度视图重构（仅前端）**：移除正向 / 反向处理页与错误页的原始日志面板（`JobLogPanel`），改为结构化任务进度看板 `TaskProgressBoard`：阶段轨道（含每步耗时）、当前阶段条目进度矩阵、最近完成条目与详情、关键数据（EoICD / SWHLR / Case / 缓存复用 / 平均星级）、复核结果分布、语义化实时动态和降级提示。条目数超过 240 时矩阵按段聚合（每格代表多条，格内按结果比例着色，悬停显示该段计数），上百 / 上千条仍能稳定展示；复核阶段已裁判未复核的条目使用浅蓝「待复核」，与一致 / 待确认 / 不一致结果区分。条目进度由现有任务日志解析（`components/progress/parseJobProgress.ts`），复核结论兼容后端英文 `coverage_status`（`covered` / `inconsistent` / `needs_review`）与「无匹配」，兼容 Celery / 进程重启后带 `ISO [level]` 前缀的日志行，并以状态接口兜底；错误页保留「复制诊断信息」并新增「下载运行日志」。
+
+### Fixed
+
+- **复核 / 报告阶段状态误报为多智能体裁判**：`Step 5 / 5.5 / 5.6 / 6` 只更新 `job.message`、不调用 `set_progress`，结构化进度里的 `stage` 仍停在 `multi_judge`。`backend/app/api/v4/runner.py` 的 `_merged_progress` 改为：message 解析出的步骤序号大于结构化进度时以 message 为准，`GET /jobs/{id}` 与失败分类现在能正确进入 `review` / `report`。
+- **前端阶段横幅被计时行回退**：`  [timing] Step 1/6: ...` 这类「上一步耗时」行此前被当成阶段横幅，会把最近阶段回退到上一步（Step 2 之后被 Step 1 覆盖），导致界面永远停在多智能体裁判。现仅从行首匹配真实的 `Step N/M:` 横幅，并在状态接口与日志横幅之间取更靠后的一步。
+
+## [Unreleased] - 2026-11-23
+
+### Added
+
+- **反向管线任务内并行（只影响反向）**：新增 `REVERSE_CASE_CONCURRENCY`（Step 4 多智能体裁判 / Step 5 共识 / Step 5.5 低星复查 / Step 5.6 局部共识同时处理的 case 数）与 `REVERSE_LABEL_CONCURRENCY`（Step 2 HLR 标注同时处理的条数），默认均为 1，即未配置时行为与改动前完全一致。并行入口统一走 `v4/concurrency.run_parallel_ordered()`：固定窗口提交、结果按输入顺序归位、线程经 `bind_thread_context` 继承任务归属与运行上下文、取消时停止调度未提交条目、异常原样抛出。Step 5.6 由「逐 case 调用共识」改为一次批量调用。新增 `LLM_PER_MODEL_LIMIT`（默认 50）与启动日志行 `[config] REVERSE_CONCURRENCY worker/case/label/peak/model/limit`，当每模型峰值（`ICD_WORKER_CONCURRENCY × max(case, label)`）超过该值时追加 WARN（只告警，不做运行时限流）。
+- **并行安全加固**：`DegradationContext` 的 provider 健康状态、统计计数与 drain 列表改为锁保护（新增 `add_drain` / `drain_snapshot` / `clear_drain`）；`Job.set_progress` 增加进度锁；`Job.set_reuse_stats` 改为锁内单调合并，避免乱序回调让前端计数倒退。
+
+### Changed
+
+- **部署默认启用 2 路任务内并行**：`docker-compose.yml` / `docker-compose.server.yml` 的 backend 与 worker 服务新增 `REVERSE_CASE_CONCURRENCY=2`、`REVERSE_LABEL_CONCURRENCY=2`、`LLM_PER_MODEL_LIMIT=50`、`ICD_WORKER_CONCURRENCY` 透传；`DEGRADATION_MAX_INFLIGHT` / `DEGRADATION_DRAIN_WORKERS` 默认值由 6 调整为 8（避免 6 个在飞名额把 2 路 case 并行钉死在 6，且为 drain 留出余量）。按 20 个 Worker 子进程计算，每模型并发峰值 40 ≤ 服务端声明的 50。`backend/.env.example` 同步补充说明。
+### Fixed
+
+- **Qwen / MiniMax 关闭思考在内网自建模型服务上不生效**：此前关闭时只发送顶层 `enable_thinking: false`，该字段仅 DashScope 等云兼容接口识别；内网 `dtagtcore.jz.ai` 上的 `qwen35-397b-int8` 等自建 OpenAI 兼容服务（vLLM / SGLang）只从 `chat_template_kwargs` 读取思考开关，顶层字段被静默忽略，设置页关闭后模型仍按开启思考运行。现反向 `QwenClient` / `MiniMaxClient` 与正向 3 个共享 helper（覆盖 5 个请求构造点）在关闭时同时发送顶层 `enable_thinking: false` 与 `chat_template_kwargs: {"enable_thinking": false}`，云接口与自建服务各取所需；开启 / 未知 provider / mock 的请求体不变。DeepSeek 字段未改动；真实内网网关的 reasoning token 变化待部署后探针复核。
+
+## [Unreleased] - 2026-11-13
+
+### Added
+
+- **审计管理员角色与审计中心（ADR-010）**：账号角色由布尔管理员扩展为三值 `role`（`user` 业务用户 / `admin` 系统管理员 / `auditor` 审计管理员），`is_superuser` 保留兼容并由角色派生，历史账号启动时自动回填。职责分离：系统管理员不可进入审计中心（前后端 403），审计管理员只能使用审计中心（除登录 / 登出 / `/auth/me` / 健康检查外，业务接口一律 403）。新增 `backend/app/audit/`：`catalog.py` 中文词表（模块 / 动作 / 动作类型 / 角色 / 结果 / 任务类型 / profile / 模型）与 User-Agent 解析、`models.py`（MongoDB `audit_logs` 集合，6 个索引，永久保留）、`writer.py`（有界队列 20000 + 批量写入 100 条 / 0.5s，fail-open 不阻塞业务）、`service.py`（事件构造、查询、概览、词表）、`system.py`（容器资源 / 任务进程 / 队列 / 依赖健康 / 趋势）、`router.py`。新增接口 `GET /api/v4/audit/logs`、`/audit/logs/{id}`、`/audit/meta`、`/audit/overview`、`/audit/system`、`/audit/system/history`，仅审计管理员可访问。日志记录时间、IP、客户端、操作人 / 角色、模块、动作、操作类型、内容摘要、结果、对象、详情、错误与耗时，代码值同时保存中文标签；支持时间范围、类别、模块、动作、结果、操作人、角色、IP、中文关键词查询与服务端分页。登录成功 / 失败（账号不存在与密码错误统一返回 400 `LOGIN_BAD_CREDENTIALS`，密码正确但账号被禁用返回 400 `LOGIN_USER_NOT_ACTIVE`；具体原因只记服务端）、登出、账号创建 / 修改、任务创建 / 取消 / 终止 / 放弃 / 续跑、下载、设置与 HLR 样式变更均写审计。前端新增 `/audit` 页面（概览 / 登录日志 / 操作日志 / 系统运行四个标签页，明细抽屉、组合筛选、5s 轮询在页面隐藏时暂停），图表用纯 SVG / CSS 实现，未引入图表库。
+- **系统运行监控与 Redis 指标采集**：新增 `backend/app/execution/metrics.py`。API 进程每 5s 采样自身 cgroup 内存（v1/v2，扣除 `inactive_file`）与 CPU（按 quota / 宿主核数归一）写 `icd:metrics:api`（TTL 30s）；Celery Worker 后台线程每 5s 上报 `icd:metrics:worker:{hostname}`（TTL 20s）；采样点写入 `icd:metrics:history`（720 点 / 1 小时 TTL）形成趋势；Worker 认领任务后上报子进程 PID，审计接口按 `psutil` 读取任务 RSS / CPU 并按用户聚合。告警阈值：内存 75% / 90%、CPU 85% / 95%、磁盘 80% / 90%、Worker 心跳 15s、Redis / Mongo 不可用为严重；任务级指标只展示不设阈值。不挂载 `docker.sock`、不做宿主机级监控。
+- **其他支撑材料（任务附件，只存储、不参与分析）**：反向正确性分析上传页新增「其他支撑材料」多文件上传框（如 DD 表），任意文件类型，沿用单文件 50MB / 单请求 200MB 限制。附件保存到任务目录 `input/attachment/` 独立子目录（落盘重名自动追加序号，不覆盖），**不传给管线、不进入 `input_files`**；每个附件的 `{path, name, size}` 写入 manifest `params.attachment_files`，续跑重写 manifest 时保留。历史结果页对管理员新增「上传文件」按钮 + 下拉下载入口（`GET /api/v4/jobs/{job_id}/attachments/{index}`，按清单下标定位、限定在任务目录内）；普通用户即使为任务所有者，列表中的 `attachments` 也恒为空数组（文件名不下发），下载接口返回 403。所有登录用户均可上传附件。
+- **登录状态过期提示**：会话失效后回到登录页时明确提示“登录状态已失效，请重新登录”，覆盖两类场景：页面内请求因会话失效（8 小时过期、管理员重置密码 / 禁用等）返回 401；刷新页面后发现 Cookie 已失效。首次访问、主动退出不提示；网络 / 服务异常不误报为登录失效。实现仅在前端使用按标签页的 `sessionStorage` 标记，不改后端与接口。
+- **禁用账号的登录提示可区分**：`POST /api/v4/auth/login` 改为自定义登录路由。用户名不存在或密码错误仍返回 400 `LOGIN_BAD_CREDENTIALS`；密码正确但账号被禁用时返回 400 `LOGIN_USER_NOT_ACTIVE`，前端提示“账号已被禁用，请联系管理员”，不再与密码错误混用同一文案。响应状态码与 Cookie 下发方式不变。
+
+### Changed
+
+- **登录路由改为自定义实现（审计 + 禁用提示）**：`/auth/login` 与 `/auth/logout` 不再直接挂载 fastapi-users 自带路由，改为 `OAuth2PasswordRequestForm` 自定义处理，登录成功与失败均写审计；账号不存在 / 密码错误统一返回 400 `LOGIN_BAD_CREDENTIALS`，密码正确但账号被禁用返回 400 `LOGIN_USER_NOT_ACTIVE`，具体失败原因只写服务端，账号不存在时也做一次密码哈希以抵消响应时间差。
+- **管理接口兼容字段**：创建 / 更新账号接受 `role`，旧字段 `is_admin` / `is_superuser` 继续兼容（冲突 422）；仍禁止禁用或降级最后一个活跃管理员（409）。
+- **业务路由准入**：`api/v4/router.py` 对 coverage、completeness、jobs、outputs、history、settings、hlr_schemas 统一挂 `require_business_access`，审计管理员访问业务接口统一 403。
+- **API 响应新增字段**：`/auth/me` 与用户管理响应增加 `role` / `role_label` / `is_auditor`；旧字段保留不变。
+- **新增依赖**：`psutil>=6.1,<8`（审计中心系统运行页的容器 / 任务进程 RSS 与 CPU 采集）；需重建后端镜像。
+- **审计中心页面重做为平台控制台风格（仅前端展示）**：沿用蓝色页头、白底面板与常规企业表格，概览为四张指标卡（失败卡可下钻）+ 事件趋势堆叠柱状图 + 事件构成 + 最近记录 + 高频模块 / 操作角色；日志页为筛选卡 + 按天分组的表格 + 胶囊结果标签；详情为右侧抽屉；系统运行保留健康结论、资源刻度、读数、趋势图与进程 / Worker 名录。图表重写：Y 轴刻度只取 1 / 2 / 2.5 / 5 的整数倍，计数类强制整数刻度，百分比轴最小 1% 步长且全零数据也能给出 0–5 的完整刻度，折线图 5 等分使低占比读数不再挤在底部，事件趋势按数据量聚合为每小时 / 6 小时 / 天，横轴刻度严格等距、随宽度收缩并居中对准刻度线。窄屏下页头单行、指标两列、最近记录隐藏类别列并省略长事件，宽表在自身容器内横向滚动。接口、权限、审计记录字段与数据口径不变。
+- **重置密码 / 禁用立即吊销会话（ADR-009）**：`users` 文档新增内部字段 `token_version`，登录 JWT 携带 `ver`；管理员重置密码或把账号从启用改为禁用时原子递增版本号，该账号所有已签发 Cookie 在下一次请求立即 401。重新启用不会恢复旧会话，必须重新登录；设置 / 取消管理员不影响会话。旧 Token 无 `ver` 时按 0 处理，升级部署不会踢掉现有会话。属于行为变化：重置 / 禁用后，被影响账号的所有已登录页面会回到登录页。
+- **已完成反向任务自动清理中间产物**：`backend/app/api/v4/runner.py` 在反向任务完成状态落盘后，删除 `output/eoicd_requirements.json`（单任务实测可达 169MB，是 `backend/output/v4` 磁盘膨胀的主要来源）、`output/eoicd_side_pairs.json`、`output/llm_cache.jsonl`。三者只在续跑时被读取，而 `completed` 任务不可续跑；失败 / 中断 / 被终止的任务原样保留。清理为 best-effort，失败不影响任务完成、结果页、历史列表与报告生成。需要保留这些文件时（如本地 e2e 反读）设置 `ICD_KEEP_JOB_ARTIFACTS=1`。仅作用于反向管线；正向管线、已有历史任务存量清理不在本次范围。
+
+### Fixed
+
+- **路由函数无法直接调用**：业务路由与认证路由中新增的 `request: Request` 参数改为末位可选参数（`request: Request = None`），恢复既有 pytest 直接调用路由函数的兼容性；FastAPI 运行时仍正常注入 `Request`。
+
+## [Unreleased] - 2026-11-12
+
+### Added
+
+- **任务执行层升级为 Celery + Redis，支撑 20 账号并发与 24 小时+ 长任务**：此前任务由 API 进程内的 `job_scheduler.py` 线程池执行（默认 2 线程），状态只存内存，进程重启任务即丢。本次新增 `backend/app/execution/`：`config.py`（`JOB_EXECUTOR` 模式解析）、`celery_app.py`（Celery 应用，无 result backend，`acks_late`、`worker_prefetch_multiplier=1`、`worker_max_tasks_per_child=1`、30 天 visibility timeout、队列 `icd.reverse`）、`dispatcher.py`（投递 / revoke）、`tasks.py`（Worker 侧认领、心跳、执行反向管线）、`control.py`（Redis 控制面：每任务 hash `icd:job:{id}:ctl` + 活跃 zset，Lua 原子占用 / 心跳 / 取消 / 强制 / 放弃 / 释放）、`reaper.py`（每 60 秒巡检心跳超过 300 秒的任务）。API 变为生产者：上传落盘 → 写 `job.json`（`pending`）→ 投递 Redis → 返回；Worker prefork 默认 **20** 并发（`ICD_WORKER_CONCURRENCY`），一子进程一任务。`job.json` 为唯一权威状态，API 每次查询回读并叠加控制面快照；API 重启不丢排队任务，Worker 崩溃由巡检标为 `interrupted` 并可续跑。取消 / 强制终止 / 放弃在跨进程下按「控制意图 + Worker 检查点 / revoke」执行。**只接入反向管线**：Celery 模式下正向创建与续跑返回 503（入口保留），inline 模式行为不变（pytest / 回滚路径）。新增依赖 `celery[redis]>=5.4,<6` 与 `redis>=6.1,<7`（kombu 5.7 要求 redis-py ≥ 6.1）。该改动需**重建后端镜像**，并把部署形态升为 redis / backend / worker / mongo 四服务（见 `部署说明.md`）。
+- **跨进程任务日志与状态同步**：Worker 写 `job.log`，API 的 `/jobs/{id}/logs` 按字节偏移增量同步（只消费完整行，二进制追加避免 CRLF 字节错位），24 小时+ 任务不会把整份日志反复读入内存；manifest 新增 `run_token` / `result` / token 字段回读，补全跨进程结果与 token 展示。
+- **上传并发加固**：上传按 1MB 分块流式写 `.part` 临时文件、完成后 `os.replace` 原子改名；单文件 50MB、单请求 200MB 预算，超限 413；HLR 表格自动识别等 CPU 型探测移入线程池，不阻塞事件循环。
+- **用户登录与账号隔离（阶段 A，ADR-007）**：新增 `backend/app/auth/`（fastapi-users 13.0.0 + Beanie/Motor）与 `/api/v4/auth/login`、`/auth/logout`、`/auth/me`、`/admin/users*` 接口。账号为“用户名 + 密码”（用户名统一小写），管理员可创建账号、重置密码、禁用 / 启用、设置 / 取消管理员，不开放自注册，不提供账号删除，且禁止禁用或降级最后一个活跃管理员。登录态使用 HttpOnly Cookie（JWT，`SameSite=Lax`、`Path=/`、默认 8 小时，`Secure` 由 `AUTH_COOKIE_SECURE` 控制）。普通用户只能访问、下载、继续、终止、放弃自己的任务与结果（历史删除仅管理员）；管理员可访问全部任务与历史；升级前的旧任务与 CLI 任务无归属，只对管理员可见。前端新增登录页、登录守卫（`RequireAuth` / `RequireAdmin`）、管理员用户管理页，非管理员隐藏模型设置、用户管理、历史删除与 HLR 样式写入入口。
+- **MongoDB 账号库与离线交付**：`docker-compose.yml` / `docker-compose.server.yml` 新增独立 `mongo` 服务（`mongo:7.0.14`，命名卷 `mongo_data`，healthcheck，后端 `depends_on: service_healthy`）；服务器编排不映射 Mongo 宿主端口、设 `pull_policy: never` 与 `MONGO_MEM_LIMIT`（默认 1g）。`scripts/build-image.sh` 交付包新增 `mongo-image.tar.gz` 及 sha256，`BUILD_INFO` 增加 `mongo_image` / `mongo_archive` / `mongo_sha256` / `mongo_arch`；`backend/.env.example` 新增 `MONGO_URL` / `MONGO_DB` / `AUTH_JWT_SECRET` / `AUTH_TOKEN_TTL_SECONDS` / `AUTH_COOKIE_NAME` / `AUTH_COOKIE_SECURE` / `ICD_ADMIN_USERNAME` / `ICD_ADMIN_PASSWORD` / `ICD_DOCS_ENABLED` / `MONGO_MEM_LIMIT`。MongoDB 只存账号，不存任务与产物。
+- **统一访问校验与静态兜底加固**：所有按 `job_id` 访问的任务级接口经 `app/auth/access.py` 的 `require_job_access()` / `ensure_owner()` 按 `owner_id` 校验（`owner_username` 仅展示）；任务 / 历史列表按 `owner_id` 过滤；越权与任务不存在统一 404，未登录 401，普通用户访问管理员接口 403，Mongo 运行中失联返回 503。SPA 静态兜底改为 `unquote` + 拒绝 `..` + `resolve/relative_to` 限定静态目录，未匹配 `/api/*` 返回 JSON 404；`ICD_DOCS_ENABLED=0` 时关闭 `/docs` / `/redoc` / `/openapi.json`（服务器编排默认关闭）。
+
+### Changed
+
+- **Docker Compose 部署形态改为四服务**：新增 `redis`（AOF、`maxmemory-policy noeviction`、healthcheck、独立数据卷 `icd-redis-data`）与 `worker`（同一后端镜像，Celery `-c ${ICD_WORKER_CONCURRENCY:-20} -Ofair`）服务，并与登录功能新增的 `mongo`（账号库）并存；`backend` 设置 `JOB_EXECUTOR=celery`、`CELERY_BROKER_URL=redis://redis:6379/0`、`FORWARD_PIPELINE_ENABLED=0`、`MONGO_URL=mongodb://mongo:27017/icd`。`docker-compose.server.yml` 新增 Redis / Worker / Mongo 内存上限变量（`ICD_REDIS_MEM_LIMIT` / `ICD_WORKER_MEM_LIMIT` / `ICD_WORKER_MEMSWAP_LIMIT` / `MONGO_MEM_LIMIT`）与 Worker `stop_grace_period: 30s`。交付包需额外离线提供 `redis:7-alpine` 与 `mongo:7.0.14` 镜像；`scripts/build-image.sh` 已同步导出三个归档（后端 / Redis / Mongo）并写入 `BUILD_INFO`。
+- **部署说明改为四服务部署**：§1 部署形态、§2 内存/CPU 建议、§3 交付物、§4 目录、§5.2 镜像导入、§5.4 内存与 Worker 并发分配公式（API 20%、Redis 512MB、Mongo 1GB、其余给 Worker，并发按每路 ≥1GB 自动调小）、§5.5 启动、§5.6 验收（Redis PING / Worker concurrency / 四容器内存上限）、§6 命令速查、§7 运维、§8 更新、§9 常见问题、§10 注意事项同步更新。
+- **API 文档补充 Celery 模式语义**：新增 `api.md` 第 18 节，说明执行模型、跨进程状态/日志同步、取消 / 强制终止 / 放弃 / 续跑的 409/503 语义、故障恢复与正向 503；第 5、13 节的启动扫描与队列描述按执行模式区分。接口路径与请求/响应字段不变。
+- **权限变化**：`GET/PUT /api/v4/settings`、`POST /api/v4/history/delete`、HLR 表格样式新建 / 更新 / 删除改为仅管理员；HLR 样式列表 / 扫描 / 试解析对登录用户开放。`GET /jobs`、`GET /history`、任务状态 / 结果 / 日志 / 日志下载 / 产物下载 / 匹配中间产物查看 / 继续 / 放弃 / 终止均按归属过滤；`V4JobListItem` 与 `V4HistoryItem` 新增 `owner_username`（仅展示）。`GET /api/v4/health` 新增 `"database": "ok"`，Mongo 不可用时返回 503。未登录调用受保护接口由原先可用变为 401，属于预期行为变化。
+- **交付形态**：Windows 桌面打包（PyInstaller）本阶段暂停，只保证内网服务器 Docker 部署；任务与分析产物入库（阶段 B）不在本期范围。服务器内存预算需为 Mongo 预留（默认上限 1 GB），物理内存 < 8 GB 需按 `部署说明.md` 重新评估，1–2 GB 机器不满足本方案要求。该改动需**重建后端镜像 / 覆盖前端产物 / 重新导出交付包**才生效。
+
+### Fixed
+
+- **Celery Worker 无法启动（`kombu.exceptions.VersionMismatch`）**：kombu 5.7 的 Redis transport 要求 redis-py ≥ 6.1，原依赖 `redis>=5.0,<6` 会安装 5.3.1，Worker 启动即报 `Redis transport requires redis-py versions 6.1.0 or later`。已改为 `redis>=6.1,<7`。该问题在 2026-11-12 本地 Docker 实测定位。
+
+## [Unreleased] - 2026-11-10
+
+### Changed
+
+- **正向管线升级并原样集成「发送工具集成版 V5」（内存 / 磁盘占用优化，接口与产物不变）**：`backend/forward/` 代码树整体同步到 V5（同步 82 个受控文件，相对当前 HEAD 为 15 个内容修改、3 个新增、0 个删除；新增 `common/jsonstream.py`、`tests/test_io_reduction.py`、`tests/test_memory_reduction.py`；工程专用的 `mock_llm_server.py` / `multi_judge_config.mock.json` 保留；`input/`、`output/`、`runs/`、`__pycache__`、`EoICD侧数据处理/data/`、`identity_match/src/cache/`、`单judge结果汇总/outputs/` 不参与同步）。V5 的变化集中在资源占用：属性比对大报告改用 `common/jsonstream.py` 流式解析（不再整文件载入）；阶段1 共享产物由 `--eoicd-processed-dir` 直接引用，不再逐 judge 复制；`retained_*`、`attr_not_mentioned_*`、`attr_clustered_*` 等中间态默认不落盘（`config.output` 的 `save_retained_intermediate` / `keep_not_mentioned_intermediate` / `keep_clustered_intermediate` 可显式保留）；judge 子进程增加 `--no-report-archive`，不再归档 `report_*.json`。工程集成层契约（`[tokens] delta=N` 增量标记、三类 sidecar、`--base-tokens`、Word 报告总 Token 行、`--ai-key` 日志脱敏、`使用说明.md` §6.1）在上游删除后由工程侧重新落回（13 处代码/配置补丁 + 1 处文档补丁）。上传字段、结果口径与两份交付物名称不变，**反向管线零改动**。该改动需**重建后端镜像**才生效。
+- **模型设置：三家 LLM 的思考模式改为前端可开关（反向 + 正向）**：前端「模型设置」页在三个模型名下方各新增一个「思考模式」开关，默认开启；保存后与模型名一起写入 `OUTPUT_DIR/settings.json`（`deepseek_thinking` / `minimax_thinking` / `qwen_thinking`）并立即写入 `DEEPSEEK_THINKING` / `MINIMAX_THINKING` / `QWEN_THINKING`，无需重启。协议按 provider 区分：DeepSeek 开启时保持 `thinking: enabled` + `reasoning_effort: low`，关闭时只发 `thinking: disabled` 且不发 `reasoning_effort`；Qwen 开启时保持历史请求体（不发送 `enable_thinking`），关闭时发 `enable_thinking: false`；MiniMax 按 Qwen 兼容协议发送 `enable_thinking: false`，是否生效取决于 `MINIMAX_BASE_URL` 指向的接口：指向 Qwen 兼容接口时生效，旧版 MiniMax OpenAI 兼容接口可能忽略该参数；槽位仍按 minimax 记账与出报告。缓存 key 在关闭时追加 provider 级 `_thinking=disabled` 变体，开启路径沿用历史 key。旧 `settings.json` 缺开关字段时回落环境变量 / 默认开启；`PUT` 省略开关字段时保留当前值。**正向管线（完整性分析）同日接入同一开关**：正向没有统一 LLM 客户端，`forward/config_builder` 为每个真实 judge / 仲裁器写入 `provider`，`multi_judge_runner` 以 `AI_PROVIDER` 传入 judge 子进程；HLR 聚类 AI 映射、名称判定、术语翻译、属性比对（含冲突判定）、Step5 / 5.5 仲裁共 5 个请求构造点在**关闭时**追加对应 provider 字段（DeepSeek `thinking: disabled`，Qwen / MiniMax `enable_thinking: false`），开启 / 未知 provider / mock 时请求体与历史一致。正向该改动需**重建后端镜像**才生效；无新增第三方依赖与端口。
+
+## [Unreleased] - 2026-11-09
+
+### Added
+
+- **自定义 HLR 表格样式：扫描 Word 表格、编辑行标签映射、试解析并保存样式，适配不同控制器 / 文档的需求表写法**：不同控制器与文档的 SWHLR Word 需求表在行标签（如「需求编号 / 需求正文 / 基本原理」）与需求表位置上写法不一，此前只能修改 controller profile 的 YAML 并重新部署来适配。现在新增一套「HLR 表格样式」能力：新增 `GET/POST /api/v4/hlr-schemas` 与 `PUT/DELETE /api/v4/hlr-schemas/{schema_id}` 管理自定义样式（服务端持久化在 `OUTPUT_DIR/hlr_schemas.json`、全局共享，名称忽略大小写唯一，内置模板只读）；`POST /api/v4/hlr-schemas/scan` 扫描上传 .docx 的表格结构（表序号、行列数、疑似需求表、行标签与值预览）；`POST /api/v4/hlr-schemas/preview` 用指定样式试解析并预览前 5 条需求与告警——扫描与试解析均在本地完成，**不调用 LLM**。内置 4 个只读模板（`builtin_ams` / `builtin_fgmc` / `builtin_hscu` / `builtin_rpdu`）由现有 controller profile 派生，可直接作为编辑起点；RPDU 使用内置解析路径，仅列出、不适用于自定义样式。`POST /api/v4/coverage-analysis` 新增可选表单字段 `hlr_schema`，支持完整样式配置、`{"template_id": ...}`、`{"schema_id": ...}` 三种形式：仅支持 `.docx`，使用时必须显式选择系统类型，内置模板须与所选控制器一致；样式快照写入任务目录与 manifest，续跑与历史结果不依赖样式是否仍存在。**不传 `hlr_schema` 时行为与改动前一致**；样式只影响 HLR 解析（行标签映射与需求表识别），匹配、追溯、标注 hook 与后续判定流程不变。前端上传页新增样式编辑器（扫描、标签映射、试解析、保存 / 修改 / 删除）。新增「其他系统（通用）」系统类型 `generic`：没有内置解析规则，必须配合自定义样式使用，不支持追溯预筛，且不参与自动识别（需显式选择）；样式的「是否为需求」列改为可选映射，映射后才启用非需求过滤（未映射时即使 FGMC 系统类型也不过滤）。该改动需**重建后端镜像 / 覆盖前端产物**才生效；无新增第三方依赖、无新增环境变量与端口。
+
+### Fixed
+
+- **反向匹配：内部通道识别补充“两通道 + 收到”的源选择写法（HLR_5113）**：AMS 内部通道前置判断（R_norm）此前要求同一子句至少 3 个不同通道词，且数据路径动词只有 `接收/发送/解析/写入`；`1103测试1.docx` 的 `FSF21000101_HLR_5113` 使用“从对侧通道和对邻通道收到的 LABEL37 有效标志…进行源选择”写法，同句只有 2 个通道词且动词为“收到”，因此未被识别，按 `A429显式` 带 1 个错误候选 Block（`L37/BAS_BLEED_PRESSURE_REF_psig`）以 `待确定` 进入 AI 裁判。现将 AMS `internal_channel_min_terms` 由 3 调整为 2，并在 `internal_channel_data_path_pattern` 增加“收到”；规则仍保持**逐子句**判定，不按整条需求统计通道词。**验证**：HLR_5113 由 `待确定/1 Block` 变为 `无匹配/0 Block/[内部接口]`，`1103测试1.docx` 其余 4 条需求与 HLR_4443、HLR_2939、HLR_915 等回归样本逐条不变；历史 200 个 AMS job / 137 条去重需求中，新规则命中集合与旧规则完全一致（6 条），新增命中 0 条，5 条非内部通道需求（HLR_2939/680/4443/14466/14470）均未被误判。**边界**：仅 AMS 启用；仍只做逐子句判定，HLR_4443 这类“通道词分散在不同表格行”的外部需求不受影响；需重建后端镜像才生效。
+
+## [Unreleased] - 2026-10-29
+
+### Added
+
+- **正向管线升级并原样集成「发送工具集成版 V4.1」**：`backend/forward/` 代码树整体同步到 V4.1（上游 80 个文件全部到位；相对仓库 HEAD 内容变化 26 个（含集成层补丁）、新增 7 个；工程专用的 `mock_llm_server.py` 保留；运行时目录 `input/`、`output/`、`runs/`、`__pycache__`、`identity_match/src/cache/`、`单judge结果汇总/outputs/` 不参与同步）。V4.1 的业务变化包括：**HLR 需求文件新增 .xlsx 支持**（`cluster_hlr.parse_xlsx` 按表头定位字段、支持双段布局）；中文名称信号在身份匹配前做**术语翻译预扫**（`name_translator.py`，按名去重 + 磁盘缓存，API 失败回退原名）；新增 `null_identity_gate_all`、`per_signal_cap_*` 等召回门控配置；新增 `attr_value_normalizer.py` 属性值归一化与 `rejection_utils.py` 拒答识别；聚合/报告新增 **judge 有效性**（正常完成 / 超时 / 被硬上限 watchdog 终止）与**复核失败记账**（`review_failures` / `review_applied_stages`，区分「获得第二裁决」与「复核调用失败」）；judge 增加硬上限 watchdog 与 `killed_by_watchdog` 标记；单 judge 阶段超时可由 `INTEGRATION_STEP_TIMEOUT` 控制；EoICD 侧处理改为**纯输入驱动**（`resolve_active_sides` / `--sides`：用户给了哪一侧输入就处理哪一侧，不再按 `projects.py` 的 sides 硬开关），并补齐 fgmc subscriber 侧；`save_intermediate` 默认关闭。工程适配层同步更新：进度标记正则确认兼容 V4.1（`> [阶段1 共享]` / `> judge[n]` / `> [复核路由]` / `> 多 judge 聚合完成` / `[汇总] 已写出` / `[tokens] delta=`）；token 统计契约（增量标记、identity/attribute/AI 映射 sidecar、`--base-tokens`、summary `token_usage`、Word 总用量行）在上游 V4.1 删除后由工程侧**重新落回源树**并在 `使用说明.md` §6.1 保留说明；`run_integration.py` 的 `--ai-key` 日志脱敏在 V4.1 移除后重新加回；`mock_llm_server.py` 新增术语翻译请求分支（`术语翻译助手` + `ABBR:`），避免 mock 模式把翻译请求当通用 JSON 缓存。适配层还对每任务代码树副本跳过 `identity_match/src/cache` 与 `单judge结果汇总/outputs` 运行时缓存。**反向管线未改动**。该改动需**重建后端镜像 / 覆盖前端产物**才生效。
+- **正向接口与前端支持 .xlsx HLR 需求文件**：`POST /api/v4/completeness-analysis` 的 `hlr_word_file` 校验从 `.docx` 放宽为 `.docx / .xlsx`（字段名不变）；前端上传区文案改为「HLR 需求文件（Word/Excel）」、`accept` 增加 `.xlsx`、未上传提示同步更新；完整性分析「系统类型」下拉的 EPS 选项文案改为「配电系统（EPS）」（`value="eps"` 不变）。
+
+### Changed
+
+- **云服务器交付包：对外访问端口改为 8182，未执行 §5.4 时默认容器内存上限改为 10 GB**：`docker-compose.server.yml` 的端口映射由 `8000:8000` 改为 `8182:8000`（容器内 uvicorn 仍监听 8000，前端同源相对路径无需改动）；`mem_limit` / `memswap_limit` 的兜底值由 `640m` 改为 `10g`，仅在未写根目录 `.env`（即跳过 `部署说明.md` §5.4）时生效；执行 §5.4 时仍按宿主实际内存重算并覆盖。`部署说明.md` 同步更新端口、内存说明与验收命令。该改动随下一交付包生效；服务器防火墙/安全组需放行 **8182/tcp**（原 8000 可关闭）。
+
+### Fixed
+
+- **反向匹配：Label 存在但候选被硬门控全部剔除时按无匹配处理，不再以 0 证据进入 AI 裁判**：`match_reverse` 的 A429显式兜底分支在 Path1 无候选时，会重评分全部 Label 块并执行硬门控；旧逻辑仅按“Label 是否存在于 EoICD”决定 `match_type`，候选被硬门控全部剔除后仍输出 `待确定`，`build_reverse_cases` 随即把 0 个 Block 的 case 送裁判（job `8569002a` 的 `FSF21000101_HLR_2939`：EoICD 仅有 `L20/AFT_CED_U1`，方向为接收、`signal_name=0`，与 HLR 发送方向冲突被门控剔除，仍进入裁判）。现改为以“硬门控后是否仍有候选”为准：`match_type = "待确定" if scored else "无匹配"`。**验证**：HEAD 与工作区代码在同一输入上差分（6 个历史 job 全量 HLR），仅 20 条零 Block `待确定` 变为 `无匹配`，全部 `matched_profile_keys` 逐条一致，`hlr_已匹配` 与 `eoicd_blocks_matched/unmatched` 不变；当前 job 仅 HLR_2939 变化（其余 7 条逐字段不变）；四 profile 回归（AMS 23 / HSCU 10 / FGMC 7 / RPDU 11 条）匹配类型 0 变化；`1029测试1.docx` mock 全流程 8 条 HLR、裁判 case 5 条，HLR_2939 进入无匹配，3 份单模型/共识 Word 正常生成。**边界**：仅 A429显式兜底分支；仍有 Block 的 `待确定`（历史 509 条）不受影响；`reverse_report.json` 与任务日志中的“未进入AI裁判”汇总句仍按原逻辑统计 `待确定`，但不渲染进任何 Word，经确认暂不修改。该改动需**重建后端镜像**才生效。
+- **反向匹配：环控（AMS）内部通道需求按 Label 号巧合匹配，被裁判误报不一致**：`邻通道、对侧通道、对邻通道A429接收数据` 描述的是两型控制器之间的内部数据路径，不体现为 EoICD Pub/Sub 接口；旧流程仅按 Label 号命中 Block，信号名/位定义无法对应，裁判据此判 inconsistent/needs_review（job `0a724eaa` 中 HLR_915/916/923/926 共 4 条，3 条待确定 + 1 条误判已匹配）。本次在匹配层增加 AMS 专属前置判断（R_norm3）：新增 `matching/internal_channel.py`，同一子句（按 `。；;\n` 切分）内至少出现 3 个不同通道词（`邻通道`/`对侧通道`/`对邻通道`，先展开 `邻/对侧/对邻通道` 等共用后缀简写，分隔符支持 `、，和及与或以及或者`）且出现数据路径动词（`接收/发送/解析/写入`，可带 `A429`）即命中；命中后直接输出 `match_type=无匹配`、`match_evidence.internal_channel=true`、summary `[内部接口] 内部通道数据（labels: …），不在 EoICD Pub/Sub 范围，按无匹配处理`，不进入 Block 评分、不占用 `matched_block_keys`，并跳过 trace 模式的全量 EoICD 兜底重试。规则由 profile `matcher` 配置驱动：`MatcherEnhancementConfig` 新增 5 个字段（默认关闭/空），仅 AMS `config.yaml` 启用；`internal_channel_exclude_pattern` 预留告警语境排除，AMS 当前留空（不排除）。`match_reverse` 与 `_merge_reverse_match_outputs` 的 `stats` 增加 `hlr_内部接口` 子计数。**验证**：job `0a724eaa` 匹配层复跑，4 条内部需求全部 `无匹配` + `internal_channel=true`，其余 4 条 `match_type`/`matched_profile_keys`/`summary` 逐字段不变；`hlr_已匹配/待确定/无匹配` 4/4/0 → 3/1/4，`eoicd_blocks_matched/unmatched` 22/1606 → 10/1618；39 条环控文档 21 条内部全部命中、18 条外部 0 误报；57 个历史 AMS job 去重 111 条需求，新旧规则命中集合一致（5 条）；mock 全流程 4 份 Word 均显示 `[内部接口]`。**边界**：仅 AMS 启用；两通道/单通道不命中；告警语境暂不排除；HLR 级整条判定（混合范围需求也会整条无匹配）。该改动需**重建后端镜像**才生效。
+- **反向输入解析：HLR Word 文档第一张表是需求表时被静默跳过**：`HLRWordParser` 的需求表扫描起点按 `glossary_table_index + 1`（未定位术语表时）或 `glossary_idx + 1` 计算，AMS（索引 0）、FGMC（索引 1）等 profile 因此永远不会扫描文档表 0。部分测试文档第一张表就是需求表，该表需求既不出现在 `hlr_requirements.json`，也不产生 parse warning（AMS/FGMC 未开启 `register_skipped`），属于静默丢失。实测 `1029测试1.docx` 丢失 `FSF21000101_HLR_2939`（4→5 条），`环控控制器控制软件待确认需求.docx` 丢失 `FSF21000101_HLR_288`（23→24 条）。修复：在 `after_glossary` 模式下，仅当表 0 已被识别为需求表（列 0 存在 `id` 行头）且同时含 `id` + `content` 两个行头时，将其追加到扫描序列最前；其余前置表、`all_tables` 路径、既有提取门控与术语表解析均不变。**验证**：对 27 份历史反向 docx 做修改前后逐份快照比对，仅上述 2 份各多 1 条需求且排首位，其余 25 份的需求 ID、正文哈希、术语/缩略语数量、告警类型完全一致（含 4 份 HSCU 文档）；`1029测试1.docx` mock 全流程通过（5 条需求、4 份 Word 正常生成）。**边界**：本次只纳入表 0，表 1～扫描起点之间的前置需求表仍保持原行为；该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-28
+
+### Added
+
+- **反向管线：SWHLR 文档缩略语/术语作为前置知识注入裁判与低星复查（匹配层不变）**：此前 `hlr_requirements.json` 虽可能解析出 `glossary`，但标注、匹配、裁判、共识、复查均未消费；同时旧解析只认 `glossary_table_index` 指向的 3 列缩写表，表头改为「术语」、列顺序变化或表序号变化即失效。本次新增 `parsers/glossary_tables.py`：按**表头语义**识别缩略语表（缩写/缩略语/简称/英文缩写/代号/abbreviation/acronym 等别名）与术语表（术语/名词/词汇/用语/term 等别名），列角色（缩写/英文全称/中文全称/定义）按表头文本解析、再按位置兜底，不依赖固定表序号、列数或列顺序；需求表先由 `id` 行头识别并排除，修订记录/文档信息等结构表不按形状误判。仅对**首张需求表之前**的前置表启用形状兜底（左列短词 / 右列长定义），并登记 `glossary_shape_fallback`（仅 `register_skipped` 开启时写盘）。新增 `HLROutput.terms`（术语表）与 `ReverseCase.glossary_hits`；`terms` 为空时不写入 `hlr_requirements.json`，无术语表的文档产物与改动前**逐字节一致**，HSCU 金样通过。新增 `matching/glossary_index.py`：按每条 case 的 SWHLR 正文/基本原理（及匹配 Block 的信号名）检索缩略语/术语，只把命中项写入 `glossary_hits`（拉丁键按 token 边界、中文键按子串，通用词不作为检索键，默认上限 20 条 / 1500 字符）；初判与低星复查 prompt 在 SWHLR 位声明之后追加「文档术语与缩略语（仅本 case 命中项）」，明确其仅用于理解 SWHLR 用词、不是 EoICD 定义、冲突时以 EoICD 为准。未命中 case 的 prompt 与 LLM 缓存 key **逐字节不变**；匹配评分/聚类/匹配结果未改动。实测新样例 `1022测试1.docx`：17 条需求、68 条缩略语、12 条术语、0 解析告警；旧样例 `1019测试1.docx` 仍为 10 条需求 / 2 条缩略语 / 无 `terms` 字段。**边界**：升级前已落盘的 `hlr_requirements.json` 不含 `terms`，续跑不会重新解析，需重跑 Step 1 才有术语注入；该改动需**重建后端镜像**才生效。
+
+### Fixed
+
+- **反向裁判：修正英文范围端点被拆成独立单 bit、以及位偏移只认 `BitOffsetWithinDS` 导致的误判**：SWHLR `bit13至bit28为…` 的端点 `bit28` 此前被 `extract_bit_fields` 追加为独立的 `offset=28,size=1` 断言，裁判 prompt 同时出现“范围 13~28”与“单 bit 28”两条互相矛盾的声明；现英文单 bit 的三个提取器在命中位置紧邻范围分隔符（至/到/~/～/-/—）时跳过，`_BIT_RANGE_RE` 的分隔符同步扩到与范围推导正则一致，逗号后真正独立的断言不受影响。同时，EoICD 对同一信号可同时提供 `BitOffsetWithinMsg`（消息内）与 `BitOffsetWithinDS`（数据集内）两套坐标，旧规则把英文 `bitN` 绑定 DS，三家裁判因此把与 RP `BitOffsetWithinMsg=13` 完全吻合的 HLR 511 判成不一致；现初判/复查规则改为“与任一可用基准吻合即一致，与全部基准都不吻合才判不一致”，不按发送/接收侧预先指定基准，并在 prompt 中按数据列出两套基准的 offset / 位宽 / 来源侧。实测 `1028测试.docx`：HLR 511 由三家一致 inconsistent 转为全部 covered（5★ full），真实位号对调的 HLR 288 仍保持三家一致 inconsistent。匹配/聚类/评分/Block 组成未改动；提示词变更使旧裁判缓存失效。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-26
+
+### Added
+
+- **反向裁判可见 DP / RP 分侧原始定义（Block 名称、聚类方法、匹配过程与匹配结果全部不变）**：P2.4 合并以同行 DP 值覆盖 RP 条目（RP 仅保留 `Label` / `SDIExpected`），裁判只能看到合并后的 `merged_attributes`，无法判断某个名称 / offset / size 究竟来自发布侧（DP）还是接收侧（RP）——两侧写法不同（如 DP 用 `BitOffsetWithinDS`、RP 用 `BitOffsetWithinMsg`）时容易被判成不一致或漏判。本次在解析器 P2.4 覆盖**之前**按 Subscriber 行快照两侧叶子属性，存入 `EoICDOutput.side_pairs`（`Field(exclude=True)`，主 `eoicd_requirements.json` 逐字节不变），仅保留裁判可见的 `REVERSE_KEY_ATTRS` 白名单属性、沿用统一的 `值 单位` 格式；`build_blocks` 新增可选 `side_pairs` 参数聚合成 `ICDBlock.side_views`（**只挂数据**：分组键、遍历顺序、`block_key`、`attributes` 与匹配结果均未改动，无快照时为空列表），同侧属性集完全相同的多条记录合并名称展示（通道型数据不会刷出一长串重复视图）。初判与复查提示词同步渲染「分侧原始定义（DP=发布侧，RP=接收侧）」，并对两侧不一致的情形提示在分析中说明。**续跑一致性**：`side_pairs` 是内存字段，续跑走缓存的 `eoicd_requirements.json` 时会静默丢失，因此 `_parse_eoicd` 在旁边原子写 `eoicd_side_pairs.json` 旁车（空快照会清除旧旁车），续跑时加载，CLI `parse-eoicd` 同样写出。**边界**：仅同行 Publisher + Subscriber 表可建立分侧配对，只有 Subscriber 表时无 DP 侧可展示；旁车只对本次升级后的新任务生成，旧任务续跑 `side_views` 为空；提示词变更使已有裁判缓存键失效，升级后首次运行会重判。实测：HSCU 样例需求与 Block 形状哈希与改前**逐字节一致**（30,748 条 / 1,848 个），751 个 Block 带分侧视图，首跑与续跑结果完全一致；AMS 样例 137,758 条需求、2,160 个 RP 信号快照、1,707 个视图合并了通道名称；新增单测 6 个。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-20
+
+### Fixed
+
+- 修复 **反向匹配把「SDI=0或1」这类行内枚举只取第一个值，导致 SDI 兄弟 Block 被硬门控剔除、裁判误报「EoICD 的 SDI 只有 0」**：`_SDI_RE` 只捕获每个 `SDI` 关键字后的单个数字，`SDI=0或1` / `SDI=2或3` 分别只得 `{'0'}` / `{'2'}`；`_apply_hard_gates` 的 SDI 矛盾门控据此把 SDI=1（EEC1B）/ SDI=3（EEC2B）等合法 Block 直接删除，裁判只看到一个 SDI 变体。新增 `extract_sdi_values()`（`hlr_classifier.py`）解析用 `或`、`、`、`/`、`和`、`及`、`,`、`，` 连接的枚举，`_score_block` 的 SDI 打分与 Gate 2 统一改用该集合；`_SDI_RE` / `extract_sdi()` 保持原样。单 SDI（`SDI=1`）与多段独立 `SDI=1 … SDI=2` 的提取结果与旧实现完全一致——2371 条历史 SWHLR 回归仅 `HLR_512`/`HLR_513` 两条枚举写法发生变化，其余 0 差异；job `e114c550` 复算后 HLR_512 保留 EEC1A+EEC1B、HLR_513 保留 EEC2A+EEC2B，其余 6 条 SWHLR 匹配结果逐条不变。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-19
+
+### Added
+
+- **正向管线升级并原样集成「发送工具集成版 V3」**：`backend/forward/` 代码树同步到 V3（26 个文件更新、3 个上游删除的启动脚本同步删除、新增 `tests/` 自测 6 个；工程专用的 `mock_llm_server.py` 保留）。V3 的业务变化包括：控制台进度标记改为 ASCII（`> [阶段1 共享]` / `> judge[n]` / `> [复核路由]` / `> 多 judge 聚合完成`，替代 V2 的 emoji 标记）；新增每 judge 专属 AI 映射（`--ai-update`，`ai_update_maps` 默认 true；MOCK 配置由适配层显式置 false，保证免密钥可跑）；映射写入原子化 + `generation` 字段 + 单映射失败容错；新增 `parallel_api_keys`（同一 judge 多密钥并发）与 `word_detail_mode`（默认 `exceptions_only`，Word 只列异常项，Excel 仍全量）；工作区白名单校验、Tier1 单位归一化等。工程适配层同步更新：`app/forward/execution.py` 进度正则改为 V3 标记；token 统计新增 AI 映射 sidecar（`<judge_ws>/ai_update_token_usage.json`）并与既有 `[tokens] delta=N` / identity·attribute sidecar / `--base-tokens` 契约合并，父进程对带 `[judge_N name]` 前缀的回显行按 `search` 解析；`run_integration.py` 日志对 `--ai-key` 值脱敏（显示 `***`）；Excel 兜底改为调用 V3 脚本的 `main()`（V3 的 `__main__` 是自测入口）。**反向管线未改动**；终止任务仍按进程树整体 kill（V3 子进程未创建新进程组）。该改动需**重建后端镜像**才生效。
+- **任务 token 用量统计与展示：运行中实时累计、完成页、全部 DOCX 报告与历史列表**：此前任务执行过程中和完成后都看不到模型 token 消耗。本次新增按任务累计的**总 token 用量**：反向在三个 LLM 客户端每次 `resp.json()` 后采集（截断重试的每一次响应都计入，业务调用点零改动）；正向在三个真实调用点（identity / attribute matcher + 仲裁器）采集，经子进程 stdout 增量标记逐层汇总到父任务。任务状态接口、反向/正向结果接口与历史列表展示任务总量；5 份 DOCX 中，反向 3 份单模型报告各展示**该模型自身**的累计用量（同一 provider 的标注、裁判、共识、复查调用均计入该模型），多模型共识报告与正向报告展示任务总量。口径：接口与前端**只展示总量**（不拆输入/输出、不展示调用次数）；报告所需的分 provider 用量独立累计并随 manifest 持久化，不进入 API；**续跑累计**（`relaunch_from_manifest` 不清零，正向经 `--base-tokens` 传入续跑前总量）；**旧任务**（升级前 manifest 无该字段）接口返回 `null`、前端隐藏、DOCX 不写行，不伪装成 0；**MOCK** 任务 0 为有效值并带 MOCK 标签；**CLI** 不绑定任务，报告不写该行。前端：运行中显示「已消耗 Token」pill（状态轮询 10s → 5s），完成页新增 Token 用量卡片，历史项追加 `· Token N`；数值为空时自动隐藏，窄屏有紧凑样式。内部实现：`Job.total_tokens` 线程安全累加 + 5 秒节流落 manifest；正向 `[tokens] delta=N` 增量标记 + 每 stage sidecar + adapter 绝对对账 `base + max(实时增量, 汇总增量)`；反向 Step 6 在生成 4 份 DOCX 前取一次「总量 + 分模型」快照共用。**无新增依赖 / 环境变量 / 端口**，数据写入现有 `job.json`。该改动需**重建后端镜像 / 覆盖前端产物**才生效。
+- **前端新增「模型设置」页：运行时修改 DeepSeek / MiniMax / Qwen 三个模型名，无需重新部署**：服务器部署完成后现场无法编辑 `backend/.env`，此前每次改模型名都必须让服务器人员重建容器。新增 `GET /api/v4/settings`（读取当前生效值、是否自定义、上次保存时间）与 `PUT /api/v4/settings`（三个字段全量提交，校验空/超长/控制字符）。保存时原子写入 `OUTPUT_DIR/settings.json`（Docker 中即挂载的 `./backend/output/settings.json`，容器重建后保留）并立即更新 `os.environ`；反向 `v4/llm/factory.get_llm()` 每次调用、正向 `forward/config_builder` 每个任务开始时读取模型名，因此保存后无需重启。启动时 `main.py` lifespan 回读落盘值（优先于 `.env`），损坏/字段不合法的设置文件只告警并回落部署配置。前端顶部导航新增「模型设置」（`/settings`）：三行厂商卡片 + 等宽输入框 + 保存/撤销 + 页内成功/失败提示，沿用现有视觉语言；默认状态显示「部署默认」，保存后显示「已自定义」与上次保存时间。API key / base_url / `JUDGE_PROVIDERS` 不在本页管理；当前系统无鉴权，能访问页面的用户都可以修改（内网演示原型的已知限制）。新增后端单测 8 个。该改动需**重建后端镜像 / 覆盖前端产物**才生效。
+
+### Fixed
+
+- 修复 **正向 V3 集成后 Excel 兜底报告在「报告生成」步骤失败（`ModuleNotFoundError: No module named 'multi_judge_aggregate'`）**：V3 的 `gen_excel_report.py` 在模块顶层导入同目录的 `multi_judge_aggregate` / `multi_judge_report` / `multi_judge_summary`；正常执行脚本时 Python 会自动把脚本所在目录加入 `sys.path`，但适配层为调用 V3 的 `main()`（V3 的 `__main__` 是自测入口）改用 `python -c` + `runpy.run_path`，此时 `sys.path[0]` 是工程根而非 `multi_judge协同/`，三个兄弟模块不可见。runner 自己生成的 xlsx 虽已写出，兜底调用抛异常仍使任务判失败。修复：`run_excel_report` 在 runpy 前把脚本所在目录插入 `sys.path`，等价于正常脚本执行。本地已复现原错误并验证修复后 import 通过；新增回归用例后 `test_forward_artifacts.py` 10 passed、正向目标套件 67 passed。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-16
+
+### Added
+
+- **历史结果新增「匹配中间产物」（reverse_matches）浏览器内查看**：历史结果页此前只能拿到七类对外产物与运行日志，而反向匹配阶段的中间明细 `output/v4/{job_id}/output/reverse_matches.json`（Step 3 输出：每条 SWHLR 的 `match_type`、命中的 `matched_profile_keys`、匹配证据与全局统计）按 ADR-001 D7 不对任何接口暴露——排查「某条 SWHLR 为什么没匹配上」时只能登服务器看文件，而部署环境下这正是拿不到的东西。新增 `GET /api/v4/jobs/{job_id}/intermediates/reverse-matches`：**只读查看**（`Content-Type: application/json` 且不发 `Content-Disposition`，浏览器新标签页内联渲染、不落盘，需要留档时在页内另存；**响应体即磁盘原文，不重新序列化**，与同事参考文件 diff 时逐字节可比）。`GET /api/v4/history` 列表项新增 `has_reverse_matches` 字段（与 `has_log` 同理、**不属于** `outputs` 七类词汇表：只有反向任务会写该文件，正向任务恒为 `false`），前端历史结果页据此渲染「匹配中间产物」查看链接（新标签页打开、无 `download` 属性）。`job_id` 非法 → 400，文件不存在（正向任务 / Step 3 未跑完 / 目录已被删）→ 404。**ADR-001 D7 边界**：JSON 中间产物默认不暴露，本次按 D7 预留的「新开子路由」方式实施，**只开 `reverse_matches.json` 这一个例外**，其余 6 类中间产物仍不暴露（ADR-001 D7 节与「状态」节已加 2026-10-16 更新注记）。该改动需**重建后端镜像 / 覆盖前端产物**才生效。
+
+### Fixed
+
+- 修复 **反向追溯表文件改名（版本后缀 / 落盘清洗 / 编码降级）后任务直接失败的问题**：追溯表此前纯按 `filename_patterns` 定位（AMS 为精确字面名，FGMC/HSCU/RPDU 为关键词 glob），未命中即抛 `FileNotFoundError`（归 `INPUT_FILE`）→ 任务 FAILED——早前记录的「主名失败 → `trace_dir.glob("*.xlsx")` 排序兜底」在 profile 重构（Issue #63 / #74）后已不存在。现 `_discover_trace_files` 改分层定位：**文件名模式优先（行为不变）；未命中时按内容判型兜底**——表 1 = 任一 sheet 首个非空行同时含 ERD 与 ICD 列头关键词（复用既有 `_TABLE1_*_KEYWORDS`），表 2 = 前 50 行内含 `_HLR_` 高层需求编号（RPDU 桥接表与表 1 文件实测均不命中，不会被误认领，保证三表场景桥接表旁落正确）；命中打 `[trace] Table N located by content …` 日志；均识别不出保持原报错（不引入静默行为）。同名类两处小修：候选池 `.xlsx` 改为大小写不敏感收集（Linux 容器下 `.XLSX` 不再漏掉）；表 2 名称匹配优先避开已被表 1 认领的文件（一个文件名同时命中两套模式时让位另一候选；仅剩单文件时才沿用共享旧行为）。实测：4 个 profile 正常任务的索引摘要（HLR→Block 全量映射摘要 + 计数）与改前**一致（零回归）**；`backend/output/v4/` 现存 12 个降级命名任务目录**全部由失败恢复**，且 AMS / FGMC 的索引计数与同名正常任务完全相同（内容判型选出的文件与按名匹配等价）；新增单测 8 passed，全量回归与留档基线同集（214 = 206 + 8）。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-15
+
+### Fixed
+
+- 修复 **HSCU 目录表「一位数 LABEL号」（去前导零写法，`1` = 八进制 `001`）在严格列模式下被静默丢弃，相关需求得不到别名、无法进入匹配**：目录表解析的 octal 单元格校验 `_looks_like_octal_cell` 带有「≥2 位」位数地板——本意是防**行内扫描兜底**路径把 SDI 单值（`0`/`1`/`2`/`3`）误读成 LABEL号，但地板同时作用在**严格列模式**（列已由表头关键字语义定位，该列按表头定义就是 LABEL号 列）上，合法的一位写法被当噪声、整行静默跳过。用户样例 `HSCU裁剪2.docx` 表 4 新增的 `LBL_PWR_ABV1_HSCU|1|1`、`LBL_PWR_ABV2_HSCU|2|2` 两行因此未进字典，需求 `023588` / `022812` 的 `（亦称：…）` 全部缺失（同表多位行如 `LBL_DIS_01_SYS2|146` 不受影响——与 `023071` 有别名、前述两条没有的差异即源于此）。修复：`_looks_like_octal_cell` 增加 `min_digits` 参数（默认 2，行内扫描兜底路径行为逐字不变；严格列模式传 1），一位值沿用既有 `_format_alias_octal` 零点填充到 3 位（`1` → `L001_…`），与 EoICD 块键口径一致。实测：`023588` 获得 `亦称：L001_PWR_ABV1_HSCU（SDI=1）`、`022812` 同 L 号别名补齐；ams / fgmc / rpdu 及 **HSCU 全篇样例（`HSCU软件高层需求-裁剪.docx`）解析产物逐字节不变**；适配性单测 T1–T18b **19 passed**（新增 T18：严格列一位数入典并注出别名；T18b：行内扫描仍拒一位数的回归守卫；对照模拟修复前行为 T18 失败 / T18b 通过）。该改动需**重建后端镜像**才生效。
+- 修复 **HSCU 模板式需求（正文以 `XXX` 占位、具体信号列在「基本原理」栏）拿不到别名、匹配无路由键**：别名注入此前只扫描 `content`（需求正文），而新增样例需求 `024046` 的正文是 `当 XXX_R1_Valid为TRUE时，…将XXX_R1的值赋给XXX…`，具体信号写在「基本原理」——`其中，XXX为以下信号：ABV2_LOAD_VOLT_AVAIL_RPDU ABV3_LOAD_VOLT_AVAIL_RPDU。`（目录表词典中二者均在：L051/SDI=2、L051/SDI=3）。正文里既无 `LBL_` 引用也无词典内信号名 → `（亦称：…）` 为空，而标注环节与匹配器都只从 content 取路由键（`extract_labels(hlr.content)`，修复前实测 **`[]`**）→ 该需求必然落入「逻辑/非通信」0 候选。现扫描源扩展为 **content + rationale（基本原理）**（同名跨源去重、按出现序注入），别名依旧只写入 content。实测：`024046` 得到 `（亦称：L051_ABV2_LOAD_VOLT_AVAIL_RPDU（SDI=2，SSM类型=DIS）、L051_ABV3_LOAD_VOLT_AVAIL_RPDU（SDI=3，SSM类型=DIS））`、路由键 **`[] → ['L051']`**；**P0 样例解析产物逐字节不变**（022996 的原理栏提及 `LBL_CMD1_OHMS` 与正文重复、跨源去重后无新增）；ams / fgmc / rpdu 金样 0 行差异；适配性单测 T1–T19b **21 passed**（新增 T19：原理栏信号入别名；T19b：正文/原理重复不双注入）。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-12
+
+### Added
+
+- **反向管线单次模型请求超时外提为环境变量 `LLM_TIMEOUT`（默认 120s，不设置时行为与改前逐字一致）**：此前三家 provider 客户端的每次 HTTP 请求固定 120s 静默超时（非总时长上限；截断自适应重试以该值为基数自动 ×2）。内网网关较慢时会把「慢但活着」的调用误杀——标注环节曾偶发一次 `ReadTimeout`（该条 HLR 三轮重试全败即静默回退为空标注，虽有脚本分类器兜底但匹配信号减弱）。现在客户端经工厂统一读取 `LLM_TIMEOUT`（秒；未配置或非法值回落 120），启用只需在服务器 `backend/.env` 写一行（普通用户操作，无 sudo）；与 `DEGRADATION_CASE_TIMEOUT`（默认 300s）配合时应保持前者小于后者。该改动需**重建后端镜像**才生效。
+
+### Changed
+
+- **环境变量模板调整：`LLM_TIMEOUT` 由注释选项改为模板启用行（值 120，与代码回落一致，仅作调大入口），`DEGRADATION_EXTRA_WAIT` 模板默认 120 → 240**（配套上一条外提能力）。模板组合（120/240）与 `DEGRADATION_CASE_TIMEOUT=300` 经缩放仿真（真实 `_judge_case_with_timeout` 函数、生产值 ÷100、假 provider）验证无冲突：单请求超时（120s）先于 case 上限（300s）触发（挂起请求归类为 TIMEOUT 错误而非 unclassified 截杀）；第 2 个有效结果后落后者拿到两倍于单次请求的等待窗口（`EXTRA_WAIT` 240s = 2×120s），能在 case 内走到自己的超时；被 deadline 截杀的迟到结果由 drain（300s ≥ 120s）吸收一个完整尝试；截断自愈的单次翻倍值（2×120s=240s）仍小于 case 窗口，极端链条（首次请求耗满 + 翻倍重试）的溢出部分由 drain 兜底。**代码回落值不变**：服务器 `backend/.env` 未写这两行时仍为 120/120，行为与改前逐字一致；采用 240 的额外等待需在 `.env` 写对应一行（普通用户操作，无 sudo；重启容器生效）。
+- **反向管线术语规范化：`HLR` → `SWHLR`、独立 `ICD` → `EoICD`（AI 输出链路与剩余用户可见文案）**：此前反向报告标题与「SWHLR ID」列名已规范，但 **AI 提示词与模型输出链路**仍用 `HLR`/`ICD` —— 模型会沿用语料复述术语，报告「分析摘要」「不一致属性」等内容列（如 `"EoICD 定义 19 Bits"` 类示例经模型照搬为 `"ICD 定义 19 Bits"`）继续出现不规范表述。本次统一反向**全链路**（AI 可见 + 用户可见）：4 个提示词（`consensus.md` / `reverse_judge.md` / `re_review.md` / `reverse_judge_rpdu.md`）、提示词拼装字符串（`semantic_judge` / `re_review` / `hlr_labeler` / `reverse_matcher`）、报告与 JSON 文案（`report_generator` / `word_generator` / `consensus_word_generator` / `mock_llm`）、前端正确性分析页文案（5 个文件）；报告明细表列名 `ICD Block` → `EoICD Block`；任务进度行（如网页运行中的 `Step 2/6: SWHLR AI labeling`）/ 任务日志面板输出 / CLI 输出文案（`pipeline` / `cli` / `hlr_labeler` / `hlr_parser_factory` / `coverage`，含复数 `HLRs` 形态；经 2026-10-13 补充决策一并规范化）。**范围边界（保持原样）**：正向（完整性分析）整树与正向交付物文件名、项目名称（ICD工具平台 / ICD 工具诊断信息）、代码标识符 / JSON 字段名 / 注释 / docstring / 输入 Excel 文件名关键词 / 匹配逻辑集合（`_LISTED_SIGNAL_NOISE`）。提示词变更使**进行中任务**的裁判/共识/复查缓存键自然失效并重判（期望行为）；历史任务输出不回溯。该改动需**重建后端镜像 / 覆盖前端产物**才生效。
+
+### Fixed
+
+- **修复 AMS 需求 Word 行标签使用「需求正文」时该行正文（含嵌套表）整体丢失**：部分 AMS 文档采用「需求正文」标签（与 HSCU 风格一致）而非标准「需求中文」，AMS profile 的 `field_map.content` 精确匹配未命中即跳过整行 → 全部需求正文为空并连带标注/匹配降级（实证 job `9153b86b`：5 条需求 `content` 全空、`hlr_无匹配: 5`、嵌套表未被拍平）。修复：`profiles/ams/config.yaml` 的 `content` 别名补「需求正文」（`["需求中文", "需求正文"]`，纯配置、加法式）。隔离回归：同一代码上旧/新别名对既有「需求中文」文档解析输出逐条比对一致（`92ce5d88` 4 条、`31d52e70` 13 条，零扰动）；修复后该输入 5 条正文全部正确提取（含嵌套表拍平 1832/258/549/85/281 字符）。嵌套表拍平逻辑本身无缺陷（经真实 `_cell_text` 在缺陷单元格上直接验证）。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-14
+
+### Added
+
+- **历史结果新增「运行日志」下载（任务失败 / 中断后仍能拿到出错原因与执行过程）**：此前历史结果页只能下载七类产物（Word / Excel），任务一旦失败 / 中断 / 被终止，日志没有任何入口——增量日志接口 `GET /api/v4/jobs/{job_id}/logs` **只认内存里的任务**（进程重启后或已跑完的任务一律 404），用户只能对着「无可下载产物」无从排查。新增 `GET /api/v4/jobs/{job_id}/logs/download`：**磁盘口径**直接返回 `output/v4/{job_id}/job.log`（该任务 stdout/stderr 全集，Tee 逐行同步落盘、封顶 5MB，含失败堆栈；任务中途被 OOM 杀掉也已写到最后一行为止），`Content-Type: text/plain`，保存名 `job_{job_id 前 8 位}_{YYYYMMDD_HHMM}.log`（时刻取日志最后写入时刻，与七类产物同命名规则）。`GET /api/v4/history` 列表项新增 `has_log` 字段（与 `outputs` **并列**，不属于七类对外产物），前端历史结果页据此对每个有日志的条目渲染「运行日志」下载链接——**失败 / 中断的任务常常一个产物都没有，日志是它唯一能给出的东西**。`job_id` 非法 → 400，日志不存在（任务从未真正开始、目录已被删）→ 404；日志随历史结果的整目录删除一并消失。该改动需**重建后端镜像 / 覆盖前端产物**才生效。
+
+### Fixed
+
+- 修复 **HSCU 反向别名注入对「裸信号名」漏补**（需求正文以裸名引用信号时只补一部分别名、其余信号无法进入匹配）：目录表解析的**信号名列登记与 LABEL 名称列口径不一致**——名称列会去通道后缀（`_R1`/`_R2`）登记，信号名列只按原样登记。正文写裸名（如 `EDP1A_SW_ICCP`）时，只有"裸名恰好等于某个 LABEL 名去后缀"的信号能命中（真实样例 26 个信号仅 6 个获得别名；其余 20 个信号在 EoICD 侧存在对应块却全部无法匹配）。现信号名列与名称列同口径、同时登记「原样 + 去通道后缀」两种键，组名型 LABEL（`LBL_OVHD_5_ICCP_R1` 等，信号名列携带 `_R1/_R2`）下的信号也能被正文裸名命中。实测：样例需求别名 6→26、匹配块 24→104、**26/26 信号全部匹配**；ams / fgmc / rpdu 解析产物逐字节不变（无此代码路径）。仅 HSCU 生效，无需新增配置。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-13
+
+### Added
+
+- **HSCU HLR 解析整篇文档适配（解析层新增 profile 维度，默认关闭；仅 HSCU 启用）**：HSCU 目前只有裁剪版样例、拿不到完整的高层需求 Word，而解析层有三处照样例拟合——术语表按固定表索引定位、"需求表 = 术语表之后的所有表"（实际文档中标签总览目录表与需求表交错）、目录表按行宽猜 SDI/SSM/信号名列。现在把三处改为可配置的语义识别，新增三个 profile 维度（`profiles/base.py` dataclass，config 不声明 = 现状行为）：① `glossary_locate.mode: keyword_scan` —— 术语表按"首行命中缩略语关键字"全表扫描定位，未命中则为空且不再约束需求表扫描范围；② `requirement_scan.mode: all_tables` —— 需求表全表扫描（与术语表/目录表位置解耦），`id_pattern` 校验需求 ID 值形态（HSCU 用 `^FSF29`），`register_skipped` 把"疑似需求表却未收录"的表分层登记（强信号 `id_pattern_rejected` / 弱信号 `no_requirement_fields`；宽表目录表与空表/小表不告警）写入解析产物的 `parse_warnings` 字段（**非空才出现**，未启用登记的 profile 产物逐字节不变）；③ `hlr_preprocess.label_catalog` —— 标签总览目录表识别参数声明化：表级判断 `min_columns`/`min_rows`，列级改为**表头关键字语义定位**（`header_keywords` 按角色 name/octal/sdi/ssm/signal 取最左命中列，替代按行宽猜列），`name`+`octal` 命中则严格按列取值（杜绝"序号列劫持 octal"类串列），否则退回行内扫描保底；`sdi`/`ssm`/`signal` 为增强角色、定位不了不猜（宁缺毋错），增强角色的每表命中情况只打一行任务日志（如 `目录表识别 2 张：表0 角色 5/5；表8 角色 3/5（未命中：ssm、signal）`）。降级时写 `label_catalog_not_found` / `label_catalog_header_unresolved` 登记。**验收**：ams / fgmc / hscu / rpdu 四个 profile 的解析产物（含 HSCU hook 别名注入结果）经实测逐字节一致（剔时间戳）；其余三个 profile 的 config.yaml 与 hook 零改动；前端与 `/api/v4` 契约不变。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-10
+
+### Fixed
+
+- 修复**非规范 OOXML 上传包（zip 条目名含反斜杠）使正向多 judge 全部解析失败**的问题（服务器任务 `53f2e670` 实测）。第三方 Office / 故障注入工具产出的 .docx/.xlsx，zip 中央目录里的条目名可能写成 `word\document.xml`（反斜杠），而 CPython 的 `zipfile` 只在 `os.sep != "/"` 时把它归一为 `/` —— 即**只有 Windows 容忍这类包，Linux 容器不归一**：三个 judge 读 `word/document.xml` 全部 KeyError，聚合 0 信号、报告被「优雅跳过」，任务最终却报出与真实原因无关的 `正向交付物缺失：['word_report', 'excel_report']`。现在正向适配层在进管线前对全部上传输入（HLR / EoICD 两张表 / 追溯表）复用反向同款组件（`v4/parsers/zip_entry_normalize`，同 BUG-20260923-001）检测并**就地归一化**（同名同目录替换——规范副本留在 `_normalized/` 子目录会改掉 runner 的配套文件扫描目录、漏配追溯表），已规范的包原样直通、重复调用幂等；同时执行层解析 runner 的聚合与跳过标记，**judge 全挂（0/N）或 0 信号时提前以真实原因失败**（写明「输入文件解析失败（非规范 OOXML 包、文件损坏）或模型服务不可用」），不再让用户看到误导性的「交付物缺失」。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-10-09
+
+### Added
+
+- **正向复核阶段（Step5 仲裁 + Step5.5 复查）新增进度输出（Issue #119 续）**：该阶段设计上串行静默执行（单次 LLM 15~25s、约 4 次/分钟），273 条需复核信号会长达七十余分钟零日志——真实任务（`20bb15b2`）即因此被误判为卡死而终止。裁决与复查现均按**每 20 条**输出一行进度（首行 `开始`、每 20 条一行、末行 `完成`），含 裁决/复查、跳过、失败 计数与已用时长、预计剩余（按已完成条数线性外推）；`total==0` 时零输出。新增的 `[仲裁进度]` / `[复查进度]` / `[重仲裁进度]` 行不匹配后端既有进度解析正则，进度契约不受影响。改动落在源目录 `正向待集成/multi_judge协同/multi_judge_arbitrator.py` 后原样复制到 `backend/forward/`（逐字节一致性守卫通过）。该改动需**重建后端镜像**才生效。
+
+### Changed
+
+- **正向追溯表上传由「两个固定槽（必须成对）」改为「单槽多文件」（Issue #119 续）**：正向页原先只提供两个固定追溯表槽位（设备→ICD / 设备→高层需求），且**必须成对**提交——只传一张返回 422。这只对应 AMS 的 3 层链路（2 张表），而 EPS 实为 4 层链路（HLR→ERD→SRD→EoICD），需要 **3 张**表（2×需求矩阵 + 1 张 EoICD 追溯表），用户根本无法上传。现在改为与反向 `traceability_files` 同款模式：单字段多文件 `trace_files`（0-N 张），几张、各是什么表（EoICD 追溯表 / 需求矩阵）由正向树按**表头关键字与需求编号规则自动识别**（说明/修订类 sheet 自动跳过），接口不做配对与张数约束。分析模式随之按下表自动判定：**未上传（0 张）→ `full` 全量分析；上传任意张（≥1，含 1 张）→ `trace` 追溯范围分析**（判定仍不接受请求侧的 `analysis_mode` 字段）。前端保留「全量分析 / 追溯范围分析」tab，trace tab 下追溯表区为**单区多选**（可分批追加、逐文件删除与预览），切回全量自动清空。任务参数快照与续跑同时兼容新旧两种键形——旧任务快照的 `device_icd_trace_file` / `system_device_trace_file` 两键仍可正常续跑。该改动需**重建后端镜像 / 覆盖前端产物**才生效。
+- **下载的对外报告文件名追加生成时刻后缀**。此前所有任务下载的报告保存名固定同名（如 `EoICD与SWHLR多模型差异分析报告.docx`、`EoICD至HLR正向完整性分析报告.docx`），从多个任务收集、归档与交付报告时浏览器自动追加 `(1)`/`(2)`，无法区分所属任务与生成时间。现在 7 类下载产物（反向 5 类 + 正向 2 类）的**下载保存名**在原文件名基础上追加 `_YYYYMMDD_HHMM`（东八区，取自产物文件落盘时刻，非下载时刻——同一产物重复下载文件名稳定不变）。仅作用于下载响应中的保存文件名：磁盘产物名、产物存在性判定、前端展示、接口路径与响应体均不变；历史任务的下载同样自动生效，无需迁移。该改动需**重建后端镜像**才生效。
+- **服务器交付包取消一键部署脚本（deploy.sh），改为手工部署与随包《更新说明》机制**：出于安全考量（不在服务器上执行随包脚本，执行过程需完全可控），交付包不再包含 `deploy.sh`（仓库内一并删除，可随时从 git 历史取回）。部署改为按 `部署说明.md` §5 的逐条手工命令执行（校验 sha256 → 导入镜像 → 目录与 `.env` → 内存上限 → 启动自检），每条步骤标注权限（root/`sudo` 或普通用户），并附命令速查与排障表；容器内存上限改由文档给出的三行命令计算（算法与原脚本一致：总内存 − max(10%, 300MB)，下限 512m）。新增随包《更新说明.md》：每次交付须写明本版相比上一版的部署层变化、需 root 的步骤与回滚方式；`build-image.sh` 出包时核对其顶部日期（不符则提醒、不阻断），并自动追加「与上一版交付包的机械对比」附录（镜像 sha256、编排文件、`.env` 模板、前端产物、部署说明的文件级差异）。服务器运行形态不变（单容器、8000 端口、`backend/output/` 数据目录、两个 `.env` 位置均不变）。
+
+## [Unreleased] - 2026-10-08
+
+### Changed
+
+- **正向完整性分析替换为多 judge 一致性管线（Issue #119）**：完整性（EoICD→HLR 正向）分析不再走工程内旧正向管线（确定性身份索引 + 单模型 AI 三态复核），改为**原样集成**「正向待集成」代码树：阶段1 共享（EoICD 数据处理，只跑一次）→ N 个 judge 并行独立判定（真实模式 deepseek / minimax / qwen 三个；MOCK 模式为三个 mock judge；阶段2/3/4 由各 judge 子进程完成）→ 聚合 + Step5 仲裁 + Step5.5 peer-aware 复查（仲裁固定 deepseek）→ Word 报告 + Excel 明细。**对外契约不变**：`POST /api/v4/completeness-analysis`、`.../outputs/forward-xlsx`、`.../outputs/forward-docx` 三个接口与两个固定交付文件名（`EoICD至HLR正向完整性分析明细.xlsx` / `EoICD至HLR正向完整性分析报告.docx`）均未变；前端完整性页进度口径（`parse → multi_judge → review → report`）未变。**正反向严格分离**：正向实现为 `backend/forward/` 原样代码树（唯一事实源；每个任务把代码树复制到任务目录内运行——并发隔离，续跑复用），工程侧只新增 `backend/app/forward/` 适配层（编排与翻译，零业务算法，不 import 任何 `app.v4.*` 业务模块）；旧正向模块（`v4/matching/forward_*`、`v4/comparison/coverage_reviewer`、`v4/doc_generators/forward_*`、`v4/prompts/forward_review.md`、`v4/traceability/forward_scope.py`）全部删除。
+- **完整性页新增「系统类型」下拉**（与反向页控制器下拉相互独立）：可选 自动识别 / ams / eps / fgmc / hscu；留空 = 按上传文件名自动识别，显式选择优先；未知取值返回 422。新增可调项 `FORWARD_JUDGE_TIMEOUT`（单 judge 软预算，默认 3600s）与 `FORWARD_TOTAL_TIMEOUT`（整轮墙钟安全网，默认不限）。
+- **正向结果口径随新管线对齐**：6 张统计卡取自多 judge 判定分布——已落实→`covered_direct`、部分落实→`covered_aggregate`、未落实→`uncovered`，其余需人工判断项（含「不一致」桶）汇总为 `possible`；`ai_reviewed` 取复核覆盖的已复核条数；`hlr_count` 恒 0；`analysis_mode` 仅表示是否上传追溯表（`full`/`trace`）。正向续跑复用任务目录内的工作区（代码树与中间产物原样保留；其中 HLR 聚类 AI 映射按 map 元数据增量命中，阶段1 与各 judge 判定步骤仍重新执行，身份/属性匹配 AI 判定不复用）；任务成功收尾时清理 `<job_dir>/forward/runs/` 中间产物（全量任务实测约 574MB；失败/中断任务保留，供续跑与排查）。`forward_hlr_label` / `forward_review` 两类 LLM 缓存随旧正向删除，正向 `reuse` 恒为 0。
+
+### Fixed
+
+- 修复正向任务进度长时间停在「Step 1/4」的问题（E2E 实测）：进度标记行都是正向 runner 自身 `print` 的，而子进程 stdout 经管道被 Python 块缓冲，标记直到进程退出才一次性送达父进程（整轮 1220 行日志中标记命中数为 0，进度与日志都停在第一步）。执行层现向子进程注入 `PYTHONUNBUFFERED=1`（judge/阶段子进程继承同一 env），进度与任务日志实时可见。
+- 正向进度新增「报告阶段起点」映射：`[汇总] 已写出` 之后进入最耗时的 Word 报告生成（逐行填表），此前无进度标记、UI 停在 Step 3/4；现在映射为 `report 4/4「Step 4/4: 生成报告」`。
+- 修复 **HLR 需求表「少一行字段就整表不识别」**的问题。此前解析对缩略语表之后的候选表设了行数硬门槛（`requirement_table_min_rows`，AMS/HSCU=8、FGMC=12），而标准需求表恰好 8 行——文档中任一张需求表少一行字段（如缺「实现方法」）即被整表静默跳过（该表 0 条需求、无任何提示）；反之 7 个字段行 + 1 空行凑满 8 行却能识别，门槛判的是行数而非内容。现在取消行数门槛（保留「列数 ≥ 2」结构门槛），改由**语义判据**兜底：表内须命中 field_map 的「需求ID」行且值非空，否则不入库。**对现有真实文档零扰动**：17 份真实文档（AMS 13 份含故障注入与 SDI 系列、FGMC 3 份、HSCU 1 份，共 192 条需求）改前改后解析输出**逐字段全等**；合成 7 行表（缺「实现方法」）改前 0 条 → 改后正确识别；无「需求ID」行的 7 行小表仍被语义判据挡住（0 条）；完整 mock 反向管线回归通过。耗时与内存无可见变化（同 17 份文档基准：扫描表集合完全相同，差异全在测量噪声内）。`requirement_table_min_rows` 配置项随之下线（`profiles/base.py` 与 AMS/FGMC/HSCU/RPDU 四个 config.yaml）。该改动需**重建后端镜像**才生效。
+- 修复 **HLR 上传「自动识别系统类型」对行数偏差过于苛刻**的问题（上一条的识别侧对偶：解析已不限行数，识别仍贴边）。AMS / HSCU / FGMC 的 `auto_detect` 此前用 `required_rows` **精确匹配**（=8 / =8 / =13，恰为标准需求表行数），而行数判定是**文档级「任意一表命中即通过」**——文档中只要还有一张标准行数表就整体通过，**全部需求表都偏离标准行数**（如模板整体缺「实现方法」行）时整体识别失败，网页上传报「无法识别 HLR 文件所属系统类型，请手动选择系统类型上传。」。现在三家改用 `min_rows`（AMS / HSCU = 5、FGMC = 10，即标准行数 −3，容纳缺 1~3 行字段；RPDU 本就在用 `min_rows`），`cell_patterns`（需求ID + FSF21 / FSF29 / FGMC 前缀）与列数判定仍是主判据。改后实测：合成 7 行 / 9 行单表文档由无法识别 → 正确识别为 AMS；5 行（下限含边界）→ AMS；4 行小表与无「需求ID」表仍被挡；16 份真实文档识别结果与改前逐一相同（无新增误识）；含 13 张全 7 行需求表的 `AMSC安全通道测试.docx` 由无法识别 → AMS。该改动为**纯配置**（3 个 config.yaml 各一行），需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-09-29
+
+### Fixed
+
+- 修复 HLR Word 解析中**缩略语表可能串表**的问题（AMS / FGMC / HSCU）。此前只要 `glossary_table_index` 指向的表格 ≥3 列就按缩略语解析，而完整文档若在该位置放了其他表格（修订记录、变更表等），其数据行会被读成「缩写 / 英文全称 / 中文说明」垃圾条目、真正的缩略语表同时失效。现在 AMS / FGMC / HSCU 的 profile 声明 `glossary_header_keywords: ["缩略语", "缩写"]`，仅当该表**首行含关键字**时才按缩略语解析，否则缩略语为空列表（三家缩略语表头同为「缩略语 / 英文全称 / 中文全称」三列）。AMS 三份真实文档（16/16/7 条需求，缩略语各 2 条）、FGMC 真实缩略语表（14 条）与 HSCU（液压）真实文档（缩略语 0 条、需求 10 条）解析结果均不变；未声明关键字的其他系统走原逻辑、行为逐字不变。该改动需**重建后端镜像**才生效。
+- 修复 HLR 解析时**需求单元格内嵌表格内容被静默丢弃**的问题。部分需求用嵌套表格描述内容（正文为「软件应按照A429通信协议按如下内容向控制通道发送L372/L376数据：」，表即「如下内容」—— 信号名称 / 数据位 / 值域三列，如 OFV_TRV手动驱动电路故障信号 bit10、本通道WAITS通道1温度测量值 bit16~bit28，以及座舱高度限制标志 bit10 起的 13 条位定义），而 python-docx 的 `cell.text` 只取单元格直接段落、不含嵌套表，导致需求正文只剩引导语，下游 AI 打标 / 匹配 / 裁判全部拿不到位级信息（job 92ce5d88 实证：14464/14470 的 `signal_keywords`/`bit_fields` 全空，而同风格用内联文本写的 14466 能正常提取）。现在若单元格含嵌套表，解析时按文档内顺序把表扁平化并入文本（单元格以 ` | ` 连接、行间换行）；**无嵌套表的单元格走原路径、输出逐字节不变**（6 份真实文档共 74 条需求回归全等）。该改动需**重建后端镜像**才生效。
+
+## [Unreleased] - 2026-09-28
+
+### Added
+
+- **批量提交不再一拥而上：进程内任务队列（并发上限 `MAX_CONCURRENT_JOBS`，默认 2）**（「多输入批量并行」Step 2）。此前每个任务一登记就起自己的线程，提交 N 份输入就同时跑 N 份管线 —— 而单任务峰值内存本就有数百 MB（RPDU 这类大输入反向管线实测约 519MB，见 09-23 条），多份叠加会把 2 核 2GB 的服务器直接拖进 swap 抖动甚至被 OOM 击杀。现在任务不再各自起线程，而是统一进入**进程内队列**（新增 `backend/app/job_scheduler.py`：固定 `MAX_CONCURRENT_JOBS` 个常驻工作线程领取执行，未设置 / 非数字 / 小于 1 一律回落默认 2；新任务按入队先后 FIFO，**续跑任务插到队首** —— 它是用户「已经在做、被打断」的工作，不该排在刚提交的新任务后面从队尾重新等起；插队只作用于等待队列，不是抢占，执行槽位全忙时续跑同样要等某个任务结束），超出的输入在队列中等待 —— 排队中的任务 `status` 为 `pending`、`message` 写明「任务已排队，等待空闲执行槽位（并发上限 N）」。**终止**对排队任务**立即生效**（尚未绑定管线线程的任务直接落 `canceled`，不再等前面的任务跑完），被终止 / 放弃的排队任务在出队时**跳过执行**、原因写入该任务自己的日志；同一任务「排队中被终止 → 继续」时旧队列条目凭**票据**（`job.queue_token`）在出队时被识别丢弃，不会新旧两张票把同一任务跑两遍。**排队状态如实显示**：入队即落 `pending` + 排队提示，「继续」续跑的任务同样如此 —— 此前续跑会先把状态置成 `running`，排队等待时在任务列表里显示成「正在分析」；被工作线程真正领走的一刻才翻为 `running`（Step 1/N）。排队中的任务可以直接「放弃」（门槛统一为「没有任何线程在跑」），不必先终止再放弃。串行化不改变单任务内部行为：`MAX_CONCURRENT_JOBS=1` 时任务严格逐个执行，日志与产物与单独提交时一致；CLI 路径不经过队列，行为逐字不变。该改动需**重建后端镜像**才生效（Compose 已透传 `backend/.env` 的 `MAX_CONCURRENT_JOBS`，编排文件无需改动）。详见 `docs/development/development-log.md`。
+
+### Fixed
+
+- 修复**并行任务之间运行参数互相串台**的问题（「MOCK 开关是进程级状态」这一已知限制的深修，也是「多输入批量并行」的前置修复）。任务启动时原先把 MOCK 模式直接写进**进程环境变量** `USE_MOCK_LLM`（`os.environ`），而这是进程级共享状态：两个任务重叠运行时会互相覆盖，把只打算开 MOCK 的任务切去发起真实调用、或反之——09-22 轮曾以「验收须等前一次任务结束」的约束规避。现在改为**线程内绑定的运行上下文**（新增 `app/runtime_context.py`：`bind_runtime` / `restore_runtime`，模型工厂 `use_mock_llm()` 优先读上下文、未绑定回落进程 env），任务线程在入口绑定自己的参数快照；线程池任务在提交时经 `bind_thread_context` 把提交方的快照一并带入（池内工作线程不继承 thread-local）。CLI 与单测路径不绑定上下文、行为与改动前逐字不变，单任务使用方式不受影响。该改动需**重建后端镜像**才生效。详见 `docs/development/development-log.md`。
+
+## [Unreleased] - 2026-09-27
+
+### Added
+
+- **历史结果页：结果留在服务器上，可随时下载，也可自行删除释放磁盘**。此前结果只存在服务器磁盘上、「结果」页只在**当前进程内存**里认任务 —— 容器重启（部署更新、被 OOM 拉起、手工 `restart`）之后，之前跑完的任务在页面上全部消失，产物文件明明还在 `backend/output/v4/<任务ID>/` 里却再也下不回来；磁盘只能由运维手工 `rm`，用户不知道删了会怎样、也不知道哪些能删。现在新增「历史结果」页（顶栏入口，与「未完成的任务」并列），走**磁盘口径**列出服务器上保留的全部分析结果：任务类型、状态（清单在就能读出「已完成 / 已中断 / 失败」，目录残破读不出清单则标「记录缺失」）、**上传的输入文件名**、占用空间、MOCK 标记，以及该任务**实际存在的**可下载产物（反向 5 项 / 正向 2 项），点开即下载。删除为**整目录硬删除**（真的释放磁盘，不是标记），页面上有二次确认并写明「连同上传的输入文件一并删除、不可恢复」；正在分析的任务不可勾选（后端同样拒绝，整批不删、不做半截事），删除后该任务的下载链接立即失效。相应的后端接口为 `GET /api/v4/history` 与 `POST /api/v4/history/delete`（需显式 `confirm`），详见 `docs/architecture/api.md` 第 14 节。
+
+### Fixed
+
+- 修复**进程重启后已完成任务无法再下载产物**的问题（上一条的另一半）。下载接口原先只按**内存**里的任务表判断任务类型，而重启后内存任务表是空的（`load_interrupted` 只载入未完成的），于是已知根因的产物文件被当成「不属于本类型任务」而 404 —— 服务器上表现为「文件还在、就是下不了」。现在下载接口定位任务类型按「**内存 → 磁盘 `job.json`**」回退，重启后照样能下；同时保留原有的类型校验收紧（拿反向接口去下正向产物仍然 404，不会串）。该改动需**重建后端镜像**才生效。
+
+### Added
+
+- **服务器交付包构建脚本与一键部署脚本**：新增 `scripts/build-image.sh`（构建方在本机执行：`npm run build` 生成前端产物 → 构建后端镜像 → `docker save` 导出归档并计算 sha256 → 组装交付目录并写 `BUILD_INFO`）与 `scripts/deploy.sh`（随交付包发出，服务器上一条命令完成「校验归档 → 复核 CPU 架构 → 导入镜像 → 启动 → 健康自检」）。交付包内新增 `BUILD_INFO` 记录镜像标签、架构、归档 sha256 与源码版本，`deploy.sh` 据此在架构不符（避免 `exec format error`）或文件损坏时立刻中止；本机 Compose 不认 `pull_policy` 时自动去掉该行重试。`部署说明.md` 相应重写：以一键部署为主路径，手工步骤等同于脚本行为，并补充「前端产物覆盖式更新无需换镜像」「改动类型与是否需换镜像」等对照表。仓库新增 `.gitattributes`（`*.sh eol=lf`），避免脚本以 CRLF 交付到 Linux 后报 `\r` 类错误。
+
+### Fixed
+
+- 修复第三方 Office（WPS 等）重存过的 .docx / .xlsx 在 Linux 上必然解析失败的问题。这类包的 zip 条目名可能是反斜杠（`word\document.xml`），而 CPython 的 `zipfile` 只在 Windows 上把它换成正斜杠 —— 于是同一份文件本机解析正常、容器与服务器报「文件无法解析」。解析入口现在会先按中央目录原始字节检查条目名，不规范时改写成一份规范副本（与原文件同名，落在原目录的 `_normalized/` 下）再解析，并打一行 `[fix]` 日志；规范文件零额外开销、行为逐字不变。此前各服务器「有的全失败、有的只失败个别文件」的差异由此解释：差别不在系统或镜像，而在文件是否经 WPS 重存过。详见 `docs/development/debug-log.md` BUG-20260923-001。
+- 修复上传页「文件预览」对同一类文件显示「无法解析 Word 文件」的问题。预览是**浏览器端**用 mammoth / JSZip 直接解析所选文件，而这套库同样不做 zip 条目名的反斜杠归一化 —— 与上一条同根因，但**任何平台的浏览器都会失败**，且因为预览不经过后端，重建后端镜像对它无效。预览现在会先做一次字节级归一化（等长替换、不重新压缩，规范文件零开销直通），Word 与 Excel 两个分支各过一次；后者实测 SheetJS 本可容忍这类包，属预防性处理。该改动需**重建前端镜像**才生效。详见 `docs/development/debug-log.md` BUG-20260923-002。
+- 修复选择「自动识别」系统类型时提交即报 `Internal Server Error`、**任务根本没创建**（因而无任务日志可看）的问题。系统类型自动识别在接口内同步读一次 HLR 文件，不属于后台管线，因而没享受到上一条的归一化、也没有兜底 —— 同一份 WPS 重存的文件在这里抛 `KeyError` 直接变成裸 500。归一化现在覆盖接口侧与追溯表侧（`traceability/trace_parser.py` 5 处、`forward_scope.py` 1 处）的 7 个「直接开上传文件」调用点，判定逻辑与解析结果格式不变。上一轮若手动指定了系统类型则可绕过（该分支不读文件）；该改动需**重建后端镜像**才生效。详见 `docs/development/debug-log.md` BUG-20260923-003。
+- 修复上传请求失败后留下「幽灵任务」的问题。此前上传接口先创建任务、再保存上传文件与识别系统类型，后两步失败（文件过大 413、追溯表格式错 422、识别不出系统类型 500）时请求结束、管线线程从未启动，而记录已进任务表：没有线程所以「终止」无效，状态是 `pending` 所以不满足「放弃」的门槛，又没有 `job.json` 所以重启扫描也扫不到——用户只能看着列表里那条「等待开始」。现在改为「登记即承诺运行」：接口用 `JobManager.new_job()` 构造但不登记，`launch_*_pipeline` 在起线程前 `register()`；`abandon` 的门槛改为「没有任何线程在跑」（放行从未启动过的 `pending`，已进入启动窗口的 `pending` 仍须先终止），前端对这类记录也给出「放弃」。详见 `docs/development/debug-log.md` BUG-20260923-004。
+- 界面图标由 emoji 改为内联 SVG（`lucide-react`，无新增依赖）。容器镜像里只有 9 种西文字体，emoji 在服务器上会渲染成方框——上传区、预览区、任务状态、结果下载卡与工具入口页共 8 个组件、64 处。保留 `→`、`★/☆`、`▾/▸` 这些由字体覆盖的符号，其余全部换成同名 SVG（如 📄→`FileText`、📊→`FileSpreadsheet`、📋→`ClipboardList`、📎→`Paperclip`、👁️→`Eye`、⏳→`Hourglass`、⚠️→`TriangleAlert`、⏹→`CircleStop`）。**前端改动用覆盖 `frontend/dist` 的方式更新即可，无需重建镜像。**
+- 修复**点「终止」后要等第一步跑完才生效**的问题。取消是协作式的（`cancel` 只置标志，须由管线在检查点读取），而检查点原先只埋在**每个 Step 的开头**，Step 1 内部一个都没有 —— 第一步恰恰是「一次调用几十秒到几分钟」的长任务（十万行级 EoICD 表的解析，服务器上更慢），于是终止请求只能等两个大表全部解析完（反向管线还要再等条目化清单生成完）走到 Step 2 开头的检查点才被消费。现在 EoICD 解析器在**整表物化**与**逐行解析**两个循环里按行间隔（5000 行）检查、每张表开头再兜一次（多张小表时行间隔永远数不到）；两个管线的 Step 1 子步骤边界（解析发布方 → 解析订阅方 → 解析 HLR →〔反向〕生成条目化清单）也各补一个检查点。终止由「等整步跑完」变为**秒级响应**；未绑定任务（CLI / 单测）时检查静默 no-op，解析结果与判定逻辑逐字不变。**注意：「第一步慢」本身未变** —— 解析已是 openpyxl 的 `read_only + values_only` 快路径，不引入新依赖没有数量级优化空间，本次只让它随时可停。该改动需**重建后端镜像**才生效。详见 `docs/development/debug-log.md` BUG-20260923-006。
+- 修复**大输入时内存峰值把服务器撑爆**的问题（服务器上表现为整机假死，或进程被内核 OOM 击杀）。反向与正向管线各有一处把 87.9MB 的 `eoicd_requirements.json` 整份物化在堆上：Step 1 落盘用 `model_dump_json` + `write_text`（122,674 条时先在堆上造 171MB 的 str，再编出 88MB 的 bytes），收尾又为了取两个整数把它整份反读（`derive_eoicd_hlr_counts`）。现在 Step 1 改为按 2000 行**分块流式写盘**（落盘那一步的内存增量由 +252MB 降到 +0MB，Step 1 峰值 621MB→391MB，且峰值不再随条数放大）；收尾那两个计数改由 `PipelineResult` 随管线回传（新增 `eoicd_count` / `hlr_count`，均带默认值、向后兼容），两个管线与两处 runner 收尾都不再反读。`derive_eoicd_hlr_counts` 保留给旧任务兜底，并把正向结果接口里对它的**无条件调用**改为惰性——原先每打开一次正向结果页就会整份读一遍那 87.9MB。反向管线全局峰值实测 630MB→519MB，落盘文件与原实现**逐字节一致**（对下游 `json.loads` 完全透明）。**注意：改后峰值仍高于服务器可用内存（519MB vs 476MB），升内存仍是主解**，本改动是必要的风险削减——在 RPDU 225,825 条的输入上尤其关键。该改动需**重建后端镜像**才生效。详见 `docs/development/debug-log.md` BUG-20260923-008。
+- 修复**正向任务停在 Step 8、看起来「卡死」**的问题。python-docx 的 `row.cells` 并不是「取本行单元格」，它每次调用都用 `iter_tcs()` 把整张表的单元格网格重建一遍（含 vMerge / gridSpan 回溯），而逐行填表时每行要取 6 次 —— 整表因此退化为 O(行数²)：1618 行的正向报告在服务器上十余分钟不产出文件，看着像死锁，实际是平方级重算。现在改为直接读本行 `tr.tc_lst`（`docx_cells.row_cells`，逐行开销只与列数有关；遇横向合并则回落 python-docx 原路径），三个 Word 生成器的逐行填表共 11 处改用它。同名同数据的 800 行对照实测 **19.57s → 1.13s**（17.3×），且 `word/document.xml` 与旧实现**逐字节相同**（同 sha1），1618 行全量 2.73s。顺带给四个报告生成器（含 Excel）补齐协作式取消检查点（Word 每 200 行、Excel 每 5000 行）并打印行数 —— Step 8 现在既能秒级响应终止，也能从日志看出停在哪个报告、多少行。该改动需**重建后端镜像**才生效。详见 `docs/development/debug-log.md` BUG-20260923-009。
+- 修复**大输入会把服务器整机拖进假死**的问题（部署层加固）：SSH 与页面全部无响应，连页面上的「终止」都点不动，只能从容器外面杀进程。根因是交付编排文件没给容器设内存上限——容器与宿主共享内存，超限时要么由宿主内核挑最大的进程杀掉（曾击杀 uvicorn），要么整机陷入 swap 抖动。现在后端容器设了内存上限（`mem_limit` 与 `memswap_limit` 取同值，即**该容器不许用 swap**：宁可干脆失败，也不要「慢慢假死」），取值由 `deploy.sh` 从宿主 `/proc/meminfo` 算出（总内存 − 10%，预留不低于 300 MB；上限下限 512 MB；读不到时兜底 640 MB）写入部署目录的根 `.env` 供 Compose 变量替换，启动后还会回读 `HostConfig.Memory` 确认真的落到 cgroup 上（Compose 版本偏低可能不认 `mem_limit`）。设上限后超限**只在容器内** OOM：宿主机始终可用，容器由 `restart` 策略自动拉起，那个任务变成「已中断」，用户在页面上点「放弃」即可。**这是部署层兜底，不替代升内存**：896 MB 的机器上 RPDU 这类 22.5 万条输入依然跑不完，只是不再拖死整机。`部署说明.md` 相应更新（§2 内存要求、§4 目录结构与两个 `.env` 的区别、§5.1 五件事、§6 手工部署步骤、§9 常见问题）。
+
+## [Unreleased] - 2026-09-22
+
+### Added
+
+- **前端全局 MOCK 开关**：顶栏新增开关，开启时全站常驻警示条；提交任务时显式传递该开关，可在容器已配置 MOCK 的环境下双向切换（日志中来源标记为「前端参数」）。
+- **任务日志面板**：执行过程中可实时查看后端日志（每 3 秒增量拉取）；进程重启后仍可查看重启前的日志（来自 `job.log` 尾部，最多 256KB / 2000 行）。
+- **任务终止**：可在前端终止运行中的任务，任务在当前步骤或 Case 边界停止，已产出的文件保留。
+- **失败信息按根因分类**：输入文件 / 文件格式 / 服务配置 / 网络 / 超时 / 限流 / 模型输出 / 全部不可用 / 磁盘 / 已取消 / 内部错误，并提供可执行建议与「一键复制诊断信息」。
+
+### Changed
+
+- **被终止的任务现在可以续跑 / 放弃**：`POST /jobs/{id}/resume` 与 `POST /jobs/{id}/abandon` 的状态门槛由 `interrupted` 放宽到 `interrupted` / `canceled`，前端「未完成的任务」列表把 `canceled` 一并展示并提供「继续 / 放弃」；被终止任务的错误页（「任务已终止」）底部同样给出「继续执行 / 放弃」（复用同一对接口，不再出现「重新尝试」——任务没有失败，文件和已完成判定都还在）。错误视图的收尾动作统一到一行：诊断卡片与日志面板之下是「继续执行 / 放弃」（或失败状态的「重新尝试」）＋弱化的「复制诊断信息」，后者不再埋在诊断卡片内部。续跑按原参数快照重跑、已完成的 LLM 判定照旧复用；续跑前复位取消标志（`Job.clear_cancel()`），否则同一进程内续跑会被上一次的取消事件在第一个检查点立刻再取消。容器重启后已终止的任务仍不载入（`canceled` 不在启动扫描范围），即**续跑只在本次进程存活期间可用**——与 `completed` / `failed` 同待遇。
+
+### Fixed
+
+- 修复前端把「后端任务失败」与「前端轮询超时」当作同一种错误展示、导致无法判断根因的问题；两者现在有明确不同的文案，任务失败原因改从 `GET /api/v4/jobs/{job_id}` 的 `error` 字段读取。
+- MOCK 模式下 HLR 标注不再逐条等待 0.2s（16 条 HLR 共 15 次节流等待、末条不等待，实测 3.1s → 0.0s）。
+- 终止任务不再等整批标注跑完：HLR 标注（反向 Step 2 / 正向 Step 4）的取消检查点由「每 20 条」改为**每条**。此前十几条的批次在整批之内只有开头 1 次检查，点终止后要等剩余条目全部标完才生效；现在一条标完即停（正在飞的那次模型调用仍会跑完并写入缓存）。
+- 续跑不再重跑文件解析：反向与正向管线在**续跑**（`resumed=true`）且上轮解析产物仍在时，改把已落盘的 `eoicd_requirements.json` / `hlr_requirements.json` 交给管线（走管线已有的 `[skip] Using cached EoICD JSON / HLR JSON` 分支），Step 1 只剩《EoICD条目化清单.xlsx》的重新生成（交付物），预计由约 38s 降到约 11s 量级（按原日志拆分推算：EoICD 解析约 26s 被跳过，HLR 解析同被跳过）。首跑路径逐字不变——首跑时同名文件可能是上一轮残留，当成解析结果用会让新上传的输入文件完全不生效；两份产物缺一不可，避免把两次不同输入的产物拼在一起。该复用不计入 `reuse` 计数（那是文件解析、不是模型调用）。配套把 `_parse_eoicd` / `_parse_hlr` 的落盘改为「写 `.tmp` + 原子改名」：这两个文件一旦会被续跑直接当作解析结果加载，半截文件（容器在写盘窗口内被重启）的后果就从「白跑一次」升级为「该任务此后永远续跑失败、只能放弃重传」。
+
 ## [Unreleased] - 2026-09-21
 
 ### Fixed
@@ -719,4 +1078,3 @@
 - HSCU E2E 已通过 mock LLM 验证：job `dd0790ed` 跑通完整 6 步管线，4 类 DOCX 输出齐全，HLR 解析 10 条 / 追溯匹配 15 条。
 - HSCU 0/10 反向匹配：当前 HSCU HLR 信号关键词（如 `HYD_xxx` / `LBL_xxx`）在提供的 EoICD 样例文件中未出现（样例仅含 AHMU `AIRCRAFT_STATUS` 信号），属测试数据问题，非 profile 问题。
 - AMS / FGMC 回归验证通过：AMS job `a335bce9`（~60s）+ FGMC job `67e745b9`（<5s）均产出 4 DOCX，无回归。
-

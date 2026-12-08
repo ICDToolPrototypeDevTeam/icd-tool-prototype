@@ -9,7 +9,10 @@ import sys
 import time
 from pathlib import Path
 
-from app.v4.llm.factory import get_llm
+from app.job_manager import raise_if_cancelled
+from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
+from app.v4.degradation.config import DegradationConfig
+from app.v4.llm.factory import get_llm, use_mock_llm
 from app.v4.llm_cache import (
     KIND_HLR_LABEL,
     LLMCache,
@@ -26,9 +29,24 @@ LABEL_PROVIDER = "deepseek"
 # 与发送给模型的参数保持同一常量来源，确保 llm_cache key 编入的就是实际参数
 LABEL_PARAMS = {"temperature": 0.1, "max_tokens": 2048}
 
-SYSTEM_PROMPT_TEMPLATE = """你是一个航空/车辆接口控制文档（ICD）的领域专家。你的任务是对一条软件高层需求（HLR）提取结构化标签，用于后续的匹配和检索。
+# 逐条节流间隔（真实模式）。MOCK 模式下取 0：实测 16 条 HLR 白等 3.1s（15 次
+# 节流等待，末条不等待；理论 3.0s），且随 HLR 数线性增长（500 条 = 100s）。
+# 真实模式必须保留，避免触发模型服务速率限制。
+_LABEL_THROTTLE_S = 0.2
 
-对每条 HLR 需求正文，提取以下标签，输出严格 JSON：
+
+def _throttle_seconds() -> float:
+    """按**当前**模式判定节流间隔，不做缓存。
+
+    不缓存是必需的：runner 会在同一进程内按前端参数切换 ``USE_MOCK_LLM``，
+    模块级缓存的常量会读到错误模式。
+    """
+    return 0.0 if use_mock_llm() else _LABEL_THROTTLE_S
+
+
+SYSTEM_PROMPT_TEMPLATE = """你是一个航空/车辆接口控制文档（EoICD）的领域专家。你的任务是对一条软件高层需求（SWHLR）提取结构化标签，用于后续的匹配和检索。
+
+对每条 SWHLR 需求正文，提取以下标签，输出严格 JSON：
 
 {{
   "bus_types": ["涉及的通信总线/协议类型"],
@@ -189,6 +207,7 @@ def label_hlrs(
     cache: LLMCache | None = None,
     tracker: ReuseTracker | None = None,
     cache_kind: str = KIND_HLR_LABEL,
+    dynamic: DynamicConcurrency | None = None,
 ) -> dict[str, HLRLabel]:
     """Label all HLR requirements via the LLM factory, with caching.
 
@@ -202,9 +221,7 @@ def label_hlrs(
         cache: Optional 单条标注的内容寻址缓存（llm_cache.jsonl）。中断恢复时
             命中即复用该条标注、不再调用模型；None 时不读不写（CLI 等调用方行为不变）。
         tracker: Optional 复用计数回调，仅恢复运行传入。
-        cache_kind: 缓存 kind，编入 key。正向管线传 KIND_FORWARD_HLR_LABEL —— 正向与
-            反向的标注 prompt 在默认 profile 下逐字节相同（mock 靠 forward_label_context
-            区分），不带管线维度就可能把另一条管线的结果当成命中。
+        cache_kind: 缓存 kind，编入 key；调用方显式传入（缺省 KIND_HLR_LABEL）。
 
     Returns:
         dict mapping hlr_id → HLRLabel.
@@ -242,9 +259,27 @@ def label_hlrs(
     hits = 0
     # 注意：LLMCache 定义了 __len__，空缓存为假值，判空必须用 is not None
     model = resolve_model(LABEL_PROVIDER) if cache is not None else ""
+    # 同一任务同一时刻只处于一个阶段：Step 2 的并行峰值只取决于当前额度。
+    # ADR-012：Celery 模式下使用全局公平分配的动态额度；inline / CLI 仍用 env。
+    if dynamic is not None:
+        label_concurrency = max(1, int(dynamic.max_workers))
+        throttle_s = 0.0
+    else:
+        label_concurrency = DegradationConfig.from_env().label_concurrency
+        # 逐条节流只在串行时保留：并行本身已把请求摊到多个线程，再让每个线程
+        # 各睡 0.2s 只会把并行收益吃掉。
+        throttle_s = _throttle_seconds() if label_concurrency <= 1 else 0.0
 
-    print(f"  [label] Labeling {total} HLRs via {llm.model}...")
+    print(f"  [label] Labeling {total} SWHLRs via {llm.model}...")
+    # 第一遍在主线程过缓存（每条一个取消检查点，命中即成形）；未命中的条目
+    # 收进 pending 统一下发到线程池。缓存命中的判定与计数只在主线程发生，
+    # 日志顺序与串行版本一致，tracker 的 reused 计数也不会被并发打乱。
+    pending: list[tuple[int, HLRRequirement, str, str]] = []
     for idx, hlr in enumerate(hlr_reqs):
+        # 每条一个取消检查点：单条标注就是一次秒级模型调用，检查只是一次 Event 读取，
+        # 成本可忽略。原先按步长（每 20 条）落位时，十几条的批次在整批之内只有 idx=0
+        # 那一次检查 —— 用户点终止后要等剩余条目全部标完才停。
+        raise_if_cancelled()
         user_prompt = _build_label_prompt(hlr)
         key = ""
         if cache is not None:
@@ -266,7 +301,10 @@ def label_hlrs(
                 print(f"  [label] {idx + 1}/{total} {hlr.requirement_id} HIT "
                       f"bus={lbl.bus_types} devices={lbl.devices[:3]}...")
                 continue
+        pending.append((idx, hlr, user_prompt, key))
 
+    def _label_one(item: tuple[int, HLRRequirement, str, str]) -> HLRLabel:
+        _, hlr, user_prompt, key = item
         lbl = _call_label_api(llm, hlr, system_prompt, user_prompt, **LABEL_PARAMS)
         if lbl is None:
             lbl = _fallback_label(hlr)  # 失败结果不写缓存（失败原因见 _call_label_api 的 stderr 行），下次运行仍会重试
@@ -280,13 +318,32 @@ def label_hlrs(
                 payload=lbl.model_dump(),
                 params=LABEL_PARAMS,
             )
+        return lbl
+
+    def _on_labeled(_pos: int, item: tuple[int, HLRRequirement, str, str], lbl: HLRLabel) -> None:
+        idx, hlr = item[0], item[1]
         if tracker is not None:
             tracker.add(rerun=1)
         labels[hlr.requirement_id] = lbl
         print(f"  [label] {idx + 1}/{total} {hlr.requirement_id} "
               f"bus={lbl.bus_types} devices={lbl.devices[:3]}...")
-        if idx < total - 1:
-            time.sleep(0.2)
+
+    if pending:
+        run_parallel_ordered(
+            pending,
+            _label_one,
+            max_workers=label_concurrency,
+            thread_name_prefix="hlr-label",
+            serial_delay=throttle_s,
+            on_result=_on_labeled,
+            limit_provider=dynamic.limit_provider if dynamic else None,
+            acquire_lease=dynamic.acquire_lease if dynamic else None,
+            release_lease=dynamic.release_lease if dynamic else None,
+        )
+
+    # 并行时 labels 的插入顺序是完成顺序；按入参顺序重建，保证产物与串行版本
+    # 逐字节一致（下游可能按 dict 顺序遍历）。
+    labels = {hlr.requirement_id: labels[hlr.requirement_id] for hlr in hlr_reqs}
 
     # 仅命中时打汇总（miss 不打印）：首跑与恢复未命中的日志格式一致，避免「全 MISS」歧义
     if cache is not None and hits:

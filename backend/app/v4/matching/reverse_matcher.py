@@ -27,9 +27,14 @@ from app.v4.matching.hlr_classifier import (
     extract_labels,
     extract_bit_fields,
     extract_sdi,
+    extract_sdi_values,
     extract_direction,
-    _SDI_RE,
 )
+from app.v4.matching.internal_bus import (
+    is_internal_bus_requirement,
+    is_internal_match_evidence,
+)
+from app.v4.matching.internal_channel import is_internal_channel_requirement
 from app.v4.matching.signal_profiler import build_profiles, build_blocks, SignalProfile, ICDBlock
 from app.v4.models import (
     HLRCoverageResult,
@@ -98,7 +103,7 @@ def _has_chinese(text: str) -> bool:
 
 # —— A429 协议层规则检测 ——
 _A429_PROTOCOL_HINT = (
-    "\U0001f4a1 HLR 描述的是 A429 协议级规则（如 SSM/PARITY 等字段位号定义），"
+    "\U0001f4a1 SWHLR 描述的是 A429 协议级规则（如 SSM/PARITY 等字段位号定义），"
     "不对应单个 EoICD Block。"
 )
 
@@ -111,7 +116,6 @@ _HINT_DETECT_KEYWORDS = FRAME_SIGNAL_KEYWORDS - {"sdi"}
 #
 # 这是显示层映射，刻意不改变 classify_hlr() 的返回值，也不改变
 # HLRCoverageResult.signal_category 字段：该字段是跨模块契约，被
-# forward_matcher._protocol_conflict()（正向协议冲突硬门）与
 # reverse_matcher L965/L972（label 过滤 / 总线过滤）消费。
 #
 # "A429隐式" 对应的桶实际覆盖 CAN/A825/A664/A429/AFDX/ARINC/总线
@@ -203,12 +207,33 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
             if cn_word in content_text:
                 cn_english_tokens.update(t.lower() for t in en_tokens)
 
+    # AI labeler 从表格单元格提取的 LABEL（如 "序号 | LABEL | 周期" 中的
+    # 裸数字）不会出现在 content 的 "L<num>" 正则里；以 AI labels 为主，
+    # 再合并正则提取结果，统一成 L<num> 并去重。
+    labels: list[str] = []
+    seen_labels: set[str] = set()
+    for raw_label in [*lbl.labels, *extract_labels(hlr.content)]:
+        label = raw_label.strip().upper()
+        if not label:
+            continue
+        if not label.startswith("L"):
+            label = f"L{label}"
+        if label not in seen_labels:
+            seen_labels.add(label)
+            labels.append(label)
+
+    signal_category = classify_hlr(hlr.content)
+    # 表格式 SWHLR 的 LABEL 列只有裸数字时，classify_hlr 会落到
+    # A429隐式/逻辑非通信；既然 labeler 已给出 label，应走 A429 显式路径。
+    if labels and signal_category in ("A429隐式", "逻辑/非通信"):
+        signal_category = "A429显式"
+
     return HLRMatchProfile(
         hlr_id=hlr.requirement_id,
         content=hlr.content,
 
-        signal_category=classify_hlr(hlr.content),
-        labels=extract_labels(hlr.content),
+        signal_category=signal_category,
+        labels=labels,
         bit_fields=extract_bit_fields(hlr.content),
         sdi_value=extract_sdi(hlr.content),
         extracted_direction=extract_direction(hlr.content),
@@ -529,7 +554,7 @@ def _score_block(
     # 引用多个 LBL），任一与 block 的 SDIExpected 一致即得分。
     # 先于 direction 计算：SDI 值级命中（如 SDI=1 vs SDIExpected=1）是
     # 身份级命中证据，方向矛盾时用于 direction-soft 救援判定。
-    hlr_sdis = {m for m in _SDI_RE.findall(hlr_prof.content)}
+    hlr_sdis = extract_sdi_values(hlr_prof.content)
     dims["sdi"] = 0
     if hlr_sdis:
         for prof in block.profiles:
@@ -688,7 +713,7 @@ def _apply_hard_gates(
     # Only apply direction gate when direction extraction is unambiguous
     # AND not bidirectional (发送/接收 means both are plausible).
     dir_gate_active = hlr_dir in ("发送", "接收")
-    hlr_sdis = {m for m in _SDI_RE.findall(hlr_prof.content)}
+    hlr_sdis = extract_sdi_values(hlr_prof.content)
 
     filtered: list[tuple[int, dict[str, int], ICDBlock]] = []
     for total, dims, block in scored:
@@ -793,6 +818,13 @@ def _filter_sn_zero_within_label(
                     # 协议族块（SDI）即使 sn=0 也保留：其入围要么靠 HLR 显式
                     # 词元（6b 已给 sn=30），要么靠 ICD 位范围重叠门控——两者
                     # 都是证据级准入，不应被"同 label 已有 sn>0 数据块"误删。
+                    result.append((t, d, b))
+                elif d.get("bit_field", 0) >= 12:
+                    # bit_field>=12 表示 HLR 明确写出了该块的位偏移（12=仅
+                    # 偏移命中，20=偏移+宽度命中），是与 HLR 位声明直接对齐
+                    # 的证据，不属于"同 label 词元噪声"，同样保留。若 HLR 的
+                    # 位号因表格格式未被提取，则不会走到这里（见
+                    # hlr_classifier.extract_bit_fields 的表格位号提取）。
                     result.append((t, d, b))
         else:
             result.extend(entries)
@@ -1101,6 +1133,48 @@ def match_reverse(
 
     for hlr in hlr_reqs:
         lbl = hlr_labels.get(hlr.requirement_id)
+
+        # 内部接口前置过滤：内部通道（AMS 跨通道数据）与内部串行总线
+        # （全控制器共享：RS422/SCI/串口等）都不在 EoICD Pub/Sub 表中，
+        # 按 Label 号命中的 Block 信号名/位定义无法对应。直接按“无匹配 +
+        # 内部接口标注”处理，不进入 Block 评分，也不计入
+        # matched_block_keys；未标注 HLR 同样适用。
+        internal_kind = ""
+        if is_internal_channel_requirement(hlr.content, enhancements):
+            internal_kind = "channel"
+        elif is_internal_bus_requirement(hlr.content, enhancements):
+            internal_kind = "bus"
+        if internal_kind:
+            prof = build_hlr_profile(hlr, lbl) if lbl is not None else None
+            cat = prof.signal_category if prof is not None else ""
+            labels = list(prof.labels) if prof is not None else []
+            label_str = f"（labels: {', '.join(labels[:3])}）" if labels else ""
+            if internal_kind == "channel":
+                evidence = {"internal_channel": True, "labels": labels}
+                summary = (
+                    f"[内部接口] 内部通道数据{label_str}，"
+                    "不在 EoICD Pub/Sub 范围，按无匹配处理"
+                )
+            else:
+                evidence = {"internal_bus": True, "labels": labels}
+                summary = (
+                    f"[内部接口] 内部总线数据{label_str}，"
+                    "不在 EoICD Pub/Sub 范围，按无匹配处理"
+                )
+            results.append(HLRCoverageResult(
+                hlr_id=hlr.requirement_id,
+                hlr_content=hlr.content,
+                hlr_rationale=hlr.rationale,
+                signal_category=cat,
+                match_type="无匹配",
+                matched_profile_keys=[],
+                matched_profile_count=0,
+                match_evidence=evidence,
+                overall="unmatched",
+                summary=summary,
+            ))
+            continue
+
         if lbl is None:
             results.append(HLRCoverageResult(
                 hlr_id=hlr.requirement_id,
@@ -1108,7 +1182,7 @@ def match_reverse(
                 hlr_rationale=hlr.rationale,
                 match_type="无匹配",
                 overall="unmatched",
-                summary="HLR未标注",
+                summary="SWHLR未标注",
             ))
             continue
 
@@ -1155,7 +1229,6 @@ def match_reverse(
             else:
                 match_type = "待确定"
         elif cat == "A429显式" and hlr_prof.labels:
-            has_label_in_eoicd = False
             for label_str in hlr_prof.labels:
                 clean_label = label_str.strip().upper()
                 if not clean_label.startswith("L"):
@@ -1163,7 +1236,6 @@ def match_reverse(
                 prefix = clean_label + "/"
                 label_blocks = [block_index[k] for k in block_index if k.startswith(prefix)]
                 if label_blocks:
-                    has_label_in_eoicd = True
                     # Score all label-matched blocks without threshold filter,
                     # sort by score desc, so AI has signal context even for weak matches
                     raw_scored: list[tuple[int, dict[str, int], ICDBlock]] = []
@@ -1176,7 +1248,10 @@ def match_reverse(
                     raw_scored = _apply_hard_gates(hlr_prof, raw_scored, enhancements=enhancements)
                     scored = raw_scored
                     break
-            match_type = "待确定" if has_label_in_eoicd else "无匹配"
+            # Label 存在不等于有证据：候选可能全部被硬门控剔除（如方向
+            # 矛盾且 signal_name=0）。此时没有任何 Block 可交给 AI 裁判，
+            # 按无匹配处理，避免 0 证据的“待确定”进入裁判流程。
+            match_type = "待确定" if scored else "无匹配"
         else:
             match_type = "无匹配"
 
@@ -1269,6 +1344,10 @@ def match_reverse(
         "hlr_已匹配": sum(1 for r in results if r.match_type == "已匹配"),
         "hlr_待确定": sum(1 for r in results if r.match_type == "待确定"),
         "hlr_无匹配": sum(1 for r in results if r.match_type == "无匹配"),
+        "hlr_内部接口": sum(
+            1 for r in results
+            if is_internal_match_evidence(r.match_evidence)
+        ),
         "eoicd_blocks_total": len(all_block_keys),
         "eoicd_blocks_matched": len(matched_block_keys),
         "eoicd_blocks_unmatched": len(unmatched_keys),

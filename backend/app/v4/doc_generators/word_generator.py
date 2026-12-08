@@ -5,12 +5,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Optional
 
 from docx import Document
 from docx.shared import Pt, Cm, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.oxml.ns import qn
+
+from app.job_manager import raise_if_cancelled
+from app.v4.doc_generators.docx_cells import row_cells
+
+# 取消检查点间隔：逐行填表是纯 Python 循环，行边界即可响应终止
+# （取消是协作式的，见 app.job_manager.raise_if_cancelled）
+_CANCEL_CHECK_ROWS = 200
 
 
 def _set_cell_font(cell, text: str, bold: bool = False, size: int = 9, color=None):
@@ -28,7 +36,7 @@ def _set_cell_font(cell, text: str, bold: bool = False, size: int = 9, color=Non
 
 def _style_header_row(table, headers: list[str]):
     """Style the header row of a table."""
-    header_cells = table.rows[0].cells
+    header_cells = row_cells(table.rows[0])
     for i, h in enumerate(headers):
         _set_cell_font(header_cells[i], h, bold=True, size=9)
         shading = header_cells[i]._element.get_or_add_tcPr()
@@ -47,10 +55,10 @@ _STATUS_LABELS = {
 }
 
 _STATUS_DESCRIPTIONS = [
-    ("已覆盖", "SWHLR 中明确声明了与 ICD 定义一致的技术内容，ICD 接口要求在 SWHLR 中正确落实。"),
-    ("不一致", "SWHLR 中的声明与 ICD 定义存在矛盾，如数据类型、位含义、方向、数值范围等不一致，需要修正。"),
-    ("需确认", "SWHLR 与 ICD 之间存在模糊或不确定的对应关系，或匹配的 ICD Block 与 SWHLR 内容不直接相关，需人工审查。"),
-    ("无匹配", "匹配阶段未在 EoICD 中找到对应的 ICD 信号定义，可能为 SWHLR 超出 ICD 范围的内容，需人工确认。"),
+    ("已覆盖", "SWHLR 中明确声明了与 EoICD 定义一致的技术内容，EoICD 接口要求在 SWHLR 中正确落实。"),
+    ("不一致", "SWHLR 中的声明与 EoICD 定义存在矛盾，如数据类型、位含义、方向、数值范围等不一致，需要修正。"),
+    ("需确认", "SWHLR 与 EoICD 之间存在模糊或不确定的对应关系，或匹配的 EoICD Block 与 SWHLR 内容不直接相关，需人工审查。"),
+    ("无匹配", "匹配阶段未在 EoICD 中找到对应的信号定义，可能为 SWHLR 超出 EoICD 范围的内容，需人工确认。"),
 ]
 
 _MODEL_DISPLAY = {
@@ -89,6 +97,7 @@ def generate_consistency_report(
     reverse_report_path: Path,
     output_path: Path,
     model: str = "deepseek",
+    total_tokens: Optional[int] = None,
 ) -> None:
     """Generate single-model consistency analysis Word report.
 
@@ -99,6 +108,8 @@ def generate_consistency_report(
         reverse_report_path: Path to reverse_report.json
         output_path: Where to write the .docx file
         model: Which model's results to extract ("deepseek", "minimax", "qwen")
+        total_tokens: 该模型（provider）的累计 token 用量；None 表示未统计
+            （如 CLI），不写该行
     """
     data = json.loads(reverse_report_path.read_text(encoding="utf-8"))
     summary = data.get("summary", {})
@@ -148,6 +159,7 @@ def generate_consistency_report(
         status_counts[status] = status_counts.get(status, 0) + 1
 
     # ── Build Word document ──
+    print(f"  Generating consistency report ({len(detailed)} rows)...")
     doc = Document()
 
     section = doc.sections[0]
@@ -163,6 +175,8 @@ def generate_consistency_report(
         f"生成时间: {data.get('generated_at', 'N/A')[:19]}\n"
         f"裁判模型: {model_display} (单模型)"
     )
+    if total_tokens is not None:
+        doc.add_paragraph(f"本模型 Token 用量: {total_tokens:,}")
 
     # ═══════════════════════════════════════════
     # Section 1: 判定结果概览表
@@ -197,9 +211,10 @@ def generate_consistency_report(
     _set_cell_font(row.cells[2], "100%")
 
     for row_obj in ot.rows:
-        row_obj.cells[0].width = Cm(6.0)
-        row_obj.cells[1].width = Cm(2.0)
-        row_obj.cells[2].width = Cm(2.0)
+        cells = row_cells(row_obj)
+        cells[0].width = Cm(6.0)
+        cells[1].width = Cm(2.0)
+        cells[2].width = Cm(2.0)
 
     doc.add_page_break()
 
@@ -209,14 +224,18 @@ def generate_consistency_report(
     doc.add_heading("二、分析明细", level=2)
     doc.add_paragraph(f"共 {total} 条记录（仅展示 {model_display} 裁判结果）")
 
-    detail_headers = ["序号", "SWHLR ID", "判定结果", "ICD Block", "分析摘要", "置信度"]
+    detail_headers = ["序号", "SWHLR ID", "判定结果", "EoICD Block", "分析摘要", "置信度"]
     dt = doc.add_table(rows=1, cols=len(detail_headers))
     dt.style = "Table Grid"
     dt.alignment = WD_TABLE_ALIGNMENT.CENTER
     _style_header_row(dt, detail_headers)
 
     for i, entry in enumerate(detailed, 1):
+        # 取消检查点：本循环是纯 Python，行边界即可响应终止
+        if i % _CANCEL_CHECK_ROWS == 0:
+            raise_if_cancelled()
         row = dt.add_row()
+        cells = row_cells(row)
         status = entry["status"]
         color = _STATUS_COLORS.get(status)
 
@@ -225,18 +244,19 @@ def generate_consistency_report(
 
         conf_str = f"{entry['confidence']:.2f}" if entry["confidence"] > 0 else "—"
 
-        _set_cell_font(row.cells[0], str(i))
-        _set_cell_font(row.cells[1], entry["hlr_id"])
-        _set_cell_font(row.cells[2], _STATUS_LABELS.get(status, status),
+        _set_cell_font(cells[0], str(i))
+        _set_cell_font(cells[1], entry["hlr_id"])
+        _set_cell_font(cells[2], _STATUS_LABELS.get(status, status),
                        bold=True, color=color)
-        _set_cell_font(row.cells[3], block_str, size=7)
-        _set_cell_font(row.cells[4], entry["analysis"], size=8)
-        _set_cell_font(row.cells[5], conf_str)
+        _set_cell_font(cells[3], block_str, size=7)
+        _set_cell_font(cells[4], entry["analysis"], size=8)
+        _set_cell_font(cells[5], conf_str)
 
     col_widths = [0.8, 5.0, 1.9, 4.5, 12.0, 1.2]
     for row_obj in dt.rows:
+        cells = row_cells(row_obj)
         for i, w in enumerate(col_widths):
-            row_obj.cells[i].width = Cm(w)
+            cells[i].width = Cm(w)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))

@@ -24,21 +24,38 @@ import json
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, Future
+from functools import partial
 from pathlib import Path
+
+import requests
 
 from app.v4.comparison.semantic_judge import (
     _append_bit_assembly_derivation,
     _append_bit_range_derivation,
+    _append_sdi_layout_note,
+    _append_side_views,
     _extract_json,
+    _http_error_type,
 )
+from app.v4.comparison.ssm_knowledge import append_ssm_knowledge
+from app.v4.matching.glossary_index import append_glossary_section
 from app.v4.config import JUDGE_PROVIDERS
+from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
+from app.v4.degradation.budget import CaseBudget
 from app.v4.degradation.config import DegradationConfig
 from app.v4.degradation.concurrency import (
     _get_drain_executor,
     _submit_with_gate,
 )
 from app.v4.degradation.fallback import classify_exception, make_error_judgment
+from app.job_manager import report_progress
 from app.v4.llm import get_llm
+from app.v4.llm.deadline import Deadline
+from app.v4.llm.streaming import (
+    StreamAborted,
+    StreamHTTPError,
+    StreamInterrupted,
+)
 from app.v4.llm_cache import KIND_RE_REVIEW, compute_key, resolve_model
 from app.v4.models import (
     ConsensusOutput,
@@ -109,7 +126,7 @@ def _build_re_review_user_prompt(
     hlr = case.hlr_requirement
 
     # ── HLR (implementation to check) ──
-    parts.append("## 软件高层需求 (HLR)")
+    parts.append("## 软件高层需求 (SWHLR)")
     parts.append(f"- ID: {hlr.get('hlr_id', 'N/A')}")
     parts.append(f"- 内容: {hlr.get('content', 'N/A')}")
     if hlr.get("rationale"):
@@ -118,18 +135,31 @@ def _build_re_review_user_prompt(
         parts, hlr.get('content', ''), case.matched_profiles
     )
     _append_bit_range_derivation(parts, hlr.get('content', ''))
+    append_ssm_knowledge(
+        parts, hlr.get('content', ''), case.matched_profiles
+    )
+    append_glossary_section(parts, case.glossary_hits)
     parts.append("")
 
     # ── ICD Block (benchmark) ──
     if case.matched_profiles:
-        parts.append("## EoICD 信号块（ICD 基准定义）")
+        parts.append("## EoICD 信号块（基准定义）")
         for i, blk in enumerate(case.matched_profiles, 1):
-            parts.append(f"### ICD Block {i}: {blk.get('signal_family', 'N/A')}")
+            parts.append(f"### EoICD Block {i}: {blk.get('signal_family', 'N/A')}")
             merged = blk.get("merged_attributes", {}) or {}
-            parts.append(f"- Label号: {merged.get('Label', 'N/A')}")
-            parts.append(
-                f"- 方向: {merged.get('方向', merged.get('Direction', 'N/A'))}"
+            label = blk.get("label") or merged.get("Label", "N/A")
+            direction = (
+                blk.get("direction")
+                or merged.get("方向", merged.get("Direction", "N/A"))
             )
+            parts.append(f"- Label号: {label}")
+            parts.append(f"- 方向: {direction}")
+            sources = blk.get("sources") or []
+            if sources:
+                parts.append(f"- 数据来源表: {', '.join(sources)}")
+            words = blk.get("words") or []
+            if words:
+                parts.append(f"- 所属 A429 word: {', '.join(words)}")
             parts.append(f"- 数据类型: {merged.get('DataFormatType', 'N/A')}")
             parts.append(
                 f"- Bit 偏移/宽度: {merged.get('BitOffsetWithinDS', 'N/A')}"
@@ -140,6 +170,57 @@ def _build_re_review_user_prompt(
                 f"~{merged.get('FullScaleRngMax', 'N/A')}"
             )
             parts.append(f"- 单位: {merged.get('Units', 'N/A')}")
+
+            # 分侧原始定义：初判 prompt 已给出，复查必须同样可见，否则
+            # 复查模型会把合并值误当成单侧定义而翻转结论。
+            _append_side_views(parts, blk.get("side_views") or [])
+
+            # 状态/编码与子信号明细：初判时裁判能看到 OneState/ZeroState，
+            # 复查 prompt 原先只列 Label/方向/类型/位/范围/单位，导致复查
+            # 模型在缺少状态定义的情况下重判（如把 有效/无效 判成不一致）。
+            sub_signals = blk.get("sub_signals", []) or []
+            if sub_signals:
+                parts.append(
+                    "- 上述数据类型/位偏移/宽度/取值范围/单位为信号级公共属性"
+                    "（Block 内合并参考值），针对某个子信号的声明以子信号明细为准。"
+                )
+                parts.append("- 字内子信号明细:")
+                for ss in sub_signals:
+                    details = []
+                    if ss.get("coded_set"):
+                        details.append(f"CodedSet={ss['coded_set']}")
+                    if (
+                        ss.get("one_state") is not None
+                        or ss.get("zero_state") is not None
+                    ):
+                        details.append(
+                            f"OneState={ss.get('one_state', '—')} / "
+                            f"ZeroState={ss.get('zero_state', '—')}"
+                        )
+                    detail_suffix = f"（{'；'.join(details)}）" if details else ""
+                    parts.append(
+                        f"  - {ss.get('dp_name', '?')}: "
+                        f"bit{ss.get('bit_offset', '?')}, "
+                        f"{ss.get('size', '?')}bit, "
+                        f"{ss.get('dtype', '?')}{detail_suffix}"
+                    )
+            for attr in ("OneState", "ZeroState", "CodedSet", "SDIExpected"):
+                if attr in merged:
+                    parts.append(f"- {attr}: {merged.get(attr)}")
+
+            # 同 word 协议字段（初判 prompt 已给出，复查也必须看到，否则
+            # 复查模型会因缺少 SDI/LABEL 位布局而把 SDI 位判成缺失）。
+            proto_fields = blk.get("word_protocol_fields", []) or []
+            if proto_fields:
+                parts.append("- 同 word 协议字段（EoICD 位偏移锚点，仅作比对上下文）:")
+                for pf in proto_fields:
+                    name = pf.get("name", "?")
+                    attrs = pf.get("attrs", {}) or {}
+                    parts.append(
+                        f"  - {name}: "
+                        + ", ".join(f"{k} = {v}" for k, v in attrs.items())
+                    )
+            _append_sdi_layout_note(parts, merged, proto_fields)
             parts.append("")
     else:
         parts.append("## EoICD 信号块")
@@ -166,7 +247,7 @@ def _build_re_review_user_prompt(
     # ── Reflection guidance (generic, no agent-specific failure analysis) ──
     parts.append("## 反思引导")
     parts.append(
-        "- 反思你之前的判断：是否存在对 HLR 属性的误解？是否忽略了 ICD 中的某些关键定义？"
+        "- 反思你之前的判断：是否存在对 SWHLR 属性的误解？是否忽略了 EoICD 中的某些关键定义？"
     )
     parts.append("- 判断 B 和 C 的分析中，是否有你没有考虑到的关键证据？")
     parts.append("- 三个判断识别的差异点分别是什么？核心分歧在哪里？")
@@ -181,71 +262,105 @@ def _build_re_review_user_prompt(
 # ============================================================
 
 
-def _call_re_review_api(
-    llm,
-    system_prompt: str,
-    user_prompt: str,
-    agent_name: str,
-) -> dict:
-    """Call the re-review LLM and return a fresh judgment dict.
-
-    Retries up to 3 times on parse / API errors (2 retries), with a 1-second
-    backoff. On terminal failure the returned dict is marked with
-    ``coverage_status == "error"`` and an empty analysis so the caller can
-    still write it back without breaking the overall flow.
-    """
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
-
-    for attempt in range(3):
-        try:
-            response = llm.chat(messages=messages, **RE_REVIEW_PARAMS)
-            content = _extract_json(response["content"])
-            data = json.loads(content)
-            return {
-                "agent_name": agent_name,
-                "coverage_status": data.get("coverage_status", "needs_review"),
-                "difference_type": data.get("difference_type", "需确认"),
-                "missing_points": data.get("missing_points", []) or [],
-                "inconsistent_points": data.get("inconsistent_points", []) or [],
-                "analysis": data.get("analysis", ""),
-                "suggested_action": data.get("suggested_action", ""),
-                "confidence": float(data.get("confidence", 0.5)),
-                "raw_response": "",
-            }
-        except Exception as exc:  # noqa: BLE001 — broad on purpose: re-review
-            # is best-effort per provider; we never want one bad provider to
-            # abort the whole re-review loop.
-            if attempt < 2:
-                time.sleep(1.0)
-                continue
-            return {
-                "agent_name": agent_name,
-                "coverage_status": "error",
-                "difference_type": "",
-                "missing_points": [],
-                "inconsistent_points": [],
-                "analysis": f"API error after retries: {exc}",
-                "suggested_action": "",
-                "confidence": 0.0,
-                "raw_response": "",
-            }
-
-    # Unreachable in practice — the loop above returns on every path — but
-    # kept for type-checker happiness.
+def _re_review_error(agent_name: str, error_type: str, message: str) -> dict:
     return {
         "agent_name": agent_name,
         "coverage_status": "error",
         "difference_type": "",
         "missing_points": [],
         "inconsistent_points": [],
-        "analysis": "Max retries exceeded",
+        "analysis": f"[{error_type}] {message}",
         "suggested_action": "",
         "confidence": 0.0,
         "raw_response": "",
+        "error_type": error_type,
     }
+
+
+def _call_re_review_api(
+    llm,
+    system_prompt: str,
+    user_prompt: str,
+    agent_name: str,
+    *,
+    budget: Deadline | None = None,
+    json_max_retries: int = 1,
+) -> dict:
+    """Call the re-review LLM and return a fresh judgment dict.
+
+    Transport retries live in ``chat_with_retry``; this layer retries only
+    invalid JSON. On terminal failure the returned dict is marked with
+    ``coverage_status == "error"`` and carries ``error_type`` so the caller
+    can still write it back without breaking the overall flow.
+    """
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    for attempt in range(json_max_retries + 1):
+        try:
+            response = llm.chat(
+                messages=messages, deadline=budget, **RE_REVIEW_PARAMS
+            )
+        except StreamHTTPError as exc:
+            return _re_review_error(
+                agent_name, _http_error_type(exc.status_code), str(exc)
+            )
+        except StreamAborted as exc:
+            return _re_review_error(agent_name, "STREAM_ABORTED", str(exc))
+        except StreamInterrupted as exc:
+            return _re_review_error(agent_name, exc.error_type, str(exc))
+        except requests.Timeout as exc:
+            return _re_review_error(agent_name, "TIMEOUT", str(exc))
+        except requests.RequestException as exc:
+            return _re_review_error(agent_name, "NETWORK", str(exc))
+        except Exception as exc:  # noqa: BLE001 — broad on purpose: re-review
+            # is best-effort per provider; we never want one bad provider to
+            # abort the whole re-review loop.
+            return _re_review_error(agent_name, "UNKNOWN", str(exc))
+
+        try:
+            content = _extract_json(response["content"])
+            data = json.loads(content)
+        except (
+            json.JSONDecodeError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            if response.get("finish_reason") == "length":
+                return _re_review_error(
+                    agent_name,
+                    "TRUNCATED",
+                    f"finish_reason=length: {exc}",
+                )
+            if attempt < json_max_retries and (
+                budget is None or not budget.hard_expired()
+            ):
+                time.sleep(1.0)
+                continue
+            return _re_review_error(
+                agent_name, "BAD_OUTPUT", f"JSON parse error: {exc}"
+            )
+
+        return {
+            "agent_name": agent_name,
+            "coverage_status": data.get("coverage_status", "needs_review"),
+            "difference_type": data.get("difference_type", "需确认"),
+            "missing_points": data.get("missing_points", []) or [],
+            "inconsistent_points": data.get("inconsistent_points", []) or [],
+            "analysis": data.get("analysis", ""),
+            "suggested_action": data.get("suggested_action", ""),
+            "confidence": float(data.get("confidence", 0.5)),
+            "raw_response": "",
+            "error_type": "",
+        }
+
+    # Unreachable in practice — the loop above returns on every path — but
+    # kept for type-checker happiness.
+    return _re_review_error(agent_name, "UNKNOWN", "Max retries exceeded")
 
 
 def _make_re_review_prompt(
@@ -274,6 +389,7 @@ def _call_one_re_review(
     original_judgments: dict[str, dict],
     provider: str,
     system_prompt: str,
+    deadline: Deadline | None = None,
 ) -> dict:
     """Sync wrapper for one provider's re-review call.
 
@@ -288,6 +404,7 @@ def _call_one_re_review(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         agent_name=provider,
+        budget=deadline,
     )
 
 
@@ -304,6 +421,7 @@ def re_review_judgments(
     providers: list[str] | None = None,
     cache=None,
     tracker=None,
+    dynamic: DynamicConcurrency | None = None,
 ) -> tuple[MultiJudgeOutput, set[str]]:
     """Re-review every low-confidence (1★/2★) case with each judging provider.
 
@@ -344,16 +462,27 @@ def re_review_judgments(
 
     system_prompt = load_prompt("re_review")
 
-    re_review_meta: list[dict] = []
-    re_reviewed_count = 0
+    # case 维度并行：同一任务同一时刻只处于一个阶段，峰值只取决于
+    # case_concurrency。每个 case 内部仍沿用「每 provider 一个 future + 共享
+    # inflight 信号量」的既有背压，因此并发 case 共享同一份预算。
+    cfg = DegradationConfig.from_env()
+    # ADR-012：Celery 模式下使用全局公平分配的动态额度；inline / CLI 仍用 env。
+    workers = (
+        max(1, int(dynamic.max_workers))
+        if dynamic is not None
+        else max(1, int(cfg.case_concurrency))
+    )
+    ordered_ids = sorted(low_confidence_ids)
+    case_total = len(ordered_ids)
+    completed = 0
 
-    for case_id in sorted(low_confidence_ids):
+    def _re_review_one(case_id: str) -> dict | None:
         mjr = mjr_map.get(case_id)
         case = case_map.get(case_id)
         if mjr is None or case is None:
             # Nothing to re-review — likely a stale consensus entry. Skip
             # silently so a partial pipeline state does not break the run.
-            continue
+            return None
 
         original_judgments: dict[str, dict] = dict(mjr.judgments or {})
 
@@ -397,14 +526,22 @@ def re_review_judgments(
         # time dropped from sum → max). Reuses the Step 4 executor +
         # inflight semaphore so concurrent re-review tasks share the same
         # backpressure gate as multi-agent.
-        cfg = DegradationConfig.from_env()
         futures: dict[Future, str] = {}
+        # Per-case budget: re-review has no drain, so hard == wait — a worker
+        # that outlives the case self-stops instead of running unattended.
+        now = time.monotonic()
+        budget = CaseBudget(
+            start=now,
+            wait_deadline=now + cfg.case_total_timeout,
+            hard_deadline=now + cfg.case_total_timeout,
+        )
         if miss:
             executor = _get_drain_executor()
+            call = partial(_call_one_re_review, deadline=budget)
             futures = {
                 _submit_with_gate(
                     executor,
-                    _call_one_re_review,
+                    call,
                     case,
                     original_judgments,
                     p,
@@ -417,7 +554,7 @@ def re_review_judgments(
         # extra" — re-review needs every provider's fresh judgment to
         # replace the original, so timeout should force-quit stragglers
         # rather than hold the case hostage).
-        deadline = time.monotonic() + cfg.case_total_timeout
+        deadline = budget.wait_deadline
         # dict(original_judgments) 已含全部 provider 键，后续赋值只覆盖不改序
         new_judgments: dict[str, dict] = dict(original_judgments)
         for p, j in hit.items():
@@ -426,9 +563,11 @@ def re_review_judgments(
             new_judgments[p] = nj
 
         pending = set(futures.keys())
+        ok_count = timeout_count = error_count = 0
         while pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                timeout_count = len(pending)
                 for f in pending:
                     p = futures[f]
                     new_judgments[p] = make_error_judgment(
@@ -443,10 +582,15 @@ def re_review_judgments(
                 try:
                     nj = f.result()
                 except Exception as exc:  # noqa: BLE001 — broad on purpose
+                    error_count += 1
                     new_judgments[p] = make_error_judgment(
                         p, f"re-review error: {exc}", classify_exception(exc)
                     )
                 else:
+                    if not isinstance(nj, dict) or nj.get("coverage_status") == "error":
+                        error_count += 1
+                    else:
+                        ok_count += 1
                     # Always stamp the provider name explicitly — guards
                     # against an LLM echoing a different ``agent_name``.
                     nj["agent_name"] = p
@@ -464,21 +608,38 @@ def re_review_judgments(
 
         mjr.judgments = new_judgments
 
-        re_review_meta.append(
-            {
-                "case_id": case_id,
-                "original_judgments": original_judgments,
-                "re_review_judgments": new_judgments,
-            }
-        )
-        re_reviewed_count += 1
-
         cache_note = f" (hit={len(hit)}/{len(active_providers)})" if hit else ""
         print(
-            f"  [re-review] {case_id}: re-reviewed "
-            f"{len(active_providers)} providers{cache_note}",
+            f"  [re-review] {case_id}: attempted={len(futures)} "
+            f"ok={ok_count} timeout={timeout_count} error={error_count}"
+            f"{cache_note}",
             file=sys.stderr,
         )
+        return {
+            "case_id": case_id,
+            "original_judgments": original_judgments,
+            "re_review_judgments": new_judgments,
+        }
+
+    def _on_re_reviewed(_pos: int, _case_id: str, _entry: dict | None) -> None:
+        # 进度按「已完成 case 数」上报；回调在主线程执行，串行/并行语义一致。
+        nonlocal completed
+        completed += 1
+        report_progress(case_index=completed, case_total=case_total)
+
+    entries = run_parallel_ordered(
+        ordered_ids,
+        _re_review_one,
+        max_workers=workers,
+        thread_name_prefix="re-review-case",
+        on_result=_on_re_reviewed,
+        limit_provider=dynamic.limit_provider if dynamic else None,
+        acquire_lease=dynamic.acquire_lease if dynamic else None,
+        release_lease=dynamic.release_lease if dynamic else None,
+    )
+    # 结果已按输入顺序归位，meta 顺序与 sorted(low_confidence_ids) 一致
+    re_review_meta = [entry for entry in entries if entry is not None]
+    re_reviewed_count = len(re_review_meta)
 
     if re_reviewed_count == 0:
         # No actionable cases — write nothing and leave files untouched.

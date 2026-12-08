@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Optional
 
 from docx import Document
 from docx.shared import Pt, Cm, RGBColor
@@ -12,6 +13,13 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_TABLE_ALIGNMENT
 from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
+
+from app.job_manager import raise_if_cancelled
+from app.v4.doc_generators.docx_cells import row_cells
+
+# 取消检查点间隔：逐行填表是纯 Python 循环，行边界即可响应终止
+# （取消是协作式的，见 app.job_manager.raise_if_cancelled）
+_CANCEL_CHECK_ROWS = 200
 
 
 def _set_cell_font(cell, text: str, bold: bool = False, size: int = 9, color=None):
@@ -29,7 +37,7 @@ def _set_cell_font(cell, text: str, bold: bool = False, size: int = 9, color=Non
 
 def _style_header_row(table, headers: list[str]):
     """Style the header row of a table."""
-    header_cells = table.rows[0].cells
+    header_cells = row_cells(table.rows[0])
     for i, h in enumerate(headers):
         _set_cell_font(header_cells[i], h, bold=True, size=9)
         shading = header_cells[i]._element.get_or_add_tcPr()
@@ -145,6 +153,7 @@ def generate_consensus_report(
     consensus_path: Path,
     match_path: Path,
     output_path: Path,
+    total_tokens: Optional[int] = None,
 ) -> None:
     """Generate a multi-model consensus analysis Word document.
 
@@ -234,6 +243,8 @@ def generate_consensus_report(
     doc.add_paragraph(
         f"生成时间: {consensus_data.get('generated_at', 'N/A')[:19]}"
     )
+    if total_tokens is not None:
+        doc.add_paragraph(f"总 Token 用量: {total_tokens:,}")
 
     # ── Summary section ──
     doc.add_heading("一、差异分析总结", level=2)
@@ -387,7 +398,7 @@ def generate_consensus_report(
         f"{_star_str(1)} 星条目（三方分歧）：三方各持不同意见，建议人工逐条复核并做出最终判断。",
         f"{_star_str(1)} 星条目（仅单源）：仅 1 个模型有效（其余模型调用失败），结论仅供参考，建议人工确认。",
         f"{_star_str(1)} 星条目（全部失效）：全部模型调用失败，AI 结论不可用，必须人工复核。",
-        "无匹配 条目：匹配层未找到对应EoICD信号，需确认HLR是否属于ICD接口范畴。",
+        "无匹配 条目：匹配层未找到对应EoICD信号，需确认SWHLR是否属于EoICD接口范畴。",
     ]
     for s in suggestions:
         doc.add_paragraph(s, style="List Bullet")
@@ -401,7 +412,7 @@ def generate_consensus_report(
     doc.add_paragraph(f"共 {len(merged_all)} 条记录"
                       f"（{judged_count} 条已裁判 + {no_match_count} 条无匹配）")
 
-    headers = ["序号", "SWHLR ID", "判定", "ICD Block",
+    headers = ["序号", "SWHLR ID", "判定", "EoICD Block",
                "不一致属性", "分析摘要", "共识", "星级"]
 
     status_labels = {
@@ -431,6 +442,7 @@ def generate_consensus_report(
     ]
 
     seq = 0
+    print(f"  Generating consensus report ({len(merged_all)} rows)...")
     for _group_key, heading_title, pred in sections:
         group = [m for m in merged_all if pred(m)]
         if not group:
@@ -445,6 +457,9 @@ def generate_consensus_report(
 
         for m in group:
             seq += 1
+            # 取消检查点：本循环是纯 Python，行边界即可响应终止
+            if seq % _CANCEL_CHECK_ROWS == 0:
+                raise_if_cancelled()
             row = table.add_row()
             status = m["final_coverage_status"]
             agreement = m["agreement_level"]
@@ -467,25 +482,27 @@ def generate_consensus_report(
             else:
                 attr_str = "—"
 
-            _set_cell_font(row.cells[0], str(seq))
-            _set_cell_font(row.cells[1], m["hlr_id"])
-            _set_cell_font(row.cells[2], status_cn, bold=True, color=status_colors.get(status_cn))
-            _set_cell_font(row.cells[3], blocks_str, size=7)
-            _set_cell_font(row.cells[4], attr_str, size=7)
-            _set_cell_font(row.cells[5], m["final_analysis"], size=8)
+            cells = row_cells(row)
+            _set_cell_font(cells[0], str(seq))
+            _set_cell_font(cells[1], m["hlr_id"])
+            _set_cell_font(cells[2], status_cn, bold=True, color=status_colors.get(status_cn))
+            _set_cell_font(cells[3], blocks_str, size=7)
+            _set_cell_font(cells[4], attr_str, size=7)
+            _set_cell_font(cells[5], m["final_analysis"], size=8)
             if is_nm:
-                _set_cell_font(row.cells[6], "—")
-                _set_cell_font(row.cells[7], "—")
+                _set_cell_font(cells[6], "—")
+                _set_cell_font(cells[7], "—")
             else:
-                _set_cell_font(row.cells[6], consensus_label, color=consensus_color)
-                _set_cell_font(row.cells[7], _star_str(stars), bold=True, size=10,
+                _set_cell_font(cells[6], consensus_label, color=consensus_color)
+                _set_cell_font(cells[7], _star_str(stars), bold=True, size=10,
                                color=RGBColor(0xCC, 0x88, 0x00))
 
         # 设置明细表列宽
         detail_col_widths = [1.18, 4.61, 1.46, 5.1, 2.11, 9.93, 1.76, 1.93]
         for row_obj in table.rows:
+            cells = row_cells(row_obj)
             for i, w in enumerate(detail_col_widths):
-                row_obj.cells[i].width = Cm(w)
+                cells[i].width = Cm(w)
         _set_table_layout_fixed(table)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

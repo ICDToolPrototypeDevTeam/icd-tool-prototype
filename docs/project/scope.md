@@ -1,24 +1,28 @@
 # 项目范围说明
 
-本文档用于说明 **ICD工具原型** 的项目范围、输入输出边界和当前版本限制。当前版本仅保留 V4 反向管线；V3 旧范围已随 V3 代码移除（见 ADR-002）。
+本文档用于说明 **ICD工具原型** 的项目范围、输入输出边界和当前版本限制。当前版本包含 V4 反向管线（HLR→EoICD 正确性比对）与正向完整性分析管线（EoICD→HLR 漏写检查）；V3 旧范围已随 V3 代码移除（见 ADR-002）。
 
 ## 1. 项目定位
 
-ICD工具原型 是一套「**反向**」覆盖性分析工具：从软件高层需求（HLR）出发，判断每条 HLR 是否在 EoICD 文档（PubSub Excel）里有对应的接口定义；如缺失或不匹配，输出差异报告。
+ICD工具原型 是一套双向覆盖性分析工具：
+
+- **反向**（HLR → EoICD）：从软件高层需求（HLR）出发，判断每条 HLR 是否在 EoICD 文档（PubSub Excel）里有对应的接口定义；如缺失或不匹配，输出差异报告；
+- **正向**（EoICD → HLR）：从 EoICD 源文件出发，检查每个业务对象是否在 HLR 正文中被对应描述，识别漏写并输出完整性分析报告与明细。
 
 当前版本定位为本地演示原型，重点验证以下能力：
 
-1. EoICD PubSub Excel 与 HLR Word 解析；
+1. EoICD PubSub Excel 与 HLR 需求文件（.docx / .xlsx）解析；
 2. HLR 需求 AI 标注；
 3. HLR→EoICD 反向匹配（含追溯表预筛选）；
 4. 多模型裁判与 Review Agent 共识评分；
-5. 条目化清单（xlsx）与差异分析报告（docx）输出。
+5. 条目化清单（xlsx）与差异分析报告（docx）输出；
+6. EoICD→HLR 多 judge 正向完整性分析（含追溯范围分析）。
 
 ## 2. 当前支持范围
 
 工具输入包括：
 
-1. **HLR Word 文档**（必填）：从「软件需求」章节下的 8 行 × 2 列需求表中提取字段，命名为 `hlr_word_file`。
+1. **HLR 需求文件**（必填）：反向管线支持 .docx（从「软件需求」章节下的需求表中提取字段）与 .xlsx 需求清单（按 Sheet 表头定位字段，表头映射复用各控制器 profile 的 `field_map`；其他系统通过自定义表格样式手动标注，详见第 8.2.2 节）；正向管线支持 .docx 与 .xlsx 扁平需求清单；统一命名为 `hlr_word_file`。
 2. **EoICD Publisher PubSub Excel**（与 Subscriber 二选一）：`.xlsx`，命名为 `eoicd_publisher_file`。
 3. **EoICD Subscriber PubSub Excel**（与 Publisher 二选一）：`.xlsx`，命名为 `eoicd_subscriber_file`。
 4. **追溯 Excel**（可选，0-N 个）：设备→HLR / 设备→ICD 追溯表，启用预筛选时必填，命名为 `traceability_files`。
@@ -30,11 +34,47 @@ ICD工具原型 是一套「**反向**」覆盖性分析工具：从软件高层
 3. `EoICD与SWHLR单模型差异分析报告_MiniMax.docx` — MiniMax 单模型裁判结论（当前 mock fallback）。
 4. `EoICD与SWHLR单模型差异分析报告_Qwen.docx` — Qwen 单模型裁判结论（当前 mock fallback）。
 5. `EoICD与SWHLR多模型差异分析报告.docx` — 3 模型共识 + Review Agent 复核 + 星级 1-3。
-6. 7 个内部 JSON 中间产物（按 ADR-001 D7 **不**作为下载 API 暴露）：
+6. 7 个内部 JSON 中间产物（按 ADR-001 D7 **不**作为下载 API 暴露；唯一例外：`reverse_matches.json` 按用户要求开放**只读查看**入口——历史结果页新标签页内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节）：
    - `multi_judge_results.json` / `consensus_results.json` / `reverse_matches.json` / `reverse_report.json`
    - `eoicd_requirements.json` / `hlr_requirements.json` / `hlr_labels.json`
 
 > **说明**：EoICD PubSub Excel 解析阶段会生成**多层级属性**（HL 高层 / DP 数据点 / RP 接收参数，带 `layer_type` / `side`）；后续 `SignalProfile` 聚类才**只取 leaf 层 DP/RP 条目**（`layer_type ∈ {DP, RP}`，见 `matching/signal_profiler.py`）。
+
+### 2.1 用户登录、账号隔离与四种角色（阶段 A，ADR-007 / ADR-010 / ADR-011）
+
+当前范围新增以下能力：
+
+1. **用户登录**：用户名 + 密码登录，登录态通过 HttpOnly Cookie 保持；账号由管理员创建、重置密码、锁定 / 解锁、设置密级、软删除，不开放自注册、邮箱验证、找回密码邮件、单点登录或 LDAP/AD 对接。
+2. **四种角色**：业务用户（默认）、系统管理员、授权管理员、审计管理员；一人一角色，旧字段 `is_superuser` 保留兼容并由角色派生。
+3. **账号隔离**：除管理员外，每个账号只能查看、下载、继续、终止、放弃自己的任务与结果，不能删除任务（历史删除仅管理员）；管理员可查看、下载、终止、删除全部账号的任务与结果。
+4. **旧任务归属**：升级前已存在的任务目录没有归属信息，只对管理员可见、可下载、可删除；不做事后批量迁移。
+5. **全局配置权限**：模型设置（`/settings`）仅管理员可读写；HLR 表格样式的新建 / 修改 / 删除仅管理员可操作，普通用户可查看、扫描、试解析 HLR 样式。
+6. **前端入口**：登录页、登录守卫、当前用户展示与退出登录、管理员用户管理与组织机构页、授权审批页、审计中心与审计管理员日志页；非管理员不显示模型设置、用户管理、组织机构、历史删除与 HLR 样式写入入口；登录后按角色跳转（授权管理员进入授权审批，审计管理员进入审计中心）。
+
+### 2.2 审计管理员与审计日志（ADR-010）
+
+1. **审计管理员**：可查看业务用户、系统管理员与授权管理员的登录日志、操作日志，以及系统运行状态；只能使用审计中心（登录 / 登出 / 本人信息 / 健康检查以外接口 403）。
+2. **系统管理员**：不可进入审计中心（页面与接口均 403），保留业务与账号 / 组织管理权限；账号与组织写操作需授权管理员审批。
+3. **日志信息项**：时间（展示为北京时间）、IP、客户端、操作人 / 角色、操作模块、操作类型、操作内容、操作结果、对象、详情、错误信息、耗时；模块 / 动作 / 角色 / 结果等代码值统一翻译为中文，支持中文关键词检索。
+4. **查询能力**：按时间范围、类别、模块、动作、结果、操作人、角色、IP、关键词组合查询；服务端分页；日志明细抽屉查看。
+5. **系统运行监控**：API 容器与 Worker 容器的内存 / CPU、任务进程数与各任务资源占用、运行中任务按用户聚合、Redis 队列、Mongo / Redis 健康与延迟、最近 1 小时趋势；阈值内存 75% / 90%、CPU 85% / 95%、磁盘 80% / 90%、Worker 心跳 15s。
+6. **保留与边界**：审计日志永久保留，v1 不提供删除与 CSV 导出；不记录密码、令牌、Cookie、API Key 与文件内容；不挂载 `docker.sock`、不做宿主机级监控；任务级资源只展示不设阈值。
+
+### 2.3 三员分立与授权审批（ADR-011）
+
+1. **授权管理员**：严格独立账号，只能审批系统管理员提交的变更申请，并只读查看审计管理员自身的登录 / 操作日志；不能使用业务功能或管理系统。
+2. **变更工单**：系统管理员的账号与组织机构写操作（新建、资料、密码、锁定 / 解锁、角色、密级、删除、组织增删改）提交工单，授权管理员通过后才生效；支持查看、撤回、驳回与撤销。
+3. **撤销**：管理员对已生效且可撤销的操作发起撤销申请，仍需授权管理员审批；密码重置不可撤销。
+4. **安全约束**：申请人不能审批自己的申请；同一目标同类操作待审批时不可重复提交；审批期间目标被改动则执行失败，不覆盖；密码只存哈希；最后活跃管理员 / 授权管理员受保护。
+5. **用户信息与密级**：用户增加姓名、密级（公开 / 普通商密，仅记录展示，不参与访问控制）与单组织归属；删除为软删除，信息保留、用户名不可复用、可撤销恢复。
+6. **组织机构**：树形多级、软删除保留；同一上级下重名、编码重复、移动到子孙节点、存在成员或子组织时删除均被拒绝。
+7. **角色边界**：四个角色为系统内置，不提供运行期角色增删改、角色权限配置与菜单权限配置；管理员可在用户管理页查看只读角色说明。
+
+存储边界：
+
+- **MongoDB 存账号、组织机构、变更工单与审计日志**（账号：用户名、密码哈希、启用状态、角色、密级、组织、姓名、软删除与版本字段；组织：`organizations`；工单：`change_requests`；审计日志：`audit_logs`），不存任务、分析产物、设置或 HLR 样式；
+- 任务归属写入 `job.json` manifest；分析产物仍落 `backend/output/v4/{job_id}/`，模型设置与 HLR 样式仍落 `backend/output/` 下的 JSON 文件；运行指标存 Redis（短期 TTL）；
+- **阶段 B（任务 / 产物入库）不在本期范围**；Windows 桌面打包版本阶段暂停交付，只保证内网服务器 Docker 部署。
 
 ## 3. 当前不支持范围
 
@@ -45,12 +85,15 @@ ICD工具原型 是一套「**反向**」覆盖性分析工具：从软件高层
 3. 通用 ICD 文档处理；
 4. EoICD Word 主文件解析（V4 仅需 PubSub Excel）；
 5. 多项目管理；
-6. 用户权限管理；
-7. 在线协同编辑；
-8. 数据库存储；
-9. 云端部署；
-10. 企业级审批流；
-11. 正式生产环境发布。
+6. 用户自助注册、邮箱验证、找回密码、单点登录、LDAP/AD 对接；
+7. 自定义角色、一人多角色、角色权限配置与菜单权限配置（四个角色为系统内置：业务用户 / 系统管理员 / 授权管理员 / 审计管理员）；审计日志删除、CSV 导出与宿主机级监控；
+8. 在线协同编辑；
+9. 任务与分析产物入库（阶段 B；MongoDB 仅存账号、组织、工单与审计日志）；
+10. 云端部署；
+11. 通用企业级工作流引擎（仅实现账号 / 组织变更的线性审批，不含会签、条件分支、消息通知等）；
+12. 密级访问控制（密级仅记录与展示，不限制任务 / 结果可见性）；
+13. 正式生产环境发布；
+13. Windows 桌面打包交付（本阶段暂停，见 ADR-007）。
 
 ### 8.2.1 V4 Controller Profile（Issue #63 / Issue #74）
 
@@ -60,10 +103,14 @@ V4 通过 `controller_profile` 字段控制输入解析规则（默认 `ams`）�
 | --- | --- | --- | --- | --- |
 | `ams` | 空气管理系统控制器（默认） | `tables[0]` | ≥ 8 行 × ≥ 2 列 | `设备需求与系统ICD追溯表.xlsx` + `单模块需求矩阵分析（设备2软件高层）-裁剪.xlsx`（精确名） |
 | `fgmc` | 燃油测量管理计算机 | `tables[1]` | ≥ 12 行 × ≥ 2 列（含"是否为需求"= "否" 过滤） | `*追溯*.xlsx` + `*矩阵分析*.xlsx`（glob 模式） |
-| `hscu` | 液压系统控制单元 | `tables[0]` | ≥ 8 行 × ≥ 2 列（行标签用 `需求正文` 而非 `需求中文`） | `附件1*需求*ICD*.xlsx` + `*液压*单模块需求矩阵*.xlsx` |
-| `rpdu` | 远程功率分配单元（Issue #74） | N/A（Excel 无术语表） | `.xlsx` 工作簿（列 A/B/C → 需求编号 / 模块名称 / 需求内容） | `*配电系统需求与EoICD追溯表*.xlsx` + `*单模块需求矩阵分析*.xlsx`（header 关键字自适应） |
+| `hscu` | 液压系统控制单元 | 关键字扫描（首行含"缩略语/缩写"的表；未命中 → 空） | 全表扫描；「需求ID」行头 + 值以 `FSF29` 开头；跳过登记写入 `parse_warnings`（行标签用 `需求正文` 而非 `需求中文`） | `附件1*需求*ICD*.xlsx` + `*液压*单模块需求矩阵*.xlsx` |
+| `rpdu` | 远程功率分配单元（Issue #74） | N/A（Excel 无术语表） | `.xlsx` 需求清单：按表头定位（旧版式 A/B/C → 需求编号 / 模块名称 / 需求内容 作为兜底） | `*配电系统需求与EoICD追溯表*.xlsx` + `*单模块需求矩阵分析*.xlsx`（header 关键字自适应） |
 
 profile 配置位于 `backend/app/v4/profiles/{id}/config.yaml`，覆盖 HLR 字段映射、分类关键词（analog / discrete / bus 等）、追溯表配置和 AI 标注示例四类内容。
+
+Excel 需求清单与 Word 共用同一份 `hlr_parser.field_map`：Word 按行标签匹配，Excel 按表头行匹配；表头字段可比 Word 多、少或一致，未映射列忽略、缺失字段留空，仅需求编号与需求正文为必需。四类内置控制器按各自 profile 别名自动解析；其他控制器与 Word 一样，通过自定义表格样式手动标注（`.docx` 扫表格行标签、`.xlsx` 扫 Sheet 表头，映射规则相同）。
+
+追溯表文件定位为「模式优先 + 内容兜底」：先按上表模式匹配文件名；某张表未命中模式时按内容判型自动识别（表 1 = 任一 sheet 首个非空行同时含 ERD 与 ICD 列头关键词；表 2 = 前 50 行内含 `_HLR_` 高层需求编号），以适配改名（版本后缀、落盘清洗、编码降级）后的文件；两类判定均不命中时仍报「输入文件缺失」（任务失败）。候选池按 `.xlsx` 扩展名收集、不区分大小写。
 
 不带 `controller_profile` 字段时行为与 Issue A 完全一致（AMS 默认），向后兼容。
 
@@ -73,17 +120,18 @@ profile 配置位于 `backend/app/v4/profiles/{id}/config.yaml`，覆盖 HLR 字
 
 Issue #74 在不破坏 AMS/FGMC/HSCU 既有行为（默认全部关闭）的前提下，为后续 controller 接入预留了三个 profile 维度的扩展点：
 
-1. **HLR 解析驱动**：`hlr_parser_driver.driver` 选择 `docx`（默认，`HLRWordParser`）或 `xlsx`（RPDU，`HLRExcelParser`），由 `parsers/hlr_parser_factory.py::create_hlr_parser` 按扩展名分发。
+1. **HLR 解析驱动**：`hlr_parser_driver.driver` 声明 profile 的原生 HLR 格式（`docx` 默认 / `xlsx`，如 RPDU）。`parsers/hlr_parser_factory.py::create_hlr_parser` 按扩展名分发；`.xlsx` 一律走表头驱动解析（复用 `field_map`），`driver: xlsx` 的 profile 在表头无法识别时回退旧版 A/B/C 布局，保证存量 Excel 文件行为不变。
 2. **追溯表解析策略**：`trace_strategy` 选择 `profile_columns`（默认，硬编码列索引，AMS/FGMC/HSCU）或 `header_adaptive`（RPDU，按 header 关键字扫描定位列）。
 3. **反向匹配增强开关**：`matcher` 段四个 boolean/int 开关（中文后缀剥离、方向软约束、信号编号加分、top_k 候选窗口），RPDU 全部启用，其余 profile 全部默认关闭。
+4. **HLR 整篇文档适配维度**（HSCU 整篇 HLR 适配）：`hlr_parser.glossary_locate.mode` 选择 `index`（默认，= 现状）或 `keyword_scan`（关键字全表扫描定位术语表）；`hlr_parser.requirement_scan` 选择 `after_glossary`（默认，= 现状）或 `all_tables` 需求表全表扫描，并可选 `id_pattern` 值形态校验与 `register_skipped` 跳过登记（写入解析产物 `hlr_requirements.json` 的 `parse_warnings` 字段，**非空才出现**）；`hlr_preprocess.label_catalog` 将标签总览目录表识别参数声明化（`min_columns` / `min_rows` / 表头关键字角色定位 `header_keywords` / `channel_suffix_pattern`）。仅 HSCU 启用；其余 profile 默认关闭。
 
-所有增强默认关闭 → 不影响 AMS/FGMC/HSCU 输出字节一致。
+所有增强默认关闭 → 不影响 AMS/FGMC/HSCU 输出字节一致（HSCU 的 HLR 解析产物经实测亦逐字节一致，见开发纪要）。
 
 ## 4. 输入边界
 
 | 字段 | 扩展名 | 大小限制 | 必填 |
 | --- | --- | --- | --- |
-| `hlr_word_file` | `.docx` | ≤ 50 MB | 是 |
+| `hlr_word_file` | `.docx` / `.xlsx`（反向与正向均支持） | ≤ 50 MB | 是 |
 | `eoicd_publisher_file` | `.xlsx` | ≤ 50 MB | 二选一 |
 | `eoicd_subscriber_file` | `.xlsx` | ≤ 50 MB | 二选一 |
 | `traceability_files` (list) | `.xlsx` | ≤ 50 MB / 文件 | 0-N；启用 `enable_traceability_prefilter=true` 时建议 ≥1 |

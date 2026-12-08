@@ -1,26 +1,39 @@
 # 业务流程说明
 
-本文档用于说明 **ICD工具原型** 的业务处理流程。当前版本仅保留 V4 反向管线流程；V3 旧流程已随 V3 代码移除（见 ADR-002）。
+本文档用于说明 **ICD工具原型** 的业务处理流程。当前版本包含两条相互独立的管线：反向管线（HLR → EoICD 正确性比对，§1.1）与正向完整性分析（EoICD → HLR 漏写检查，§1.2）；V3 旧流程已随 V3 代码移除（见 ADR-002）。
 
 ## 1. 总体流程
 
-ICD工具原型 的总体流程（6 步反向管线）如下：
+### 1.1 反向管线（HLR → EoICD，6 步）
+
+反向管线的总体流程（6 步）如下：
 
 ```text
-用户上传 HLR Word + EoICD PubSub Excel (Publisher 或 Subscriber 至少一个) + 可选追溯 Excel
+用户上传 HLR 需求文件（Word / Excel）+ EoICD PubSub Excel (Publisher 或 Subscriber 至少一个) + 可选追溯 Excel
     ↓
 Step 0: Profile 加载
     根据 controller_profile 字段从 backend/app/v4/profiles/{id}/config.yaml 加载
     ControllerProfile（HLR 字段映射、分类关键词、追溯表配置、AI 标注示例）
-    默认 controller_profile = ams；白名单 {ams, fgmc}
+    默认 controller_profile = ams；白名单 {ams, fgmc, hscu, rpdu, generic}
     模块: profiles/__init__.py（ProfileRegistry）+ profiles/base.py
     ↓
 Step 1: 解析输入
-    HLR Word + EoICD PubSub Excel → 结构化需求列表
-    模块: parsers/{eoicd_excel_parser,hlr_word_parser}.py
+    HLR 需求文件（Word / Excel）+ EoICD PubSub Excel → 结构化需求列表
+    HLR Word 同时按表头语义识别「缩略语表」（缩写/英文全称/中文全称）与
+    「术语表」（术语/定义），不依赖固定表序号、列数或列顺序；识别结果写入
+    hlr_requirements.json 的 glossary / terms（terms 为空时不写该字段）
+    HLR Excel 按 Sheet 表头定位字段：复用 profile 的 field_map（与 Word 同一份
+    别名表），表头字段可比 Word 多、少或一致；未映射列忽略、缺失字段留空，
+    仅需求编号与需求正文必需；只有 id+content 的 Sheet 才识别为需求表
+    可选：提供自定义 HLR 表格样式（完整配置 / 内置模板 / 已保存样式）时，本步按该样式映射行标签（Word）或表头（Excel）并识别需求表；样式只影响解析，不改变后续步骤的输入与产物结构
+    自定义样式与系统类型：「其他系统（通用）」没有内置解析规则，必须提供样式；样式映射「是否为需求」后才启用非需求过滤
+    模块: parsers/{eoicd_excel_parser,hlr_word_parser,hlr_excel_parser,glossary_tables}.py
 
 Step 2: HLR AI 标注
     DeepSeek 对每条 HLR 标注 bus_types / labels / devices / signal_keywords
+    并发：缓存命中的条目在主线程逐条落位；未命中条目按「单次窗口」并行标注
+    （REVERSE_LABEL_CONCURRENCY，默认 1 = 原串行），结果按入参顺序归位；
+    逐条 0.2s 节流只在串行时保留。每条一个取消检查点
     模块: matching/hlr_labeler.py
 
 Step 3: 反向匹配（含条目过滤→信号画像→Block 聚合→HLR 分类→匹配→可选追溯预筛选）
@@ -29,6 +42,9 @@ Step 3: 反向匹配（含条目过滤→信号画像→Block 聚合→HLR 分�
     3c: ICD Block 聚合（按 (label, signal_family) 分组 → ICDBlock）
     3d: HLR 分类（4 路正则分类 + 提取 Label/位字段/SDI/方向）— matching/hlr_classifier.py
     3e: 两阶段 Block 级匹配（Label 前缀粗筛 → 6 维评分 → 三层过滤 → 三级分层）— matching/reverse_matcher.py
+        A429显式路径在 Label 命中但硬门控剔除全部候选时输出“无匹配”，不生成 0 Block 的“待确定” case
+        内部串行总线前置判断（所有 profile 默认开启，`matcher.enable_internal_bus_detection`）：HLR 正文命中 RS422/RS232/RS485/SCI/UART/串口/串行总线/内部总线等内部串行总线，且未引用显式 A429 Label（Label 123 / 标签270 / L240）时，评分前输出“无匹配”+ `internal_bus` 内部接口标注，不进入 Block 评分与 AI 裁判；否定语境（“不通过/非/禁止/未使用”）不判内部
+        内部通道前置判断（仅 AMS profile，`matcher.enable_internal_channel_detection`）：同句 ≥ `internal_channel_min_terms` 个不同通道词（AMS 当前 2 个）+ 数据路径动词（含“收到”）→ 纳入“无匹配”并加内部接口标注，不进入 Block 评分与 AI 裁判；`stats.hlr_内部接口` 同时统计内部通道与内部总线
     3f: 可选追溯表预筛选 + 兜底机制 — matching/traceability.py
 
 Step 3.5: RPDU refine 后处理（仅 RPDU profile，由 pipeline `refine=True` 触发；`refine=False` / `no_refine=True` 时跳过此步走原 Step 4 字节一致）
@@ -36,14 +52,29 @@ Step 3.5: RPDU refine 后处理（仅 RPDU profile，由 pipeline `refine=True` 
     模块: refine/runner.py（run_pipeline_refined_stage）+ refine/block_filter.py（filter_matched_blocks）
     触发判定: `profile.profile_id == "rpdu" and not no_refine`（CLI `--no-refine` / API `no_refine=true` 可关闭做 A-B 对照）
 
+Step 3.6: 文档术语索引（不新增 LLM 调用）
+    按每条 case 的 SWHLR 正文/基本原理（及匹配 Block 的信号名）检索文档术语表/
+    缩略语表，只把命中的条目写入 ReverseCase.glossary_hits；未命中的 case 该字段
+    保持为空。匹配层（标注/聚类/评分/匹配结果）不使用该索引
+    模块: matching/glossary_index.py
+
 Step 4: 多智能体裁判（含降级保护）
     DeepSeek / MiniMax / Qwen 三模型并行独立判定（线程池 + concurrent.futures 执行模型）
-    任务提交限流：信号量（DEGRADATION_MAX_INFLIGHT，默认 6）控制同时提交到线程池的任务数，超限任务在 submit 前阻塞等待
-    Case 级超时控制：前 2 个完成后第三个固定额外等待（默认 120s），不足 2 个时兜底上限（300s）
+    Case 维度并发（REVERSE_CASE_CONCURRENCY，默认 1 = 原串行）：固定窗口提交、
+    按完成顺序上报进度、结果按入参顺序归位；case 内 provider 并行改为提交到
+    共享 executor，因此每模型峰值 ≈ ICD_WORKER_CONCURRENCY × case_concurrency
+    任务提交限流：信号量（DEGRADATION_MAX_INFLIGHT，默认 8）控制同时提交到线程池的任务数，超限任务在 submit 前阻塞等待
+    Case 级超时控制：每个 case 一个 CaseBudget——wait_deadline 只决定 controller 何时写 TIMEOUT 占位（前 2 个完成后第三个固定额外等待，默认 120s；不足 2 个时用 300s 兜底），hard_deadline 决定 case 内 worker 何时自停
     超时任务不取消：转后台线程池继续执行，等待 Step 4.5 统一收尾（迟到但有效的输出不丢弃）
-    Provider 熔断器：连续失败达阈值后自动跳过，TTL 到期自动恢复
+    Provider 熔断器：按错误类型分类计数——AUTH 立即熔断；NETWORK 连续 3 次；TIMEOUT 连续 5 次；软错误只统计不熔断；TTL 到期半开恢复，再次熔断按 2× 指数退避（上限 600s）
     模块: comparison/{multi_judge,semantic_judge}.py + degradation/{config,context,fallback}.py
     LLM 抽象: llm/factory.py → get_llm(provider)
+    术语注入: 初判 user prompt 在 SWHLR 位声明之后追加「文档术语与缩略语（仅本
+    case 命中项）」；条目只用于理解 SWHLR 用词，不是 EoICD 依据，与 EoICD 冲突时
+    以 EoICD 为准。未命中 case 的 prompt 与缓存 key 逐字节不变
+    SSM 先验知识: case 涉及 SSM / 状态矩阵 / 物理第 29~31 位时，在初判与低星复查
+    user prompt 追加 ARINC 429 BNR / 离散量 SSM 位定义（prompts/a429_ssm.md）；
+    非 SSM case 的 prompt 与缓存 key 逐字节不变
 
 Step 4.5: 超时任务后台收尾（drain）
     统一 join Step 4 中超时的裁判任务，总预算默认 300s（DEGRADATION_DRAIN_BUDGET）
@@ -53,6 +84,17 @@ Step 4.5: 超时任务后台收尾（drain）
     统计: degradation.drained_late_count
     模块: pipeline.py `_drain_and_rereview()` + degradation/context.py
 
+Step 4 超时、预算与续跑
+    每个 case 独立 CaseBudget（degradation/budget.py）：wait_deadline = case 停止等待并写占位的时刻；
+    hard_deadline = case 内 worker 的最终自停时刻。pipeline 在 submit 后统一 rebase，避免信号量排队时间吃掉预算
+    hard_deadline = min(wait_deadline + DEGRADATION_DRAIN_BUDGET, LLM_TOTAL_BUDGET)；
+    drain join 窗口与 worker 生命周期对齐，超时 future 不 cancel，迟到有效结果仍替换 TIMEOUT 占位
+    case 级并行（REVERSE_CASE_CONCURRENCY=2）下每个 case 有独立 budget；run_parallel_ordered、
+    _submit_with_gate、共享 executor / 信号量均不变
+    Step 5.5 复查同样使用 per-case CaseBudget，但 wait = hard（无 drain）：case 一结束，遗留 worker 自停
+    流式（SSE）仅在 LLM_STREAM / LLM_STREAM_PROVIDERS 显式打开时启用；网关缓冲时按 TIMEOUT 中断；
+    保持 LLM_STREAM=0 可完全退回非流式，超时 / 重试 / 预算改造仍然生效
+
 Step 5: Review Agent 共识（含降级后处理，ADR-004 v3 fusion 两维度并行）
     对三模型判定结果综合复核并给出星级评价（1-5★，ADR-004 v3 fusion）
     5 档映射：full+无字段不一致→5★、full+任意字段不一致→4★、majority+无 key 字段分歧→3★、majority+有 key 字段分歧→2★、split/single_source/no_consensus→1★
@@ -60,6 +102,8 @@ Step 5: Review Agent 共识（含降级后处理，ADR-004 v3 fusion 两维度�
     key 字段白名单（12 个）：Direction / DataFormatType / BitOffset / ParameterSize / OneState / ZeroState / Label / FuncRngMin / FuncRngMax / Units / Period / SDIExpected；vague 表达（无具体字段名）不影响降级
     final_coverage_status 阈值：star ≥ 2（5★/4★/3★/2★）取 majority 的 coverage_status；star ≤ 1（1★）强制「待确认」
     降级后处理：存活 provider 不足时硬上限约束（0 个 → 强制 1★ + no_consensus + 待确认；1 个 → ≤1★；2 个 → ≤2★）
+    并发：case 维度并发（REVERSE_CASE_CONCURRENCY，默认 1 = 原串行），结果按
+    入参顺序返回；case 间 0.3s 间隔只在串行时保留
     模块: comparison/review_agent.py + degradation/context.py
 
 Step 5.5: 低星复查（peer-aware 反思，5 星体系）
@@ -68,11 +112,14 @@ Step 5.5: 低星复查（peer-aware 反思，5 星体系）
     2★ → 复查后可达 3★（minority provider 重新审视反对方 key 字段意见，弱化立场）
     每个 provider 看到自己之前的判断（Judgment A）和 peer 的判断（Judgment B/C），触发反思纠正
     error provider 跳过：不重新查询 coverage_status="error" 的 provider，保留其 error 状态
-    并发模型：per-case 内并行 3 个 provider——每个 case 一次性 submit 到 Step 4 共享的 drain executor（`_get_drain_executor()` + `_submit_with_gate()`），用 `concurrent.futures.wait` + `FIRST_COMPLETED` 在 `case_total_timeout` ceiling 内 gather；case 维度仍串行。单 case wall time = `max(providers)`（非 `sum(providers)`）。复用 Step 4 的 `_get_drain_executor` / `_get_inflight_sema` / `_submit_with_gate` / `make_error_judgment` / `classify_exception` 基础设施，无新引入组件。
+    并发模型：per-case 内并行 3 个 provider——每个 case 一次性 submit 到 Step 4 共享的 drain executor（`_get_drain_executor()` + `_submit_with_gate()`），用 `concurrent.futures.wait` + `FIRST_COMPLETED` 在 `case_total_timeout` ceiling 内 gather；case 维度按 REVERSE_CASE_CONCURRENCY 并发（默认 1 = 原串行），跨 case 共用同一份 executor + 信号量预算。单 case wall time = `max(providers)`（非 `sum(providers)`）。复用 Step 4 的 `_get_drain_executor` / `_get_inflight_sema` / `_submit_with_gate` / `make_error_judgment` / `classify_exception` 基础设施，无新引入组件。
     模块: comparison/re_review.py
+    术语注入: 复查 prompt 与初判使用同一段 case 命中术语，避免复查模型失去
+    初判时已看到的用词解释
 
 Step 5.6: 部分共识重跑（含降级后处理）
     仅对被复查过的 case（re_reviewed_ids）重跑共识，更新对应条目
+    一次批量调用（内部按 REVERSE_CASE_CONCURRENCY 并行），结果按 case_id 回填
     其余 case 保持不变
     共识结果经 `_apply_degradation_review()` 重新应用 star cap 并重建 summary
     模块: comparison/review_agent.py + degradation/context.py
@@ -82,6 +129,44 @@ Step 6: 报告生成
     模块: doc_generators/{excel_generator,word_generator,consensus_word_generator}.py
     + comparison/report_generator.py
 ```
+
+### 1.2 正向完整性分析（EoICD → HLR，多 judge 一致性管线）
+
+正向完整性分析回答「EoICD 业务对象在 HLR 正文中是否漏写」，与反向分析互补。管线为「正向检查集成-发送工具集成版 V4.1」工程的整体原样集成（唯一事实源：`backend/forward/` 代码树；每任务整体复制到 `<job_dir>/forward/` 运行），前端进度为 4 步：
+
+```text
+用户上传 HLR 需求文件（.docx / .xlsx）+ EoICD PubSub Excel (Publisher 或 Subscriber 至少一个) + 可选追溯表（0-N 张，单槽多文件；
+    未上传 = 全量分析 `full`，上传任意张 = 追溯范围分析 `trace`；几张、各是什么表由正向树按表头自动识别，接口不做配对约束）
+    ↓
+Step 1/4: 解析输入文件（阶段1 共享）
+    系统类型（controller_profile：ams/eps/fgmc/hscu，空 = 按文件名自动识别）确定项目配置；
+    集成层将原始输入映射为正向代码树要求的配置与数据布局；
+    V4.1 起 HLR 需求文件支持 .docx 与 .xlsx（.xlsx 为扁平需求清单，按表头定位字段）；
+    中文名称信号进入身份匹配前先做术语翻译预扫（结果落盘缓存，进程内只翻一次）；
+    阶段1 的 EoICD 数据处理（确定性、无 AI）在全管线只执行一次，产物 copy 给各 judge 复用 ——
+    这就是「输入只解析一次」原则在正向管线中的落点
+    ↓
+Step 2/4: 多模型裁判判定（judge 数 = 配置的 judge 总数，MOCK 为 3）
+    每个 judge 一次完整正向检查运行（阶段2/3/4，均调 AI），在独立子进程 + 独立 env +
+    独立工作区 + 独立 map 缓存中并行执行，互不干扰；软超时 judge 不立即 kill，
+    由后台线程补收，超过硬上限再由 watchdog 终止并记入 judge 有效性。
+    V3 起每个 judge 默认在 HLR 聚类阶段调用 AI 增量生成该 judge 专属的
+    name / state / signal 映射（--ai-update）；MOCK 配置由适配层显式关闭，保证免密钥可跑
+    ↓
+Step 3/4: 共识复核
+    各 judge 的阶段5 结果（report_{pub,sub}.json）按 signal_full_name 对齐聚合 →
+    Step5 仲裁（仲裁固定 DeepSeek）+ Step5.5 peer-aware 复查；
+    V4.1 起额外记录每个 judge 的有效性（正常完成 / 超时 / 被硬上限 watchdog 终止）
+    与复核失败次数，供报告展示与排障
+    ↓
+Step 4/4: 生成报告
+    Word 报告 + Excel 明细（明细表由集成层脚本生成），整理复制为两个固定交付名：
+    EoICD至HLR正向完整性分析报告.docx / EoICD至HLR正向完整性分析明细.xlsx
+```
+
+进度口径：`parse → multi_judge → review → report`，judge 完成数按 `case_index / case_total`（已完成 judge 数 / judge 总数）实时展示。终止任务会杀掉整个正向子进程树（不留孤儿）；恢复运行复用任务目录内的正向工作区（代码树副本与中间产物原样保留——失败/中断任务才需要恢复，成功任务收尾时 `runs/` 已清理；其中 HLR 聚类 AI 映射按 map 元数据增量命中；阶段1 与各 judge 判定步骤仍重新执行，身份/属性匹配 AI 判定不复用——口径见 `docs/architecture/api.md` 第 12.4 / 13.2 节）。
+
+两条管线完全独立：正向仅使用 `backend/forward/` 代码树及其适配层 `backend/app/forward/`，与反向模块（`backend/app/v4/`）不交叉共用业务代码；除前端页面外，正反向无共享实现（见 `docs/architecture/current-architecture.md` §7.1）。
 
 ## 2. 输入文件上传
 
@@ -93,6 +178,20 @@ Step 6: 报告生成
 4. 追溯 Excel（可选，0-N 个）。
 
 上传完成后，系统创建分析任务，并返回任务标识。
+
+### 2.1 登录、任务归属与访问校验（阶段 A）
+
+登录与账号隔离是任务创建和查看的前置条件，**不改变本文档第 1 节的任何管线步骤**：
+
+1. **登录后创建任务**：用户先通过 `POST /api/v4/auth/login` 登录，浏览器持有 HttpOnly Cookie；创建反向 / 正向任务的请求未登录时返回 401，任务创建成功后才会进入第 3 节及之后的解析、标注、匹配、裁判与报告流程。
+2. **归属写入**：创建任务时，后端把当前登录用户的 `owner_id`（权限键）与 `owner_username`（展示用）写入 `Job` 及 `job.json` manifest；续跑沿用原归属，不允许修改归属；CLI 任务与升级前的旧任务没有归属。
+3. **访问校验**：任务列表、状态、结果、日志、日志下载、产物下载、匹配中间产物查看、继续 / 放弃 / 终止，以及历史列表，统一按归属校验——普通用户只能访问 `owner_id` 等于自己的任务，管理员可访问全部任务；未登录 401，越权或任务不存在统一 404，不暴露任务是否存在。
+4. **管理员管理历史**：历史结果列表对所有登录用户开放，但普通用户只看到自己的任务；删除任意账号的历史任务仅管理员可操作，普通用户调用删除接口返回 403。历史列表中的 `owner_username` 仅用于识别归属，不参与权限判断。
+5. **全局资源权限**：模型设置为全局配置，仅管理员可读写；HLR 表格样式为全局共享资源，登录用户可查看、扫描、试解析，新建 / 修改 / 删除仅管理员。
+6. **审计管理员（ADR-010）**：审计管理员只能使用审计中心（登录 / 登出 / 本人信息 / 健康检查 + `/api/v4/audit/*`），不参与任务创建与查看，访问业务接口统一 403；系统管理员不能进入审计中心，访问审计接口 403。登录、账号与组织变更、审批 / 执行 / 撤销、任务创建 / 取消 / 终止 / 放弃 / 续跑、下载、全局设置变更均写入审计日志，**不改变**第 1 节的管线步骤与产物。
+7. **授权管理员与审批（ADR-011）**：授权管理员为严格独立账号，只能访问 `/auth/*`、`/health`、`/api/v4/approvals*` 与 `/api/v4/authorizer/audit-logs*`，不能使用业务功能或管理系统。系统管理员的账号与组织机构写操作提交 `change_requests` 工单，授权管理员通过后才执行；工单支持查看、撤回、驳回与撤销（撤销仍需审批）。审批流是任务管线之外的管理流程，**不改变**第 1 节的任何管线步骤与产物。
+8. **存储边界**：MongoDB 存账号、组织机构、变更工单与审计日志（`users` / `organizations` / `change_requests` / `audit_logs`），不存任务与产物；运行指标存 Redis（短期 TTL）；任务状态仍按第 10 节管理，产物仍落任务目录。
+9. **按账号任务并发（ADR-013）**：业务用户同一时刻最多 1 个 `pending` / `running` 任务；管理员不做每账号限制，同时运行总数由 20 个 Worker 子进程自然限制。正确性、完整性与续跑入口统一校验，超限返回 429 并写审计；`interrupted` / `canceled` 不占用配额，但续跑会重新计数。
 
 ## 3. 输入解析与结构化
 
@@ -142,22 +241,40 @@ Review Agent 汇总三个模型的结论，对分歧处复核，给出最终判�
 
 | 状态          | 含义           |
 | ----------- | ------------ |
-| `pending`   | 任务已创建，尚未开始处理 |
+| `pending`   | 任务已创建 / 已排队，尚未被 Worker 领取执行 |
 | `running`   | 任务正在处理       |
 | `completed` | 任务处理完成       |
 | `failed`    | 任务处理失败       |
+| `interrupted` | 执行进程中断（API / Worker 重启、崩溃），可续跑或放弃 |
+| `canceled`  | 用户终止；可续跑或放弃，不是终态 |
+| `abandoned` | 用户放弃；终态，不删除文件 |
 
 任务完成后，用户可查看结果并下载输出文档。
+
+### 10.1 跨进程执行与恢复（Celery 模式）
+
+生产部署（`JOB_EXECUTOR=celery`）下，API 进程与 Worker 进程分离，任务状态以任务目录的 `job.json`（manifest）为唯一权威：
+
+1. **创建**：API 保存输入 → 写 manifest（`pending`）→ 投递 Redis 队列 → 返回；Worker 领取后翻为 `running`；
+2. **执行**：Worker 子进程调用反向管线，进度写入 manifest，每 30 秒向 Redis 写心跳；日志写 `job.log`；
+3. **取消 / 强制终止 / 放弃**：API 把控制意图写入 Redis 控制面，Worker 在检查点读取并在收尾时写 manifest；强制终止额外向 Worker 发送 revoke（SIGKILL）；
+4. **失联判定**：API 侧巡检线程每 60 秒检查活跃任务，心跳超过 300 秒未更新时按控制意图收尾（`canceled` / `abandoned`），无意图则 `interrupted`；Redis 不可达时不做判断；
+5. **重启**：API 重启后排队任务保持 `pending`（Redis 消息仍在）；运行中任务按心跳判断是否仍然存活；已中断任务可 `resume`（新 `run_token` 重新投递，旧队列消息被 Worker 丢弃）或 `abandon`；
+6. **长任务**：Celery 消息可见性超时设为 30 天，覆盖 24 小时+ 任务；`worker_max_tasks_per_child=1`，每个任务结束后重建子进程，避免长任务间内存累积。
+7. **任务内动态并发（ADR-012）**：Celery 模式下反向管线 Step 2 / 4 / 5 / 5.5 / 5.6 的 case 并发由全局每模型预算 40 公平分配（单任务保底 2、上限 10），运行中随活跃任务数重分配；全局硬闸限制在飞 case ≤40。inline 模式仍用固定 `REVERSE_CASE_CONCURRENCY` / `REVERSE_LABEL_CONCURRENCY`。
+
+inline 模式（pytest / 回滚）继续使用 `job_scheduler.py` 进程内线程池，状态只存内存，进程重启后 `pending` / `running` 一律标记为 `interrupted`。
 
 ## 11. 关键约束
 
 1. **输入只解析一次**：HLROutput / EoICDOutput 一次解析后供后续步骤复用。
 2. **mock_models 显式标识**：ADR-001 D5。`/result.mock_models` 与 `/status.mock_models` 都返回当前实际 mock 的 provider 列表。
-3. **JSON 中间产物不暴露**：ADR-001 D7。7 类 JSON 仅落盘，不通过 API 下载。
+3. **JSON 中间产物不暴露**：ADR-001 D7。7 类 JSON 仅落盘，不通过 API 下载；唯一例外：`reverse_matches.json` 按用户要求开放**只读查看**（历史结果页新标签页内联渲染，非下载，见 `docs/architecture/api.md` 14.4）。
 4. **env 保存/恢复**：V4 runner 后台线程在进入时备份 `JUDGE_PROVIDERS` 与 `USE_MOCK_LLM`，`try/finally` 按 None/赋值恢复。
 5. **追溯表预筛选（可选）**：仅 `enable_traceability_prefilter=true` 时走 `matching/traceability.py`，否则 `_match_reverse_with_trace` 跳过。
 6. **降级保护**：Step 4 的 `_judge_with_degradation()` 在每 case 前过滤 unhealthy provider，已熔断的 provider 不再发起 HTTP 调用。任务提交受信号量限流（`DEGRADATION_MAX_INFLIGHT`，默认 6），超限任务在 submit 前阻塞等待。超时的 provider 先补 error judgment 占位而不中断 case，任务本体转入后台线程池。Step 4.5 在总预算（`DEGRADATION_DRAIN_BUDGET`，默认 300s）内统一 join，drain 任务数受上限约束（`DEGRADATION_DRAIN_MAX_TASKS`，默认 60），超限任务被 cancel（未执行的取消，已执行的结果丢弃）。迟到的有效结果替换占位后进入 Step 5 共识。Step 4 失败兜底（JSON 解析失败 / API 错误 / 重试耗尽）统一归一为 `coverage_status="error"`。Step 5 的 `_apply_degradation_review()` 对 Review Agent 输出做后处理，不修改 `review_judgments()` 本身；Step 5.6 复查后重新应用降级约束。降级 star cap 与 5 星体系一致（0 存活 → 1★、1 存活 → ≤1★、2 存活 → ≤2★，3 存活不限）。
 7. **RPDU refine 后处理（可选 Step 3.5）**：仅 RPDU profile 启用（`profile.profile_id == "rpdu" and not no_refine`）。`refine/runner.run_pipeline_refined_stage()` 重建完整 ICD Block 索引后做无关过滤 + 精确补采 + 同义词补采，覆盖写盘 `reverse_matches.json` 后重建 cases。`refine=False` 或 `no_refine=True` 时跳过此步，行为与 refine 引入前字节一致；其他 profile（AMS/FGMC/HSCU）行为字节不变。
+8. **执行层不写死在路由**：任务投递、Worker 执行、控制面与失联巡检统一在 `backend/app/execution/`；`api/v4/*` 只调用其接口。Celery 模式只接入反向管线，正向入口保留但后端返回 503（ADR-008）。上传按 50MB/文件、200MB/请求限额流式落盘。
 
 ## 12. 异常处理
 
@@ -175,7 +292,7 @@ Review Agent 汇总三个模型的结论，对分歧处复核，给出最终判�
 | Step 5.6 降级 | 存活 provider ≤ 2 | 星级受硬上限约束（0 个存活强制 1★，1 个 ≤1★，2 个 ≤2★），agreement 可能被覆盖为 single_source / no_consensus | `degradation.review_star_capped_count` 递增 |
 | Step 6 报告生成 | docx 写盘失败 | `outputs.<key>` 某项为 false | `/result.outputs` 部分 false |
 | Step 4 降级超时 | 单 case 超时（t2+120s 或 300s 兜底） | 超时 provider 先得 TIMEOUT error judgment，任务转后台；drain 上限（`drain_max_tasks`）内任务保留等待 join，超限任务 cancel；Step 4.5 预算内返回的有效结果替换占位 | `degradation.total_case_timeouts` 递增；迟到有效结果使 `degradation.drained_late_count` 递增 |
-| Step 4 降级熔断 | Provider 连续失败 ≥ 3 次 | 该 provider 被标记 unhealthy，后续 case 跳过 | `degradation.provider_status` 显示 unhealthy |
+| Step 4 降级熔断 | NETWORK 连续 3 次 / TIMEOUT 连续 5 次 / AUTH 1 次 | 该 provider 被标记 unhealthy，后续 case 跳过；软错误只计数不熔断 | `degradation.provider_status` 显示 unhealthy，`provider_stats` 记录分类计数 |
 | Step 4 全部 unhealthy | 所有 provider 均熔断 | `AllProvidersUnhealthyError` → job FAILED | `/result` 返 409 |
 
 ## 13. 流程变更原则

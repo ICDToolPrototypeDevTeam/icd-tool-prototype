@@ -7,6 +7,8 @@ import json
 import sys
 import time
 
+from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
+from app.v4.degradation.config import DegradationConfig
 from app.v4.llm import get_llm
 from app.v4.llm_cache import KIND_CONSENSUS, compute_key, resolve_model
 from app.v4.models import (
@@ -41,6 +43,8 @@ def review_judgments(
     cache=None,
     tag: str = "consensus",
     tracker=None,
+    case_concurrency: int | None = None,
+    dynamic: DynamicConcurrency | None = None,
 ) -> ConsensusOutput:
     """Review per-case multi-agent judgments and produce consensus.
 
@@ -49,14 +53,31 @@ def review_judgments(
 
     ``cache``（可选 LLMCache）按内容寻址复用已完成的共识判定；``tag`` 只用于
     日志区分（Step 5 全量共识 / Step 5.6 复查后的局部共识），不参与 key。
+
+    ``case_concurrency`` 为同时送审的 case 数；None 时读
+    ``REVERSE_CASE_CONCURRENCY``（缺省 1 = 保持原串行行为）。结果顺序恒与入参
+    一致，调用方仍可按下标对齐。
+
+    ``dynamic``（ADR-012）非空时使用运行中可伸缩的全局额度，忽略
+    ``case_concurrency``；线程池上限取 ``dynamic.max_workers``。
     """
+    if dynamic is not None:
+        workers = max(1, int(dynamic.max_workers))
+        serial_delay = 0.0
+    else:
+        if case_concurrency is None:
+            case_concurrency = DegradationConfig.from_env().case_concurrency
+        workers = max(1, int(case_concurrency))
+        # 0.3s 间隔只为串行时给模型服务留呼吸；并行时每个 worker 各睡一次只会
+        # 把并行收益吃回去，故只在串行路径保留。
+        serial_delay = 0.3 if workers <= 1 else 0.0
+
     llm = get_llm("deepseek")
     system_prompt = _load_consensus_prompt()
     total = len(multi_results)
-    results: list[ConsensusResult] = []
     model = resolve_model(CONSENSUS_PROVIDER) if cache is not None else ""
 
-    for idx, mr in enumerate(multi_results):
+    def _review_one(mr: MultiJudgeResult) -> tuple[ConsensusResult, bool]:
         user_prompt = _build_review_user_prompt(mr)
         key = (
             compute_key(
@@ -77,40 +98,54 @@ def review_judgments(
             # 存的是上一轮的对象：强制换回本轮入参，保证命中/未命中的产物逐字节一致
             # （agent_name / raw_response 不参与 prompt，理论上可能不同）
             consensus.model_results = mr.judgments
-            if tracker is not None:
-                tracker.add(reused=1)
-        else:
-            consensus = _call_review_api(
-                llm=llm,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                case_id=mr.case_id,
-                model_results=mr.judgments,
-            )
-            if tracker is not None:
-                tracker.add(rerun=1)
-            if cache is not None and consensus.final_analysis != REVIEW_FAILURE_ANALYSIS:
-                cache.put(
-                    key,
-                    kind=KIND_CONSENSUS,
-                    provider=CONSENSUS_PROVIDER,
-                    model=model,
-                    case_id=mr.case_id,
-                    payload=consensus.model_dump(),
-                    params=REVIEW_PARAMS,
-                )
-        results.append(consensus)
+            return consensus, True
 
+        consensus = _call_review_api(
+            llm=llm,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            case_id=mr.case_id,
+            model_results=mr.judgments,
+        )
+        if cache is not None and consensus.final_analysis != REVIEW_FAILURE_ANALYSIS:
+            cache.put(
+                key,
+                kind=KIND_CONSENSUS,
+                provider=CONSENSUS_PROVIDER,
+                model=model,
+                case_id=mr.case_id,
+                payload=consensus.model_dump(),
+                params=REVIEW_PARAMS,
+            )
+        return consensus, False
+
+    def _on_reviewed(pos: int, mr: MultiJudgeResult, outcome: tuple[ConsensusResult, bool]) -> None:
+        consensus, cached = outcome
+        if tracker is not None:
+            if cached:
+                tracker.add(reused=1)
+            else:
+                tracker.add(rerun=1)
         print(
-            f"  [review] {mr.case_id} ({idx + 1}/{total}) {tag} "
-            f"{'HIT ' if cached is not None else ''}"
+            f"  [review] {mr.case_id} ({pos + 1}/{total}) {tag} "
+            f"{'HIT ' if cached else ''}"
             f"stars={consensus.star_rating} agreement={consensus.agreement_level} "
             f"→ {consensus.final_coverage_status}",
             file=sys.stderr,
         )
 
-        if idx < total - 1:
-            time.sleep(0.3)
+    outcomes = run_parallel_ordered(
+        multi_results,
+        _review_one,
+        max_workers=workers,
+        thread_name_prefix="consensus-review",
+        serial_delay=serial_delay,
+        on_result=_on_reviewed,
+        limit_provider=dynamic.limit_provider if dynamic else None,
+        acquire_lease=dynamic.acquire_lease if dynamic else None,
+        release_lease=dynamic.release_lease if dynamic else None,
+    )
+    results = [consensus for consensus, _ in outcomes]
 
     summary = _build_summary(results)
     return ConsensusOutput(
@@ -174,7 +209,12 @@ def _call_review_api(
             content = _extract_json(response["content"])
             data = json.loads(content)
             consistent, divergent = _derive_consensus_details(data, model_results)
-            agreement = data.get("agreement_level", "split")
+            # Weak models sometimes capitalize the level ("Full"). The star
+            # mapper already lowercases, but the final-status branch below
+            # compares literally — normalize once so both paths agree.
+            agreement = str(
+                data.get("agreement_level", "split") or "split"
+            ).strip().lower()
             inconsistent_attributes = _parse_inconsistent_attributes(
                 data.get("inconsistent_attributes", [])
             )
@@ -182,9 +222,9 @@ def _call_review_api(
                 data.get("field_disagreements", [])
             )
             star = _map_star_rating(agreement, field_disagreements)
-            # 5★/4★/3★/2★ → 取 majority 的 coverage_status；1★ → 待确认
+            # 5★/4★/3★/2★ → 取多数 provider 的 coverage_status；1★ → 待确认
             if agreement in ("full", "majority") and star >= 2:
-                final_status = _majority_status(model_results, consistent)
+                final_status = _majority_status(model_results)
             else:
                 final_status = "待确认"
             return ConsensusResult(
@@ -252,13 +292,31 @@ def _parse_field_disagreements(raw: list) -> list[FieldDisagreement]:
     - strings: "Direction"  → converted to vague FieldDisagreement (legacy/edge case)
     Invalid entries are dropped silently.
     """
+    category_aliases = {
+        "key": "key",
+        "关键": "key",
+        "non_key": "non_key",
+        "nonkey": "non_key",
+        "非关键": "non_key",
+        "vague": "vague",
+        "模糊": "vague",
+    }
     out: list[FieldDisagreement] = []
     if not isinstance(raw, list):
         return out
     for item in raw:
         if isinstance(item, dict):
+            normalized = dict(item)
+            category = (
+                str(normalized.get("category", "") or "")
+                .strip()
+                .lower()
+                .replace("-", "_")
+            )
+            # Literal 校验会在 "Key" / "关键" 上抛错并静默丢条目；先归一。
+            normalized["category"] = category_aliases.get(category, "vague")
             try:
-                out.append(FieldDisagreement(**item))
+                out.append(FieldDisagreement(**normalized))
             except Exception:
                 # Skip malformed entries; do not fail the whole response
                 continue
@@ -293,21 +351,66 @@ def _map_star_rating(agreement: str, field_disagreements: list) -> int:
     return 1
 
 
-def _majority_status(
-    judgments: dict[str, dict],
-    consistent_agents: list[str],
-) -> str:
-    """Return the coverage_status that the majority of agents agree on."""
+_STATUS_ALIASES = {
+    "covered": "covered",
+    "已覆盖": "covered",
+    "一致": "covered",
+    "inconsistent": "inconsistent",
+    "不一致": "inconsistent",
+    "needs_review": "needs_review",
+    "needsreview": "needs_review",
+    "待确认": "needs_review",
+    "需确认": "needs_review",
+}
+
+
+def _normalize_coverage_status(value) -> str:
+    """Normalize provider status spellings to the three canonical values.
+
+    Weak models occasionally echo ``Covered`` / ``已覆盖`` / ``需确认`` or
+    use a hyphen/space instead of ``_``. Without normalization the same
+    semantic status is counted as separate votes and can flip the final
+    result. ``error`` and unknown values return "" (excluded from voting).
+    """
+    text = str(value or "").strip().lower()
+    # Weak models sometimes decorate the value ("covered.", "已覆盖。"）。
+    text = text.strip("。．.,，;；:：\"'“”‘’")
+    text = text.replace("-", "_").replace(" ", "_")
+    return _STATUS_ALIASES.get(text, "")
+
+
+def _majority_status(judgments: dict[str, dict]) -> str:
+    """Return the strict-majority coverage_status across valid providers.
+
+    The previous implementation returned the *first* agent listed in the
+    review LLM's ``consistent_agents``. The review prompt asks the model to
+    judge semantic agreement (not literal status equality), so on weaker
+    models a semantically-consistent case can list a provider whose literal
+    status differs first — flipping a 2-covered-1-inconsistent case to
+    ``inconsistent``. Voting on the actual provider statuses fixes that.
+
+    Ties (no strict majority) return ``needs_review``: the inputs disagree
+    at the status level, so the safe display value is 待确认, not an
+    arbitrary first vote. ``error`` votes are excluded.
+    """
     from collections import Counter
-    if consistent_agents:
-        for name in consistent_agents:
-            if name in judgments:
-                status = judgments[name].get("coverage_status", "")
-                if status:
-                    return status
-    statuses = [j.get("coverage_status", "") for j in judgments.values()]
-    counts = Counter([s for s in statuses if s])
-    return counts.most_common(1)[0][0] if counts else "needs_review"
+
+    statuses: list[str] = []
+    for judgment in judgments.values():
+        if not isinstance(judgment, dict):
+            continue
+        normalized = _normalize_coverage_status(
+            judgment.get("coverage_status")
+        )
+        if normalized:
+            statuses.append(normalized)
+    if not statuses:
+        return "needs_review"
+    counts = Counter(statuses)
+    top_status, top_count = counts.most_common(1)[0]
+    if top_count * 2 > len(statuses):
+        return top_status
+    return "needs_review"
 
 
 def _derive_consensus_details(

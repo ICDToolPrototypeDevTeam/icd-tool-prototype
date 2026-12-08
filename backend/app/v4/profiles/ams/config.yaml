@@ -3,13 +3,25 @@ profile:
   display_name: 空气管理系统控制器 (AMS)
   version: 1.0
 
+matcher:
+  # 内部通道数据前置判断（R_norm，2026-10-29）。
+  # 命中后按“无匹配 + 内部接口标注”处理，不进入 EoICD Pub/Sub 比对。
+  # 2026-11-09：支持“对侧通道 + 对邻通道 + 收到”的源选择写法，
+  # 同句通道词阈值由 3 降为 2，数据路径动词增加“收到”。
+  enable_internal_channel_detection: true
+  internal_channel_terms: [邻通道, 对侧通道, 对邻通道]
+  internal_channel_min_terms: 2
+  internal_channel_data_path_pattern: '(?:A429\s*)?(?:接收|收到|发送|解析|写入)'
+  # 留空表示不做告警语境排除（当前不需要）。
+  internal_channel_exclude_pattern: ''
+
 hlr_parser:
   glossary_table_index: 0
-  requirement_table_min_rows: 8
+  glossary_header_keywords: ["缩略语", "缩写"]
   filter_non_requirement: false
   field_map:
     id: ["需求ID"]
-    content: ["需求中文"]
+    content: ["需求中文", "需求正文"]
     object_type: ["对象类型"]
     is_derived: ["是否衍生"]
     rationale: ["基本原理"]
@@ -125,7 +137,7 @@ ai_labeling:
 # Auto-detection: used by coverage.py _detect_system_type to identify which
 # profile matches an uploaded HLR Word file.
 auto_detect:
-  required_rows: 8
+  min_rows: 5
   required_cols: 2
   cell_patterns:
     "0":

@@ -5,9 +5,17 @@ profile:
 
 hlr_parser:
   glossary_table_index: 1
-  requirement_table_min_rows: 12
+  glossary_header_keywords: ["缩略语", "缩写"]
   filter_non_requirement: true
   non_requirement_value: "否"
+  # 需求表扫描与术语表位置解耦。原默认从 glossary_table_index + 1（=2）
+  # 开始扫描，且只救援 table 0；当文档没有缩略语表、需求卡片从索引 0/1
+  # 连续排布时，table 1 会被静默跳过（燃油结果1123测试集中的 007967 即
+  # 此类）。all_tables 仍会跳过已识别的术语表；required_fields 进一步
+  # 要求表内同时存在「需求编号」与「需求描述」行，避免误收文档信息表。
+  requirement_scan:
+    mode: all_tables
+    required_fields: ["id", "content"]
   field_map:
     id:
       # Issue #74 follow-up (FGMC): FGMC HLR tables carry two ID columns —
@@ -26,6 +34,9 @@ hlr_parser:
       - "需求描述"
       - "需求中文"
       - "Description"
+      # Excel 需求清单的表头写法（如"需求正文/entrycontent"）。Excel 解析器
+      # 与 Word 解析器共用本别名表：Word 按行标签、Excel 按表头匹配。
+      - "需求正文/entrycontent"
     code:
       # ``需求编号`` deliberately omitted here. ``_build_field_map_index``
       # stores one std_field per header text, so listing ``需求编号`` under
@@ -212,7 +223,7 @@ ai_labeling:
 # Auto-detection: used by coverage.py _detect_system_type to identify which
 # profile matches an uploaded HLR Word file.
 auto_detect:
-  required_rows: 13
+  min_rows: 10
   required_cols: 2
   cell_patterns:
     "0":
