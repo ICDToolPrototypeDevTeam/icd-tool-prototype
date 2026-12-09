@@ -23,6 +23,7 @@ const DOWNLOADS: { kind: V4DownloadKind; label: string; desc: string; Icon: Luci
   { kind: 'consistency/minimax', label: '差异对比报告(MiniMax)', desc: 'MiniMax 模型分析', Icon: FileText },
   { kind: 'consistency/qwen', label: '差异对比报告(Qwen)', desc: 'Qwen 模型分析', Icon: FileText },
   { kind: 'consensus-docx', label: '多模型差异分析报告', desc: '三模型分析', Icon: ClipboardList },
+  { kind: 'analysis-docx', label: '不一致性分析报告', desc: '逐条需求 / EoICD / 差异分析', Icon: FileText },
 ]
 
 const PREVIEWS: { kind: V4DownloadKind; title: string; desc: string; Icon: LucideIcon }[] = [
@@ -37,6 +38,7 @@ function outputAvailable(data: V4JobResultResponse, kind: V4DownloadKind): boole
     case 'consistency/minimax': return data.outputs.consistency_minimax_docx
     case 'consistency/qwen': return data.outputs.consistency_qwen_docx
     case 'consensus-docx': return data.outputs.consensus_docx
+    case 'analysis-docx': return data.outputs.analysis_docx
     default: return false
   }
 }
@@ -219,7 +221,7 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
       {/* Downloads */}
       <div className="downloads-section">
         <div className="downloads-section__title">下载输出文档</div>
-        <div className="downloads-grid">
+        <div className="downloads-grid downloads-grid--six">
           {DOWNLOADS.map((d) => {
             const available = outputAvailable(data, d.kind)
             return available ? (

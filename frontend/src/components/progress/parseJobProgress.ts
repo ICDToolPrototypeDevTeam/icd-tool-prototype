@@ -10,7 +10,7 @@ import type { PipelineKind, StageMeta } from './stageMeta'
 import { stageKeyFromStep, stageKeyFromTimingLabel } from './stageMeta'
 
 export type ItemOutcome = '一致' | '不一致' | '待确认' | '无匹配' | '异常' | '未知'
-export type TrackKind = 'label' | 'case' | 'judge'
+export type TrackKind = 'label' | 'case' | 'judge' | 'report'
 export type ActivityKind = 'stage' | 'item' | 'result' | 'warning' | 'error' | 'info'
 
 export interface ProgressItem {
@@ -199,6 +199,7 @@ export function parseJobProgress(input: ParseInput): JobProgressModel {
   const labelItems = new Map<string, ProgressItem>()
   const caseItems = new Map<string, ProgressItem>()
   const judgeItems = new Map<string, ProgressItem>()
+  const reportItems = new Map<string, ProgressItem>()
 
   let labelTotal = 0
   let labelCacheHits = 0
@@ -207,6 +208,8 @@ export function parseJobProgress(input: ParseInput): JobProgressModel {
   let judgedCount = 0
   let reviewedCount = 0
   let judgeDone = 0
+  let reportTotalParsed = 0
+  let reportActivityDone = false
 
   let eoicdFinal: number | null = null
   let eoicdRaw: number | null = null
@@ -220,11 +223,13 @@ export function parseJobProgress(input: ParseInput): JobProgressModel {
   const multiRecent: string[] = []
   const reviewRecent: string[] = []
   const judgeRecent: string[] = []
+  const reportRecent: string[] = []
 
   const labelTimes: number[] = []
   const multiTimes: number[] = []
   const reviewTimes: number[] = []
   const judgeTimes: number[] = []
+  const reportTimes: number[] = []
 
   const activities: ActivityEvent[] = []
   const alerts: ProgressAlert[] = []
@@ -526,6 +531,48 @@ export function parseJobProgress(input: ParseInput): JobProgressModel {
       }
     }
 
+    // ---------- 报告润色（Step 6，人读版不一致性分析报告）----------
+    const reportStart = text.match(/\[report\]\s+Polishing\s+(\d+)\s+inconsistent entries/)
+    if (reportStart) {
+      const total = Number(reportStart[1])
+      if (total > 0) reportTotalParsed = Math.max(reportTotalParsed, total)
+      if (!reportActivityDone) {
+        reportActivityDone = true
+        addActivity(
+          line.seq,
+          line.ts,
+          'info',
+          '开始润色不一致条目',
+          `共 ${total} 条，为每条生成报告分析文字`,
+        )
+      }
+    }
+
+    const reportItem = text.match(/^\s*\[report\]\s+(\d+)\/(\d+)\s+(\S+)\s+(llm|cache|fallback|mock)\s*$/)
+    if (reportItem) {
+      const total = Number(reportItem[2])
+      const id = reportItem[3]
+      const source = reportItem[4]
+      if (total > 0) reportTotalParsed = Math.max(reportTotalParsed, total)
+      let item = reportItems.get(id)
+      if (!item) {
+        item = {
+          id,
+          order: reportItems.size,
+          judged: true,
+          reviewed: false,
+          cached: source === 'cache',
+          running: false,
+        }
+        reportItems.set(id, item)
+        if (lineTsMs !== null) reportTimes.push(lineTsMs)
+        pushRecent(reportRecent, id)
+      } else {
+        item.judged = true
+        item.cached = item.cached || source === 'cache'
+      }
+    }
+
     // ---------- 正向 judge ----------
     const judgeStart = text.match(/^>?\s*judge\[(\d+)\]\s+(\S+)(?:\s+\(([^)]+)\))?/)
     if (judgeStart) {
@@ -758,6 +805,25 @@ export function parseJobProgress(input: ParseInput): JobProgressModel {
           fallbackOnly: caseItems.size === 0 && reviewedCount > 0,
           completionTimes: reviewTimes,
         }
+      }
+    }
+  } else if (activeKey === 'report' && pipeline === 'reverse') {
+    const total = Math.max(statusCaseTotal || 0, reportTotalParsed, reportItems.size)
+    const statusDone = statusCaseTotal > 0 ? Math.min(caseIndex || 0, total) : 0
+    const done = Math.max(reportItems.size, statusDone)
+    if (total > 0) {
+      itemTrack = {
+        kind: 'report',
+        title: '报告润色',
+        done,
+        total,
+        items: Array.from(reportItems.values()),
+        recent: reportRecent
+          .map((id) => reportItems.get(id))
+          .filter((item): item is ProgressItem => Boolean(item)),
+        countedBy: 'all',
+        fallbackOnly: reportItems.size === 0 && done > 0,
+        completionTimes: reportTimes,
       }
     }
   }

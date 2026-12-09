@@ -101,7 +101,17 @@ function itemTone(item: ProgressItem, countedBy: ItemTrack['countedBy']): Tone {
   return 'idle'
 }
 
-function itemLabel(item: ProgressItem, countedBy: ItemTrack['countedBy']): string {
+function itemLabel(
+  item: ProgressItem,
+  countedBy: ItemTrack['countedBy'],
+  kind: ItemTrack['kind'],
+): string {
+  if (kind === 'report') {
+    if (item.judged) {
+      return `${item.id}：已润色${item.cached ? '（缓存）' : ''}`
+    }
+    return `${item.id}：待润色`
+  }
   if (item.outcome) {
     const stars = item.stars !== undefined ? `${item.stars} 星，` : ''
     return `${item.id}：${stars}${item.outcome}`
@@ -118,6 +128,7 @@ function chipText(item: ProgressItem, kind: ItemTrack['kind']): string {
   if (item.outcome) return item.outcome
   if (kind === 'label') return item.cached ? '缓存' : ''
   if (kind === 'judge') return item.running ? '判定中' : '已完成'
+  if (kind === 'report') return item.cached ? '缓存' : '已润色'
   return '已裁判'
 }
 
@@ -126,6 +137,7 @@ function buildCells(
   total: number,
   done: number,
   countedBy: ItemTrack['countedBy'],
+  kind: ItemTrack['kind'],
 ): { cells: MatrixCell[]; perCell: number } {
   if (total <= 0) return { cells: [], perCell: 1 }
 
@@ -136,7 +148,7 @@ function buildCells(
         return {
           key: item.id,
           tone: itemTone(item, countedBy),
-          label: itemLabel(item, countedBy),
+          label: itemLabel(item, countedBy, kind),
         }
       }
       if (index < done) {
@@ -194,8 +206,8 @@ export default function ItemProgress({ track, etaSeconds }: Props) {
   const remaining = Math.max(0, displayTotal - displayDone)
 
   const { cells, perCell } = useMemo(
-    () => buildCells(track.items, displayTotal, displayDone, track.countedBy),
-    [track.items, displayTotal, displayDone, track.countedBy],
+    () => buildCells(track.items, displayTotal, displayDone, track.countedBy, track.kind),
+    [track.items, displayTotal, displayDone, track.countedBy, track.kind],
   )
 
   const hasOutcome = track.items.some((item) => Boolean(item.outcome))
@@ -363,7 +375,7 @@ export default function ItemProgress({ track, etaSeconds }: Props) {
                     onClick={() =>
                       setSelectedId((current) => (current === item.id ? null : item.id))
                     }
-                    title={itemLabel(item, track.countedBy)}
+                    title={itemLabel(item, track.countedBy, track.kind)}
                   >
                     <span className="tp-chip__id">{item.id}</span>
                     {state && <span className="tp-chip__state">{state}</span>}
@@ -419,6 +431,15 @@ export default function ItemProgress({ track, etaSeconds }: Props) {
                 <div className="tp-detail__row">
                   <dt>执行状态</dt>
                   <dd>{selected.judged ? '已完成判定' : '判定中'}</dd>
+                </div>
+              )}
+              {track.kind === 'report' && (
+                <div className="tp-detail__row">
+                  <dt>润色状态</dt>
+                  <dd>
+                    {selected.judged ? '已完成' : '待处理'}
+                    {selected.cached ? '（缓存）' : ''}
+                  </dd>
                 </div>
               )}
             </dl>

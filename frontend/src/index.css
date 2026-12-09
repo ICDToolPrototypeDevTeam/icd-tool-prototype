@@ -823,6 +823,51 @@ body {
   gap: 12px;
 }
 
+/* 反向结果页 6 份产物固定排一行；窄屏再按 3 / 2 / 1 列回落。 */
+.downloads-grid--six {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.downloads-grid--six .download-card {
+  padding: 10px 9px;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.downloads-grid--six .download-card__icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.downloads-grid--six .download-card__name {
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.downloads-grid--six .download-card__hint {
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+@media (max-width: 1000px) {
+  .downloads-grid--six {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .downloads-grid--six {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .downloads-grid--six {
+    grid-template-columns: 1fr;
+  }
+}
+
 .download-card {
   background: white;
   border: 1px solid var(--border);

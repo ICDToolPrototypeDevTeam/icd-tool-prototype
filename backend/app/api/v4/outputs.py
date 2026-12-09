@@ -2,7 +2,8 @@
 """GET /api/v4/jobs/{job_id}/outputs/* 下载。
 
 ADR-001 Issue A：
-- 仅 3 类对外：eoicd-xlsx / consistency/{model} / consensus-docx；
+- 反向 6 类对外：eoicd-xlsx / consistency/{model} / consensus-docx /
+  analysis-docx；
 - {model} 白名单 ∈ {deepseek,minimax,qwen}；非法 → 400。
 """
 from __future__ import annotations
@@ -160,6 +161,32 @@ def download_consensus_docx(
     _record_download(
         request, user, job_id, "correctness",
         "EoICD与软件高层需求差异报告.docx", f, started,
+    )
+    return FileResponse(
+        path=f,
+        filename=filename,
+        media_type=MEDIA_DOCX,
+    )
+
+
+@router.get('/jobs/{job_id}/outputs/analysis-docx')
+def download_analysis_docx(
+    job_id: str,
+    user: User = Depends(current_user),
+    request: Request = None,
+):
+    started = time.perf_counter()
+    root = _output_root(job_id, "correctness", user)
+    f = root / V4_OUTPUT_FILES["analysis_docx"]
+    if not f.exists():
+        raise HTTPException(
+            status_code=404,
+            detail='analysis docx not generated (job may be running or failed)',
+        )
+    filename = _stamped_name(V4_OUTPUT_FILES["analysis_docx"], f)
+    _record_download(
+        request, user, job_id, "correctness",
+        "EoICD与SWHLR不一致性分析报告.docx", f, started,
     )
     return FileResponse(
         path=f,

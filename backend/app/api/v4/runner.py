@@ -56,6 +56,7 @@ V4_OUTPUT_FILES = {
     "consistency_minimax_docx": "EoICD与SWHLR单模型差异分析报告_MiniMax.docx",
     "consistency_qwen_docx": "EoICD与SWHLR单模型差异分析报告_Qwen.docx",
     "consensus_docx": "EoICD与SWHLR多模型差异分析报告.docx",
+    "analysis_docx": "EoICD与SWHLR不一致性分析报告.docx",
 }
 
 # V4 内部使用的 JSON 中间产物；D7 不作为下载 API 暴露
@@ -64,6 +65,7 @@ V4_INTERMEDIATE_JSON = {
     "consensus": "consensus_results.json",
     "reverse_matches": "reverse_matches.json",
     "reverse_report": "reverse_report.json",
+    "analysis_report": "analysis_report_data.json",
     "eoicd_requirements": "eoicd_requirements.json",
     "hlr_requirements": "hlr_requirements.json",
     "hlr_labels": "hlr_labels.json",
@@ -739,7 +741,7 @@ def run_v4_pipeline_thread(
             # V3 兼容字段
             "requirement_count": counts.get("hlr_count", 0),
             "difference_count": 0,
-            # V4 输出（5 类对外）
+            # V4 输出（6 类对外）
             **outputs,
             "eoicd_count": counts.get("eoicd_count", 0),
             "eoicd_blocks_total": match_stats["eoicd_blocks_total"],
@@ -772,6 +774,7 @@ def run_v4_pipeline_thread(
             "consistency_minimax_docx": (output_dir / V4_OUTPUT_FILES["consistency_minimax_docx"]).exists(),
             "consistency_qwen_docx": (output_dir / V4_OUTPUT_FILES["consistency_qwen_docx"]).exists(),
             "consensus_docx": (output_dir / V4_OUTPUT_FILES["consensus_docx"]).exists(),
+            "analysis_docx": (output_dir / V4_OUTPUT_FILES["analysis_docx"]).exists(),
             "mock_models": [],
             "degradation": {},
             "errors": [f"{type(e).__name__}: {e}"],

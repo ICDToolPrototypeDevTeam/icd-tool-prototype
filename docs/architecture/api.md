@@ -53,6 +53,7 @@ API 设计应遵守以下原则：
 | `/api/v4/jobs/{job_id}/result`                 | `GET`  | 查询任务处理结果摘要（按 `task_type` 分发正确性/完整性两种 schema） |
 | `/api/v4/jobs/{job_id}/outputs/eoicd-xlsx`     | `GET`  | 下载 EoICD 条目化清单（xlsx）      |
 | `/api/v4/jobs/{job_id}/outputs/consensus-docx` | `GET`  | 下载多模型共识差异分析报告（docx）            |
+| `/api/v4/jobs/{job_id}/outputs/analysis-docx` | `GET`  | 下载人读版不一致性分析报告（docx，仅含不一致条目） |
 | `/api/v4/jobs/{job_id}/outputs/consistency/{model}` | `GET`  | 下载单模型差异分析报告（docx）           |
 | `/api/v4/jobs/{job_id}/outputs/forward-xlsx`   | `GET`  | 下载正向完整性分析明细表（xlsx）            |
 | `/api/v4/jobs/{job_id}/outputs/forward-docx`   | `GET`  | 下载正向完整性分析报告（docx）            |
@@ -205,7 +206,7 @@ GET /api/v4/jobs/{job_id}
 
 `mock_models` 按 ADR-001 D5 规则取值：`multi_judge_results.json.providers ∩ {"minimax", "qwen"}`；该交集**总是**执行，故该字段只会出现 `minimax` / `qwen`（`deepseek` 不会出现）。`USE_MOCK_LLM=1` 时三个模型的判定都由 Mock 产生，但该字段的取值规则不变。
 
-`case_index` / `case_total` 为**已完成 / 全部 case 数**（Step 4 多智能体裁判、Step 5.5 低星复查上报）；`REVERSE_CASE_CONCURRENCY > 1` 时按完成数递增（可能跳跃），不表示“当前正在处理第几个 case”。
+`case_index` / `case_total` 为**已完成 / 全部 case 数**（Step 4 多智能体裁判、Step 5.5 低星复查上报）；`REVERSE_CASE_CONCURRENCY > 1` 时按完成数递增（可能跳跃），不表示“当前正在处理第几个 case”。Step 6 生成人读版不一致性分析报告时，这两个字段临时表示**已完成 / 全部不一致条目润色数**（并发 3），前端在 `report` 阶段按「报告润色」展示。
 
 `resumed` 表示本次运行是否为中断后的恢复运行（`resume` 启动后置 `true`，首跑为 `false`）。`reuse` 仅在恢复运行时非空，以**模型调用次数**为单位反映本次运行的两个去向：`reused` = 直接复用中断前已完成结果、未发起请求的调用次数；`rerun` = 本次接续发起的调用次数（含中断前未执行到的步骤，以及中断时正在执行或已失败、缓存中没有可用结果的调用）。计数按**反向管线的 Step 2（HLR 标注）/4/5/5.5/5.6** 逐条模型调用累计、不去重（同一结果在后续步骤再次命中会再计一次），因此与 `llm_cache.jsonl` 的行数不是同一口径；也与需求条数不同 —— 每个需求对应「每个模型一次判定 + 一次共识」等多次调用。其中 HLR 标注整批完成、命中 `hlr_labels.json` 直接加载时，加载的 N 条按 `reused` 计入。**正向管线不产生 `reuse` 计数**（恒为 `{"reused": 0, "rerun": 0}`）：新正向多 judge 一致性管线的续跑复用发生在任务目录内的正向工作区（代码树副本与各 judge 工作区中间结果原样复用，见第 13.2 节），不逐条经过父进程记账。
 
@@ -285,7 +286,8 @@ GET /api/v4/jobs/{job_id}/result
     "consistency_deepseek_docx": true,
     "consistency_minimax_docx": true,
     "consistency_qwen_docx": true,
-    "consensus_docx": true
+    "consensus_docx": true,
+    "analysis_docx": true
   },
   "mock_models": ["minimax", "qwen"],
   "degradation": {
@@ -317,7 +319,7 @@ GET /api/v4/jobs/{job_id}/result
 
 `security_levels` 为创建任务时逐个文件手选的密级清单（`slot` 对应上传字段，`name` 为原始文件名）；`security_level_label` 为去重后的汇总文案（按出现顺序用「、」连接）。**旧任务无清单时 `security_levels` 为 `[]`、`security_level_label` 为「未设置」**。
 
-`outputs.*` 5 个布尔为 false 时表示对应 docx/xlsx 未生成（pipeline 中途失败、文件被 GC 等）。
+`outputs.*` 6 个布尔为 false 时表示对应 docx/xlsx 未生成（pipeline 中途失败、文件被 GC 等）。
 
 降级场景下 `agreement_distribution` 可能出现 `single_source` / `no_consensus` 键（仅 1 个 / 0 个 provider 存活）；0 个存活时对应 case 强制 1★、`no_consensus`，`status_distribution` 计入 待确认。
 
@@ -330,17 +332,19 @@ GET /api/v4/jobs/{job_id}/result
 ```text
 GET /api/v4/jobs/{job_id}/outputs/eoicd-xlsx
 GET /api/v4/jobs/{job_id}/outputs/consensus-docx
+GET /api/v4/jobs/{job_id}/outputs/analysis-docx
 GET /api/v4/jobs/{job_id}/outputs/consistency/{model}
 ```
 
 需登录；下载前先按任务归属校验（普通用户仅本人，管理员全部），越权或任务不存在统一 404，不得先返回文件存在性差异。`{model}` ∈ `{deepseek, minimax, qwen}`（白名单校验，非法 → 400）。
 
-5 类文件命名（与 `backend/app/api/v4/runner.V4_OUTPUT_FILES` SSoT 一致）：
+6 类文件命名（与 `backend/app/api/v4/runner.V4_OUTPUT_FILES` SSoT 一致）：
 
 | URL 段 | 物理文件名 |
 | --- | --- |
 | `eoicd-xlsx` | `EoICD条目化清单.xlsx` |
 | `consensus-docx` | `EoICD与SWHLR多模型差异分析报告.docx` |
+| `analysis-docx` | `EoICD与SWHLR不一致性分析报告.docx` |
 | `consistency/deepseek` | `EoICD与SWHLR单模型差异分析报告_DeepSeek.docx` |
 | `consistency/minimax` | `EoICD与SWHLR单模型差异分析报告_MiniMax.docx` |
 | `consistency/qwen` | `EoICD与SWHLR单模型差异分析报告_Qwen.docx` |
@@ -399,12 +403,13 @@ V4 `input/traceability/` 子目录用于 `enable_traceability_prefilter=true` �
 - `consensus_results.json`
 - `reverse_matches.json` —— **唯一例外**：按用户要求，以「新开子路由」方式开放了**只读查看**（`GET /api/v4/jobs/{job_id}/intermediates/reverse-matches`，浏览器内联渲染、非下载，见 14.4）
 - `reverse_report.json`
+- `analysis_report_data.json`（人读版不一致性分析报告的结构化数据；任务完成后**保留**）
 - `eoicd_requirements.json`
 - `hlr_requirements.json`
 - `hlr_labels.json`
 - `llm_cache.jsonl`（内容寻址 LLM 缓存，见第 13.2 节）
 
-**已完成反向任务的清理**：反向任务（正确性管线）**成功完成**后，`eoicd_requirements.json`、`eoicd_side_pairs.json`、`llm_cache.jsonl` 会在完成状态落盘后自动删除。三者只在续跑时被读取，而 `completed` 任务不可续跑（13.2）；失败 / 中断 / 被终止的任务原样保留，供续跑与排查。清理为 best-effort，失败不会把已完成任务转为失败。需要保留已完成任务的这些文件时（如本地 e2e 反读），设置环境变量 `ICD_KEEP_JOB_ARTIFACTS=1`。其余中间产物（`hlr_requirements.json`、`hlr_labels.json`、`reverse_matches.json`、`reverse_report.json`、`multi_judge_results.json`、`consensus_results.json`、`re_review_results.json`）不受影响。
+**已完成反向任务的清理**：反向任务（正确性管线）**成功完成**后，`eoicd_requirements.json`、`eoicd_side_pairs.json`、`llm_cache.jsonl` 会在完成状态落盘后自动删除。三者只在续跑时被读取，而 `completed` 任务不可续跑（13.2）；失败 / 中断 / 被终止的任务原样保留，供续跑与排查。清理为 best-effort，失败不会把已完成任务转为失败。需要保留已完成任务的这些文件时（如本地 e2e 反读），设置环境变量 `ICD_KEEP_JOB_ARTIFACTS=1`。其余中间产物（`hlr_requirements.json`、`hlr_labels.json`、`reverse_matches.json`、`reverse_report.json`、`analysis_report_data.json`、`multi_judge_results.json`、`consensus_results.json`、`re_review_results.json`）不受影响。
 
 如前端需要看这些数据，**不**通过 `GET /api/v4/jobs/{id}/outputs/{name}`；应走 ADR-001 D7 预留的两条路径之一：`Accept: application/json` 内容协商，或新开独立子路由（`reverse_matches.json` 即按后者开放，见 14.4）。
 
@@ -734,6 +739,7 @@ GET /api/v4/history
       "consistency_minimax_docx": false,
       "consistency_qwen_docx": false,
       "consensus_docx": true,
+      "analysis_docx": true,
       "forward_xlsx": false,
       "forward_docx": false
     },
@@ -760,7 +766,7 @@ GET /api/v4/history
 ```
 
 - **每个子目录都会列出**，不只有跑完的：`status` 取 manifest 原值；**没有可读 manifest** 的残留目录（上传失败留下、或 manifest 损坏）以 `status="unknown"`、`task_type=""`、时间取目录 mtime 出现 —— 这类目录不出现在任何其它列表里，却照样占磁盘，只能在这里看到并清理。
-- `outputs` 是七类对外产物的存在性布尔（反向 5 类 + 正向 2 类），与第 7 节的下载路径一一对应；全为 `false` 即「无可下载产物」（未跑完或生成失败）。
+- `outputs` 是八类对外产物的存在性布尔（反向 6 类 + 正向 2 类），与第 7 节的下载路径一一对应；全为 `false` 即「无可下载产物」（未跑完或生成失败）。
 - `has_log` 表示目录里有没有运行日志（`job.log`），与 `outputs` **并列而非其中一项**：日志不是对外产物，而是任务跑过就有的过程记录。失败 / 中断的任务常常 `outputs` 全为 `false` 却 `has_log=true` —— 这时日志是它唯一能给出的东西，前端据此单独渲染「运行日志」下载链接。
 - `has_reverse_matches` 表示目录里有没有反向匹配中间产物（`output/reverse_matches.json`，Step 3 输出），与 `has_log` 同理**不属于** `outputs` 七类词汇表。只有反向任务会写这个文件，正向任务恒为 `false`；前端据此在该条目上渲染「匹配中间产物」查看链接（14.4）。
 - `size_bytes` 为该任务目录占用的字节数（**含 `input/` 里用户上传的原始文件**与全部中间产物），供删除前告知释放空间。
@@ -830,7 +836,7 @@ GET /api/v4/jobs/{job_id}/intermediates/reverse-matches
 返回任务输出目录下的 `reverse_matches.json`（`output/v4/{job_id}/output/reverse_matches.json`）：Step 3 匹配阶段的原始明细（每条 SWHLR 的 `match_type`、命中的 `matched_profile_keys`、匹配证据与全局统计），排查「某条 SWHLR 为什么没匹配上 / 匹配到了什么」时最直接的一手数据。需登录；查看前按任务归属校验（普通用户仅本人，管理员全部），越权或任务不存在统一 404。
 
 - **浏览器内查看**：`Content-Type: application/json` 且**不发** `Content-Disposition`（未带 `filename`），点击后在新标签页按 JSON 渲染，不落盘；需要留档时在页内另存即可。响应体即磁盘文件原文，不重新序列化（与同事参考文件 diff 时逐字节可比）。
-- 与第 7 节 `/outputs/*` 的分工：那是七类对外产物的**下载**；本接口是 JSON 中间产物的**只读查看**。按 ADR-001 D7 的口径，JSON 中间产物默认不暴露，`reverse_matches.json` 是按 D7 预留的「新开子路由」方式开放的**唯一例外**（第 10 节），其余 6 类仍不暴露。
+- 与第 7 节 `/outputs/*` 的分工：那是八类对外产物的**下载**；本接口是 JSON 中间产物的**只读查看**。按 ADR-001 D7 的口径，JSON 中间产物默认不暴露，`reverse_matches.json` 是按 D7 预留的「新开子路由」方式开放的**唯一例外**（第 10 节），其余 7 类仍不暴露。
 - RPDU refine（Step 3.5，仅 RPDU profile）会**覆盖写盘**该文件：查看的是过滤 + 补采后的最终态。
 - AMS 内部通道命中（profile 开启 `matcher.enable_internal_channel_detection`）：该条目 `match_type=无匹配`、`overall=unmatched`、`match_evidence.internal_channel=true`，summary 以 `[内部接口]` 开头；计入 `stats.hlr_无匹配`（同一条目也计入子计数 `stats.hlr_内部接口`），不进入 AI 裁判，也不参与追溯兜底重试。
 - 前端入口：历史结果页里每个 `has_reverse_matches=true` 的条目渲染「匹配中间产物」查看链接（新标签页打开，`target="_blank"`、无 `download` 属性）。

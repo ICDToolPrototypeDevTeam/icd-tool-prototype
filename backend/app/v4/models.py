@@ -343,6 +343,69 @@ class ConsensusOutput(BaseModel):
     results: list[ConsensusResult] = Field(default_factory=list)
 
 
+# ============================================================
+# Human-readable inconsistency report (Step 6)
+# ============================================================
+
+
+class AnalysisReportBlock(BaseModel):
+    """One EoICD block rendered as a fact sheet in the report."""
+
+    block_key: str
+    signal_family: str = ""
+    label: str = ""
+    direction: str = ""
+    bus_types: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    words: list[str] = Field(default_factory=list)
+    attributes: dict[str, str] = Field(default_factory=dict)
+    sub_signals: list[dict] = Field(default_factory=list)
+    side_views: dict = Field(default_factory=dict)
+
+
+class AnalysisReportEntry(BaseModel):
+    """One inconsistent HLR rendered in the human-readable report.
+
+    ``analysis`` is produced by one dedicated DeepSeek call per entry; when the
+    call is unavailable / invalid it falls back to the factual
+    ``inconsistent_attributes`` details (``narrative_source="fallback"``).
+    """
+
+    case_id: str
+    hlr_id: str
+    hlr_content: str
+    hlr_rationale: str = ""
+    difference_type: str = ""
+    analysis: str = ""
+    blocks: list[AnalysisReportBlock] = Field(default_factory=list)
+    inconsistent_attributes: list[InconsistentAttribute] = Field(default_factory=list)
+    narrative_source: str = ""   # "llm" | "cache" | "fallback" | "mock"
+    narrative_error: str = ""
+
+
+class AnalysisReportData(BaseModel):
+    """Persisted intermediate for the human-readable inconsistency report.
+
+    Kept after the task completes (small file) so a later phase can build a
+    filtered/confirmed export without re-reading the deleted
+    ``eoicd_requirements.json``.
+    """
+
+    generated_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    system_name: str = ""
+    hlr_file: str = ""
+    publisher_file: str = ""
+    subscriber_file: str = ""
+    total_hlr: int = 0
+    inconsistent_count: int = 0
+    narrative_provider: str = "deepseek"
+    narrative_model: str = ""
+    mock: bool = False
+    entries: list[AnalysisReportEntry] = Field(default_factory=list)
+
+
 class PipelineResult(BaseModel):
     """管线执行结果摘要。"""
 

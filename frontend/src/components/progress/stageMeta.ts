@@ -38,7 +38,7 @@ const REVERSE_STAGES: StageMeta[] = [
   { key: 'match', index: 3, label: '反向匹配', short: '匹配', description: '按 Label 与信号画像匹配 EoICD Block' },
   { key: 'multi_judge', index: 4, label: '多智能体裁判', short: '裁判', description: '三个模型独立判定每条 SWHLR' },
   { key: 'review', index: 5, label: '共识复核', short: '复核', description: '跨模型达成共识并复查低星条目' },
-  { key: 'report', index: 6, label: '生成报告', short: '报告', description: '写出 Word 与 Excel 交付物' },
+  { key: 'report', index: 6, label: '生成报告', short: '报告', description: '润色不一致条目并写出 Word 与 Excel 交付物' },
 ]
 
 const FORWARD_STAGES: StageMeta[] = [

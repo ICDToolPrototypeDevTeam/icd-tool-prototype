@@ -2,6 +2,21 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-09
+
+### Added
+
+- **人读版不一致性分析报告**：反向管线 Step 6 新增第 6 类对外产物 `EoICD与SWHLR不一致性分析报告.docx`，只收录最终判定为 `inconsistent` 的条目；每条按「需求 / EoICD / 不一致性分析」组织，需求与 EoICD 事实走确定性模板，分析文字由 DeepSeek 逐条润色（固定 DeepSeek、并发 3，失败回退 `inconsistent_attributes[].detail` 规则文字）。报告采用黑色文字，仅用加粗与字号区分层级，条目之间加细线分隔，不设页眉页脚；末尾免责声明与正文用细线隔开并加粗提示。新增结构化快照 `analysis_report_data.json`（任务完成后保留，供后续按确认条目导出）。前端结果页 / 历史结果页新增下载入口，结果页 6 份产物在一行内排列，该报告不提供预览；Step 6 进度显示「报告润色 N/M」— `v4/reporting/analysis_report_builder.py`、`v4/doc_generators/analysis_report_word_generator.py`、`v4/prompts/report_narrative.md`、`api/v4/{runner,schemas,jobs,outputs}.py`、`frontend/src/{types.ts,components/CorrectnessResultView.tsx,components/HistoryList.tsx,components/progress/*}`、`frontend/src/index.css`。
+- **报告润色 token 统计**：Step 6 润色调用计入任务累计 token，并参与单模型报告的分模型用量；5 份 Word 报告共用同一份快照。
+
+### Changed
+
+- **反向管线 Step 6 报告数量**：由 1 份 xlsx + 4 份 docx 变为 1 份 xlsx + 5 份 docx；`V4_OUTPUT_FILES` 新增 `analysis_docx`，`/result` 与历史结果的 `outputs` 新增 `analysis_docx` 布尔。
+
+### 文档
+
+- 同步更新 `README.md`、`docs/project/scope.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/architecture/api.md`、`docs/development/development-log.md`。
+
 ## [Unreleased] - 2026-12-01
 
 ### Added

@@ -79,7 +79,7 @@ _CN_TZ = timezone(timedelta(hours=8))
 
 # 反向匹配中间产物（Step 3 输出，文件名 SSoT 在 runner.V4_INTERMEDIATE_JSON）。
 # ADR-001 D7 原本不暴露 JSON 中间产物，并预留了「新开子路由」的开放方式；本模块
-# 按该方式只开 reverse_matches 一个查看口，其余 6 类中间产物仍不暴露。
+# 按该方式只开 reverse_matches 一个查看口，其余 7 类中间产物仍不暴露。
 _REVERSE_MATCHES_FILE = V4_INTERMEDIATE_JSON['reverse_matches']
 
 
@@ -116,7 +116,7 @@ def _dir_size(path: Path) -> int:
 
 
 def _output_flags(out_dir: Path) -> V4HistoryOutputs:
-    """七类对外产物的存在性（反向 5 类 + 正向 2 类，文件名互不重名）。"""
+    """八类对外产物的存在性（反向 6 类 + 正向 2 类，文件名互不重名）。"""
     files = {**V4_OUTPUT_FILES, **FORWARD_OUTPUT_FILES}
     return V4HistoryOutputs(**{key: (out_dir / name).exists() for key, name in files.items()})
 
@@ -232,7 +232,7 @@ def _history_item(
     # 进程重启后内存 buffer 已经没了，但任务跑过就必然留下了它
     has_log = (job_dir / LOG_FILE_NAME).is_file()
     # 反向匹配中间产物（Step 3 输出）：只有反向任务会写它，正向任务 / 残留目录自然
-    # 为 False。与 has_log 同理，不并入 outputs —— 那是「七类对外产物」的词汇表
+    # 为 False。与 has_log 同理，不并入 outputs —— 那是「八类对外产物」的词汇表
     has_reverse_matches = (out_dir / _REVERSE_MATCHES_FILE).is_file()
     size = _dir_size(job_dir)
     fallback = _mtime(job_dir)
