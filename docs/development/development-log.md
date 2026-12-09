@@ -5398,3 +5398,65 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
 
 1. 用用户实际的其他控制器 Excel 文件补充表头别名并回归。
 2. 如需在页面上区分 Word / Excel 样式，再评估是否增加 `xlsx_header` 标签与样式列表过滤。
+
+## 2026-12-09 人读版不一致性分析报告（Issue 待补）
+
+### 任务目标
+
+在反向管线最终产物中新增一份给人阅读的 `EoICD与SWHLR不一致性分析报告.docx`：只收录最终判定为「不一致」的条目，按参考报告的「需求 / EoICD / 不一致性分析」结构逐条展开；分析文字需达到参考报告的可读性，并为后续「勾选确认条目后导出」保留结构化快照。
+
+### 完成内容
+
+1. 新增 `v4/reporting/analysis_report_builder.py`：从裁判 case、`consensus_results.json`、`reverse_matches.json` 组装报告条目，只保留 `final_coverage_status=inconsistent`；确定性生成需求、EoICD 事实、差异类型兜底与规则分析文字。
+2. 分析文字由固定 DeepSeek 逐条润色：`run_parallel_ordered` 并发 3，单条失败 / 非法 JSON / 命中评审术语时回退 `inconsistent_attributes[].detail`，不中断整份报告；润色结果写入 `llm_cache.jsonl` 的 `report_narrative` kind（内容寻址，best-effort）。
+3. 新增 `v4/doc_generators/analysis_report_word_generator.py`：A4 纵向、标题 / 说明 / 条目统计 / 逐条明细；EoICD 来源表映射为上传文件名，属性按位偏移→位宽→数据类型→量程→单位等固定顺序输出；全文黑色文字，仅用加粗 / 字号区分层级，条目间加细横线，不设页眉页脚；末尾免责声明与正文用细线分隔并加粗。
+4. Step 6 集成：润色调用在 token 快照之前执行，5 份 Word 共用同一份用量口径；`analysis_report_data.json` 原子落盘且任务完成后保留；报告数据组装 / DOCX 写盘失败不拖垮已有 5 类产物。
+5. 新增第 6 类对外产物：`V4_OUTPUT_FILES.analysis_docx`、`/outputs/analysis-docx`、`/result` 与历史结果的 `analysis_docx` 布尔；前端结果页 / 历史结果页下载入口；结果页 6 份下载卡片固定一行排列，该报告不提供预览。
+6. 前端 Step 6 进度：`case_index` / `case_total` 复用为「报告润色 N/M」，新增 `[report]` 日志解析与「报告润色」条目轨道（矩阵、最近完成、缓存标记）。
+
+### 修改文件
+
+1. `backend/app/v4/models.py`
+2. `backend/app/v4/pipeline.py`
+3. `backend/app/v4/llm_cache.py`
+4. `backend/app/v4/prompts/loader.py`
+5. `backend/app/api/v4/runner.py`
+6. `backend/app/api/v4/schemas.py`
+7. `backend/app/api/v4/jobs.py`
+8. `backend/app/api/v4/outputs.py`
+9. `frontend/src/types.ts`
+10. `frontend/src/components/CorrectnessResultView.tsx`
+11. `frontend/src/components/HistoryList.tsx`
+12. `frontend/src/components/progress/{parseJobProgress,ItemProgress,stageMeta}.ts(x)`
+13. `frontend/src/index.css`（6 份下载卡片一行排列；窄屏 3/2/1 列回落）
+14. 文档：`README.md`、`CHANGELOG.md`、`docs/project/scope.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/architecture/api.md`
+
+### 新增文件
+
+1. `backend/app/v4/reporting/__init__.py`
+2. `backend/app/v4/reporting/analysis_report_builder.py`
+3. `backend/app/v4/doc_generators/analysis_report_word_generator.py`
+4. `backend/app/v4/prompts/report_narrative.md`
+5. `backend/tests/test_analysis_report.py`（本地测试目录已 gitignore，不进入仓库）
+
+### 验证方式与结果
+
+1. `cd backend && python -m pytest tests/test_analysis_report.py -q` → **4 passed**（只收不一致条目、LLM 润色、模型失败回退、评审术语拦截、无不一致条目仍生成报告；**已验证**）。
+2. `cd backend && python -m pytest tests/test_token_docx.py -q` → **3 passed**（现有 4 份 docx 的 token 行未受影响；**已验证**）。
+3. 前端 `cd frontend && npm run build` → **通过**（tsc + vite；**已验证**）。
+4. Mock E2E：`USE_MOCK_LLM=1 LLM_STREAM=0 python -m app.v4.cli reverse-analyze ... --controller-profile fgmc --output-dir output/smoke_analysis_report` → 管线完成，生成 `analysis_report_data.json` 与 `EoICD与SWHLR不一致性分析报告.docx`；该样例 0 条不一致，报告正确输出“未发现判定为不一致的条目”（**已验证**）。
+5. 真实润色小样：复用任务 `3f0041ae` 的 EoICD / 匹配 / 共识数据，对 2 条真实不一致条目调用 DeepSeek → `narrative_source=llm`，输出为“需求与 EoICD 在 Label、总线、方向、信号语义上一致；不一致点在单位……”等逐项分析，文风与参考报告一致（**已验证，产生少量真实 token**）。样例产物位于 `backend/output/sample_narrative*`（未提交）。
+6. 格式复核：重新生成样例 DOCX，检查 footer 为空、全部 run 颜色为 `000000`、条目之间存在分隔线段落、标题/章节/条目字号为 18/16/14/12 且加粗（**已验证**）。
+7. 未运行全量后端回归：本机 Python 缺少 `pymongo` / `beanie`，API 相关用例无法收集；`pipeline` / `runner` 导入已单独验证（**部分验证**）。
+
+### 遗留问题
+
+1. 全量后端 pytest 未跑（环境缺 `beanie`），需在容器 / 完整依赖环境补跑。
+2. `docs/development/development-log.md` 暂无对应 GitHub Issue 编号，待用户补登后回填。
+3. 真实润色小样只覆盖 2 条，尚未在完整真实任务上做全量文风与耗时评估。
+4. 二期「勾选确认条目后导出」未实现，本阶段只保留 `analysis_report_data.json` 供后续使用。
+
+### 下一步建议
+
+1. 在完整依赖环境跑全量后端回归与一次真实 FGMC / AMS 完整任务，评估润色耗时与 token 增量。
+2. 按实际评审流程设计二期确认状态（确认问题 / 排除 / 待定）与按选择导出接口。

@@ -87,7 +87,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 6. 执行反向匹配（含追溯表预筛选）；
 7. 编排多智能体裁判（DeepSeek / MiniMax / Qwen）与降级保护；
 8. 执行 Review Agent 共识复核与星级评分；
-9. 生成 1 份 xlsx + 4 份 docx 报告；
+9. 生成 1 份 xlsx + 5 份 docx 报告（含只列不一致条目的人读版分析报告）；
 10. 提供任务状态查询和结果下载接口，并按任务归属做统一访问校验；
 11. 记录登录与操作审计日志（异步批量写入 MongoDB，fail-open），并向审计管理员提供日志查询、概览与系统运行状态接口。
 
@@ -299,8 +299,10 @@ Step 5 Review Agent 共识
    模块: v4/comparison/{review_agent,re_review}.py + v4/degradation/context.py
     ↓
 Step 6 报告生成
-   1 份 xlsx + 3 份单模型 docx + 1 份共识 docx
+   1 份 xlsx + 3 份单模型 docx + 1 份共识 docx + 1 份人读版不一致性分析 docx
+   人读版只收 inconsistent 条目；每条一次 DeepSeek 润色（并发 3，失败回退规则文字）
    模块: v4/doc_generators/* + v4/comparison/report_generator.py
+         + v4/reporting/analysis_report_builder.py
     ↓
 更新任务状态和输出文件路径
 ```
@@ -420,7 +422,7 @@ backend/output/v4/{job_id}/
 │   ├── pub.xlsx
 │   ├── sub.xlsx
 │   └── traceability/      # 仅 enable_traceability_prefilter=true 时存在
-└── output/                # pipeline 写出的产物（5 份对外 + 7 份内部 JSON）
+└── output/                # pipeline 写出的产物（6 份对外 + 8 份内部 JSON）
 ```
 
 运行时生成的输出文件不应提交到 Git。既有 `backend/output/v3/` 历史产物保留不删除（ADR-002 D7）。
@@ -589,9 +591,13 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
    模块: comparison/{review_agent,re_review}.py
 
 6. 报告生成
-   1 份 xlsx + 3 份单模型 docx + 1 份共识 docx
-   模块: doc_generators/{excel_generator,word_generator,consensus_word_generator}.py
-   + comparison/report_generator.py
+   1 份 xlsx + 3 份单模型 docx + 1 份共识 docx + 1 份人读版不一致性分析 docx
+   人读版只收 final_coverage_status=inconsistent 的条目：确定性模板写需求/EoICD 事实，
+   每条一次 DeepSeek 调用合成不一致性分析（并发 3；单条失败回退属性明细文字），
+   条目数据落盘 analysis_report_data.json（任务完成后保留）
+   模块: doc_generators/{excel_generator,word_generator,consensus_word_generator,
+         analysis_report_word_generator}.py
+   + comparison/report_generator.py + reporting/analysis_report_builder.py
 ```
 
 ### 12.3 V4 输出文档结构
@@ -611,6 +617,8 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
     ├── EoICD与SWHLR单模型差异分析报告_MiniMax.docx    # 对外 (URL: .../consistency/minimax)
     ├── EoICD与SWHLR单模型差异分析报告_Qwen.docx       # 对外 (URL: .../consistency/qwen)
     ├── EoICD与SWHLR多模型差异分析报告.docx         # 对外 (URL: .../consensus-docx)
+    ├── EoICD与SWHLR不一致性分析报告.docx           # 对外 (URL: .../analysis-docx)
+    ├── analysis_report_data.json        # 内部（人读版报告条目快照；任务完成后保留）
     ├── eoicd_requirements.json          # 内部
     ├── hlr_requirements.json            # 内部
     ├── hlr_labels.json                  # 内部（Step 2 输出）
@@ -620,7 +628,7 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
     └── reverse_report.json              # 内部（Step 6 输出）
 ```
 
-5 类对外下载对应 `V4_OUTPUT_FILES` 常量（`backend/app/api/v4/runner.py`），是 SSoT。7 个 JSON 中间产物按 ADR-001 D7 不作为下载 API 暴露；唯一例外是 `reverse_matches.json` 的**只读查看**子路由（`GET /jobs/{job_id}/intermediates/reverse-matches`，浏览器内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节），其余 6 类仍不暴露。
+6 类对外下载对应 `V4_OUTPUT_FILES` 常量（`backend/app/api/v4/runner.py`），是 SSoT。8 个 JSON 中间产物按 ADR-001 D7 不作为下载 API 暴露；唯一例外是 `reverse_matches.json` 的**只读查看**子路由（`GET /jobs/{job_id}/intermediates/reverse-matches`，浏览器内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节），其余 7 类仍不暴露。
 
 ### 12.4 V4 LLM 抽象层
 

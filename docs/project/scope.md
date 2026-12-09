@@ -27,16 +27,19 @@ ICD工具原型 是一套双向覆盖性分析工具：
 3. **EoICD Subscriber PubSub Excel**（与 Publisher 二选一）：`.xlsx`，命名为 `eoicd_subscriber_file`。
 4. **追溯 Excel**（可选，0-N 个）：设备→HLR / 设备→ICD 追溯表，启用预筛选时必填，命名为 `traceability_files`。
 
-工具输出（5 类对外 + 7 类内部 JSON）包括：
+工具输出（6 类对外 + 8 类内部 JSON）包括：
 
 1. `EoICD条目化清单.xlsx` — EoICD 条目结构化清单（HL vs leaf 属性表）。
 2. `EoICD与SWHLR单模型差异分析报告_DeepSeek.docx` — DeepSeek 单模型裁判结论。
 3. `EoICD与SWHLR单模型差异分析报告_MiniMax.docx` — MiniMax 单模型裁判结论（当前 mock fallback）。
 4. `EoICD与SWHLR单模型差异分析报告_Qwen.docx` — Qwen 单模型裁判结论（当前 mock fallback）。
 5. `EoICD与SWHLR多模型差异分析报告.docx` — 3 模型共识 + Review Agent 复核 + 星级 1-3。
-6. 7 个内部 JSON 中间产物（按 ADR-001 D7 **不**作为下载 API 暴露；唯一例外：`reverse_matches.json` 按用户要求开放**只读查看**入口——历史结果页新标签页内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节）：
+6. `EoICD与SWHLR不一致性分析报告.docx` — 人读版逐条分析，仅包含最终判定为「不一致」的条目；每条给出需求、EoICD 定义与差异分析（DeepSeek 润色，失败回退规则文字）。
+7. 8 个内部 JSON 中间产物（按 ADR-001 D7 **不**作为下载 API 暴露；唯一例外：`reverse_matches.json` 按用户要求开放**只读查看**入口——历史结果页新标签页内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节）：
    - `multi_judge_results.json` / `consensus_results.json` / `reverse_matches.json` / `reverse_report.json`
-   - `eoicd_requirements.json` / `hlr_requirements.json` / `hlr_labels.json`
+   - `eoicd_requirements.json` / `hlr_requirements.json` / `hlr_labels.json` / `analysis_report_data.json`
+
+> `analysis_report_data.json` 体积小且任务完成后**保留**，供后续「勾选确认条目后导出」阶段复用；其余可清理中间产物仍按原规则处理。
 
 > **说明**：EoICD PubSub Excel 解析阶段会生成**多层级属性**（HL 高层 / DP 数据点 / RP 接收参数，带 `layer_type` / `side`）；后续 `SignalProfile` 聚类才**只取 leaf 层 DP/RP 条目**（`layer_type ∈ {DP, RP}`，见 `matching/signal_profiler.py`）。
 
@@ -144,7 +147,7 @@ Issue #74 在不破坏 AMS/FGMC/HSCU 既有行为（默认全部关闭）的前�
 
 ## 5. 输出边界
 
-5 类对外下载对应 `V4_OUTPUT_FILES` 常量（`backend/app/api/v4/runner.py`）。当前稳定版本：
+6 类对外下载对应 `V4_OUTPUT_FILES` 常量（`backend/app/api/v4/runner.py`）。当前稳定版本：
 
 ```text
 eoicd_xlsx                  -> EoICD条目化清单.xlsx
@@ -152,6 +155,7 @@ consistency_deepseek_docx   -> EoICD与SWHLR单模型差异分析报告_DeepSeek
 consistency_minimax_docx    -> EoICD与SWHLR单模型差异分析报告_MiniMax.docx
 consistency_qwen_docx       -> EoICD与SWHLR单模型差异分析报告_Qwen.docx
 consensus_docx              -> EoICD与SWHLR多模型差异分析报告.docx
+analysis_docx               -> EoICD与SWHLR不一致性分析报告.docx
 ```
 
 当前版本输出结果用于辅助需求整理和差异分析，不替代人工工程判断；输出结果应尽量保留来源信息，便于人工追溯。

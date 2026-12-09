@@ -37,6 +37,11 @@ from app.v4.degradation.fallback import classify_exception, make_error_judgment
 from app.v4.doc_generators.excel_generator import generate_eoicd_excel
 from app.v4.doc_generators.word_generator import generate_consistency_report
 from app.v4.doc_generators.consensus_word_generator import generate_consensus_report as gen_consensus_word
+from app.v4.doc_generators.analysis_report_word_generator import generate_analysis_report
+from app.v4.reporting.analysis_report_builder import (
+    ANALYSIS_REPORT_DATA_FILENAME,
+    build_analysis_report_data,
+)
 from app.job_manager import Job, JobStatus, raise_if_cancelled, report_progress
 from app.v4.matching.glossary_index import (
     attach_glossary_hits,
@@ -1371,6 +1376,9 @@ def run_reverse_pipeline(
     clock.mark("Step 5.6/6: Re-run consensus")
     raise_if_cancelled()
     job.update(JobStatus.RUNNING, "Step 6/6: Generating report")
+    # 清掉 Step 5.5 留下的 case 计数：Step 6 的 case_total 由报告润色重新定义，
+    # 若本任务没有不一致条目 / 直接走 MOCK 回退，前端不应继续显示 9/9。
+    report_progress(case_index=0, case_total=0, message="Step 6/6: Generating report")
     report = generate_consensus_reverse_report(
         consensus_out,
         match_output=match_result,
@@ -1385,15 +1393,67 @@ def run_reverse_pipeline(
     print(f"  Total: {report.total_cases}")
     print(f"  Summary: {report.summary}")
 
+    # ── 人读版不一致性分析报告（只含 inconsistent 条目）──
+    # 这段会为每条不一致条目发起一次 DeepSeek 润色调用；放在 token 快照之前，
+    # 保证所有 Word 报告共用同一份用量口径。单条失败（模型/解析）只回退该条，
+    # 不让整份报告或整个任务失败；取消（JobCancelled，BaseException）照常上抛。
+    analysis_report_data = None
+    if hlr.suffix.lower() == ".json":
+        system_name = resolved_profile.display_name
+        hlr_file_name = ""
+    else:
+        system_name = hlr.stem
+        hlr_file_name = hlr.name
+    try:
+        analysis_report_data = build_analysis_report_data(
+            cases=cases,
+            consensus_data=consensus_data,
+            match_output=match_result,
+            hlr_file=hlr_file_name,
+            publisher_file=publisher.name if publisher is not None else "",
+            subscriber_file=subscriber.name if subscriber is not None else "",
+            system_name=system_name,
+            cache=cache,
+        )
+        analysis_data_path = output_dir / ANALYSIS_REPORT_DATA_FILENAME
+        _write_text_atomic(
+            analysis_data_path,
+            analysis_report_data.model_dump_json(indent=2, ensure_ascii=False),
+        )
+        print(f"  Analysis report data: {analysis_data_path}")
+    except Exception as exc:  # noqa: BLE001 — 新报告失败不拖垮已有交付物
+        print(
+            f"  [report] analysis report data build failed: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        analysis_report_data = None
+
     # ── Word reports ──
     # 总量与分模型用量在同一把锁内取一次快照：单模型报告写各自模型用量
-    # （同一 provider 的标注/裁判/共识调用都算它的），多模型报告写任务总量。
-    # 迟到 drain future 可能在本行之后继续累加；共用一次快照可保证 4 份文档
-    # 口径一致。未启用统计（CLI）时传 None，报告不写该行。
+    # （同一 provider 的标注/裁判/共识/报告润色调用都算它的），多模型报告写
+    # 任务总量。迟到 drain future 可能在本行之后继续累加；共用一次快照可保证
+    # 5 份文档口径一致。未启用统计（CLI）时传 None，报告不写该行。
     if getattr(job, "token_usage_tracked", False):
         token_snapshot, tokens_by_model = job.token_usage_snapshot()
     else:
         token_snapshot, tokens_by_model = None, {}
+
+    if analysis_report_data is not None:
+        try:
+            print("  → 不一致性分析报告")
+            generate_analysis_report(
+                analysis_report_data,
+                output_dir / "EoICD与SWHLR不一致性分析报告.docx",
+                total_tokens=token_snapshot,
+            )
+        except Exception as exc:  # noqa: BLE001 — 新报告失败不影响其余 5 份产物
+            print(
+                f"  [report] analysis docx generation failed: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+
     model_display = {"deepseek": "DeepSeek", "minimax": "MiniMax", "qwen": "Qwen"}
     for model in ("deepseek", "minimax", "qwen"):
         display = model_display[model]

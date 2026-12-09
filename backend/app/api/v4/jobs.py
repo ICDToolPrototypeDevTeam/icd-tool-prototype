@@ -269,6 +269,7 @@ def _reverse_result(job, base_outputs_dir: Path) -> V4JobResultResponse:
         consistency_minimax_docx=outputs["consistency_minimax_docx"],
         consistency_qwen_docx=outputs["consistency_qwen_docx"],
         consensus_docx=outputs["consensus_docx"],
+        analysis_docx=outputs["analysis_docx"],
     )
 
     return V4JobResultResponse(

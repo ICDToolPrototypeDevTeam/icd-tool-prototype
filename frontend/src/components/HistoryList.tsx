@@ -89,6 +89,12 @@ const REVERSE_DOWNLOADS: DownloadSpec[] = [
     Icon: ClipboardList,
     url: (id) => getDownloadUrlV4(id, 'consensus-docx'),
   },
+  {
+    key: 'analysis_docx',
+    label: '不一致性分析报告',
+    Icon: FileText,
+    url: (id) => getDownloadUrlV4(id, 'analysis-docx'),
+  },
 ]
 
 const FORWARD_DOWNLOADS: DownloadSpec[] = [
