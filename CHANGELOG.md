@@ -11,6 +11,7 @@
 
 ### Changed
 
+- **前端工具显示名称**：由 `ICD工具平台(受控)` 统一改为 `EoICD和软件高层需求一致性智能检查工具(受控)`（顶栏、登录页、入口页与浏览器标题）；镜像标题标签同步更新。
 - **反向管线 Step 6 报告数量**：由 1 份 xlsx + 4 份 docx 变为 1 份 xlsx + 5 份 docx；`V4_OUTPUT_FILES` 新增 `analysis_docx`，`/result` 与历史结果的 `outputs` 新增 `analysis_docx` 布尔。
 
 ### 文档

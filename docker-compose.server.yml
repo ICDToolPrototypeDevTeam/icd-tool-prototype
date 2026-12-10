@@ -83,7 +83,8 @@ services:
       start_period: 20s
 
   backend:
-    image: icd-tool-backend-v4.0
+    # 出包时由 scripts/build-image.sh 替换为 icd-tool-backend:v<版本>-<YYYYMMDD-HHMMSS>
+    image: __ICD_BACKEND_IMAGE__
     # 内网服务器无外网出口：镜像缺失时直接报错，而不是尝试联网拉取
     pull_policy: never
     ports:
@@ -147,7 +148,8 @@ services:
     memswap_limit: ${ICD_MEMSWAP_LIMIT:-10g}
 
   worker:
-    image: icd-tool-backend-v4.0
+    # 与 backend 共用同一镜像 tag（出包时由构建脚本替换）
+    image: __ICD_BACKEND_IMAGE__
     pull_policy: never
     volumes:
       # 与 API 共享输出卷：job.json / job.log / 全部产物

@@ -20,23 +20,57 @@
 #
 # 用法（在仓库根目录执行）：
 #   bash scripts/build-image.sh
-#   VERSION=4.1 bash scripts/build-image.sh           # 换镜像标签（需同步 compose 的 image）
+#   VERSION=4.1.2 bash scripts/build-image.sh         # 临时覆盖 VERSION 文件中的版本号
+#   STAMP=20261209-153012 bash scripts/build-image.sh # 指定出包时间（默认当前时间）
 #   SKIP_FRONTEND=1 bash scripts/build-image.sh       # 前端产物没动过，只重建后端镜像
 #   PLATFORM=linux/amd64 bash scripts/build-image.sh  # 显式指定目标架构
 #   MONGO_IMAGE=mongo:7.0.14 bash scripts/build-image.sh  # 指定随包的 Mongo 镜像
 #   NO_TAR=1 bash scripts/build-image.sh              # 不额外打单文件包（只留目录）
 #
+# 镜像 tag 规则：icd-tool-backend:v<版本>-<YYYYMMDD-HHMMSS>
+# 版本号来源：仓库根 VERSION 文件（出包前更新），也可用 VERSION=... 临时覆盖。
+#
 # 产物（交付目录内含后端镜像、Redis 镜像与 Mongo 镜像三个归档）：
-#   dist/icd-deploy-<日期>/          可直接拷到服务器的交付目录
-#   dist/icd-deploy-<日期>.tar       同一份内容的单文件形式（未压缩，内含镜像已压缩）
+#   dist/icd-deploy-<日期-时间>/          可直接拷到服务器的交付目录
+#   dist/icd-deploy-<日期-时间>.tar       同一份内容的单文件形式（未压缩，内含镜像已压缩）
 # =============================================================================
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-4.0}"
-IMAGE="icd-tool-backend-v${VERSION}"
-STAMP="${STAMP:-$(date +%Y%m%d)}"
+
+# 版本号单一来源：仓库根 VERSION 文件；VERSION=... 可临时覆盖。
+VERSION_FILE="$ROOT/VERSION"
+if [ ! -f "$VERSION_FILE" ]; then
+  printf '\n[错误] 找不到版本文件 %s\n' "$VERSION_FILE" >&2
+  exit 1
+fi
+FILE_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+VERSION="${VERSION:-$FILE_VERSION}"
+VERSION="${VERSION#v}"
+VERSION="${VERSION#V}"
+if [ -z "$VERSION" ]; then
+  printf '\n[错误] VERSION 文件为空；请写入版本号，例如 4.1.1\n' >&2
+  exit 1
+fi
+case "$VERSION" in
+  *[!0-9A-Za-z._-]*)
+    printf '\n[错误] 版本号包含 Docker tag 不允许的字符：%s\n' "$VERSION" >&2
+    exit 1
+    ;;
+esac
+
+# 出包时间精确到秒：同一天多次出包时，镜像 tag 与交付目录都可区分。
+STAMP="${STAMP:-$(date +%Y%m%d-%H%M%S)}"
+IMAGE_REPO="${IMAGE_REPO:-icd-tool-backend}"
+IMAGE_TAG="v${VERSION}-${STAMP}"
+IMAGE="${IMAGE_REPO}:${IMAGE_TAG}"
 BUNDLE="$ROOT/dist/icd-deploy-${STAMP}"
+BUILD_TIME_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+GIT_REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+GIT_DIRTY=""
+if ! git -C "$ROOT" diff --quiet HEAD 2>/dev/null; then
+  GIT_DIRTY="-dirty"
+fi
 ARCHIVE_NAME="icd-tool-backend.tar.gz"
 # 服务器无外网，Redis 镜像需与后端镜像一起离线交付（编排文件 pull_policy: never）
 REDIS_IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
@@ -188,11 +222,17 @@ if [ "$MONGO_ARCH" != "$PLATFORM" ]; then
   die "Mongo 镜像架构（$MONGO_ARCH）与目标平台（$PLATFORM）不一致；请执行 docker pull --platform $PLATFORM $MONGO_IMAGE 后重试"
 fi
 info "构建上下文 backend/：.dockerignore 已排除 output/ 与 .env"
-docker build --platform "$PLATFORM" -t "$IMAGE" "$ROOT/backend"
+docker build --platform "$PLATFORM" \
+  --label "org.opencontainers.image.title=EoICD和软件高层需求一致性智能检查工具(受控)" \
+  --label "org.opencontainers.image.version=$VERSION" \
+  --label "org.opencontainers.image.revision=$GIT_REV$GIT_DIRTY" \
+  --label "org.opencontainers.image.created=$BUILD_TIME_UTC" \
+  --label "com.icd.package=$STAMP" \
+  -t "$IMAGE" "$ROOT/backend"
 
 IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
 IMAGE_ARCH="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")"
-info "镜像 $IMAGE_ID（$IMAGE_ARCH）"
+info "镜像 $IMAGE_ID（$IMAGE_ARCH，tag=$IMAGE_TAG）"
 
 # ---------------------------------------------------------------- 3. 导出归档
 say "[3/7] 导出镜像归档（后端 + Redis + Mongo；大镜像压缩需要一两分钟）"
@@ -225,13 +265,18 @@ info "Mongo 归档大小：$MONGO_ARCHIVE_SIZE"
 
 # ---------------------------------------------------------------- 4. 组装交付包
 say "[4/7] 组装交付包"
-cp "$ROOT/docker-compose.server.yml" "$BUNDLE/"
+# compose 中的镜像占位符替换为本次实际 tag，避免 tag 与编排文件不一致
+sed "s|__ICD_BACKEND_IMAGE__|$IMAGE|g" \
+  "$ROOT/docker-compose.server.yml" > "$BUNDLE/docker-compose.server.yml"
+if grep -q '__ICD_BACKEND_IMAGE__' "$BUNDLE/docker-compose.server.yml"; then
+  die "docker-compose.server.yml 中的 __ICD_BACKEND_IMAGE__ 未被替换"
+fi
 cp "$ROOT/部署说明.md" "$BUNDLE/"
 # 更新说明.md：面向运维的「本版 vs 上一版」部署变化说明；发布前必须人工更新到本版
 cp "$ROOT/更新说明.md" "$BUNDLE/"
 mkdir -p "$BUNDLE/frontend" "$BUNDLE/backend/output"
 cp -r "$ROOT/frontend/dist" "$BUNDLE/frontend/dist"
-# .env.example 随包给出（真 .env 含密钥，另行走单独渠道，绝不放进交付包）
+# .env.example 随包给出；正式 backend/.env 含密钥，由出包人显式放入并按受控渠道传递
 cp "$ROOT/backend/.env.example" "$BUNDLE/backend/.env.example"
 info "三个镜像归档、frontend/dist、backend/.env.example、docker-compose.server.yml、部署说明.md、更新说明.md 已就位"
 
@@ -254,9 +299,9 @@ say "[5/7] 写入 BUILD_INFO 与校验值"
 ARCHIVE_SHA="$(cut -d' ' -f1 < "$BUNDLE/$ARCHIVE_NAME.sha256")"
 REDIS_ARCHIVE_SHA="$(cut -d' ' -f1 < "$BUNDLE/$REDIS_ARCHIVE_NAME.sha256")"
 MONGO_SHA="$(cut -d' ' -f1 < "$BUNDLE/$MONGO_ARCHIVE_NAME.sha256")"
-GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-if ! git -C "$ROOT" diff --quiet HEAD 2>/dev/null; then
-  GIT_SHA="$GIT_SHA+（构建时工作区有未提交改动）"
+GIT_SHA="$GIT_REV"
+if [ "$GIT_DIRTY" = "-dirty" ]; then
+  GIT_SHA="$GIT_REV+（构建时工作区有未提交改动）"
 fi
 cat > "$BUNDLE/BUILD_INFO" <<EOF
 ICD 工具原型 · 服务器交付包
@@ -264,6 +309,8 @@ ICD 工具原型 · 服务器交付包
 源码版本：$GIT_SHA
 前端产物：frontend/dist（由 npm run build 生成）
 镜像标签：$IMAGE
+镜像版本：$VERSION
+镜像 tag：$IMAGE_TAG
 镜像 ID：$IMAGE_ID
 镜像架构：$IMAGE_ARCH
 归档文件：$ARCHIVE_NAME（$ARCHIVE_SIZE）
@@ -278,6 +325,8 @@ Mongo 归档 sha256：$MONGO_SHA
 
 --- 机器可读区（部署核对用：arch= / mongo_arch= 供 uname -m 对照，sha256= 供手工校验），请勿改动以下行 ---
 image=$IMAGE
+image_version=$VERSION
+image_tag=$IMAGE_TAG
 arch=$IMAGE_ARCH
 archive=$ARCHIVE_NAME
 sha256=$ARCHIVE_SHA

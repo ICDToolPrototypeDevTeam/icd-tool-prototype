@@ -2,6 +2,10 @@
 #
 # 执行模式固定为 celery：API 只接请求与入队，反向管线在 worker 容器的子进程里跑。
 # 单元测试仍走 inline（pytest 不启动 Redis，见 app/execution/config.py）。
+#
+# 本地镜像 tag：显式使用 :local（不再使用隐式 :latest）；需要模拟版本 tag 时
+# 用 ICD_IMAGE_TAG=v<版本>-local 覆盖。服务器交付镜像由 scripts/build-image.sh
+# 生成 v<版本>-<出包时间>，具体见交付包内 BUILD_INFO。
 services:
   redis:
     image: redis:7-alpine
@@ -43,7 +47,7 @@ services:
       start_period: 20s
 
   backend:
-    image: icd-tool-backend-v4.0
+    image: icd-tool-backend:${ICD_IMAGE_TAG:-local}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -81,7 +85,7 @@ services:
         condition: service_healthy
 
   worker:
-    image: icd-tool-backend-v4.0
+    image: icd-tool-backend:${ICD_IMAGE_TAG:-local}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -128,7 +132,7 @@ services:
     stop_grace_period: 30s
 
   frontend:
-    image: icd-tool-frontend-v4.0
+    image: icd-tool-frontend:${ICD_IMAGE_TAG:-local}
     build:
       context: ./frontend
       dockerfile: Dockerfile

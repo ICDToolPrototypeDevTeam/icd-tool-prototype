@@ -73,9 +73,11 @@ body {
 }
 
 .header__title {
-  font-size: 24px;
+  /* 工具全名较长：大屏保持 22px，窄屏随视口缩小，避免顶栏拥挤 */
+  font-size: clamp(18px, 1.5vw, 22px);
   font-weight: 600;
   letter-spacing: -0.5px;
+  line-height: 1.25;
 }
 
 .header__subtitle {
@@ -3162,14 +3164,14 @@ body {
   }
 }
 
-/* 管理员有 6 个导航项：中等宽度下提前换行 */
-@media (max-width: 1400px) {
-  .header--wide-nav {
+/* 工具全名较长：中等宽度下导航提前换行，避免与左侧标题、右侧用户区重叠 */
+@media (max-width: 1850px) {
+  .header {
     flex-wrap: wrap;
     row-gap: 14px;
   }
 
-  .header--wide-nav .header__nav {
+  .header__nav {
     position: static;
     transform: none;
     order: 3;

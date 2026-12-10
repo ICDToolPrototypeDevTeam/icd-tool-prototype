@@ -14,7 +14,7 @@ export default function LandingPage() {
   return (
     <div className="landing">
       <div className="landing-hero">
-        <h1 className="landing-hero__title">ICD工具平台(受控)</h1>
+        <h1 className="landing-hero__title">EoICD和软件高层需求一致性智能检查工具(受控)</h1>
         <p className="landing-hero__subtitle">
           面向 EoICD 源文件与软件高层需求的智能化需求生成与差异分析工具
         </p>
