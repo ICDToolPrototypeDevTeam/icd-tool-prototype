@@ -5460,3 +5460,56 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
 
 1. 在完整依赖环境跑全量后端回归与一次真实 FGMC / AMS 完整任务，评估润色耗时与 token 增量。
 2. 按实际评审流程设计二期确认状态（确认问题 / 排除 / 待定）与按选择导出接口。
+
+## 2026-12-10 同机多版本并行部署（Issue 待补）
+
+### 任务目标
+
+支持同一台服务器同时部署两个不同版本：交付包默认带版本标识，不同版本的包在容器、网络、命名卷、账号、队列与登录状态上互不影响；已有实例仍按原单实例方式升级，保留历史结果与账号。
+
+### 完成内容
+
+1. 交付包自动带实例标识：`scripts/build-image.sh` 把版本号转成 Compose 允许的连字符形式（`4.1.1` → `4-1-1`），再拼出包时间得到 `v<版本>-<出包时间>`，替换 `docker-compose.server.yml` 中的 `__ICD_INSTANCE_SUFFIX__`；默认项目名为 `icd-tool-server-<标识>`，不同版本的包默认项目名不同，容器名 / 网络名 / 命名卷名自动隔离。`BUILD_INFO` 记录 `instance_project=`。
+2. 版本号不能直接进项目名：Compose 只允许小写字母、数字、连字符与下划线，点号会被静默删除（`v4.1.1` → `v411`，`4.1.1` 与 `4.11` 撞车），因此出包时统一转成 `v4-1-1`；该规则写入脚本与部署文档。
+3. 已有实例升级：§8.1 第 3 步在用新包覆盖编排文件之前，先用 `docker compose config` 解析当前项目名并写入根 `.env` 的 `COMPOSE_PROJECT_NAME`；升级前后项目名、端口、Cookie、JWT 密钥保持不变，原命名卷与 `backend/output` 继续复用。
+4. 同一个包再跑一套：显式覆盖 `COMPOSE_PROJECT_NAME=<本包 instance_project>-b`；不同版本的包不需要手工设置项目名，只需不同 `ICD_HOST_PORT`。
+5. 多实例隔离要求写入部署文档：每个实例独立目录、独立 `ICD_HOST_PORT` / `AUTH_COOKIE_NAME` / `AUTH_JWT_SECRET`，独立 Mongo / Redis 卷与 `backend/output`、独立账号库；同机不同端口的 Cookie 不隔离，必须改名（Cookie 名保持手工配置）。
+6. 新增 `部署说明.md` §5.8：A/B/C 实例规划、第二实例部署步骤、内存与模型并发分配、按实例升级 / 回滚 / 扩容、禁止事项。§5.4 脚本保留已有实例身份，并提示多实例不能再按整机内存重算。
+7. 新增 `部署说明.md` §5.8.5 可选 Mongo 账号 / 组织迁移：A 上 `mongodump --db icd --archive`，B 首启前用 `mongorestore --archive --drop --nsInclude 'icd.users' --nsInclude 'icd.organizations'` 只恢复账号与组织；密码哈希与 `_id` 保留，JWT 密钥不同需重新登录；审计日志与待审批工单不迁移；首启前恢复可避免 `ICD_ADMIN_*` 再种一个初始管理员。
+8. 备份 / 升级 / 回滚 / 卸载改为按实际项目名定位：卷级备份从 `docker compose config` 解析项目名拼卷名，不再用 `grep mongo_data | head -1`；升级先备份并恢复本实例两个 `.env`；卸载只删本实例卷，不删可能被其他实例共用的 Redis / Mongo 基础镜像。
+9. 验收清单新增第 31–40 行：双项目 / 8 容器 / 4 卷 / 双端口 / 双 Cookie / 任务隔离 / 单实例重启与升级不影响另一实例 / 备份卷不串实例 / 旧实例项目名固定 / 账号组织迁移。
+10. `backend/.env.example`、`docs/architecture/api.md` 补充 Cookie 名与 JWT 密钥的多实例要求。
+
+### 修改文件
+
+1. `docker-compose.server.yml`
+2. `scripts/build-image.sh`
+3. `部署说明.md`
+4. `更新说明.md`
+5. `backend/.env.example`
+6. `docs/architecture/api.md`
+7. `docs/testing/服务器部署验收清单.md`
+8. `CHANGELOG.md`
+9. `docs/development/development-log.md`（本条目）
+
+### 验证方式与结果
+
+1. `bash -n scripts/build-image.sh` → 通过（**已验证**）。
+2. 代入 `VERSION=4.1.1`、`STAMP=20261210-153012` 模拟出包脚本的身份生成 → `INSTANCE_SUFFIX=v4-1-1-20261210-153012`、`instance_project=icd-tool-server-v4-1-1-20261210-153012`（**已验证**）。
+3. 在临时目录按出包脚本替换两个占位符后执行 `docker compose config` → 默认 `name: icd-tool-server-v4-1-1-20261210-153012`、`published: "8182"`（**已验证**）。
+4. 在同一临时目录放置根 `.env`（`COMPOSE_PROJECT_NAME=icd-tool-server`）后再次执行 → `name: icd-tool-server`，确认升级固定项目名的机制生效（**已验证**）。
+5. 未在真实服务器上启动双实例，未验证实际容器名 / 命名卷 / Cookie 共存 / 双实例任务隔离；未实际执行 `mongodump` / `mongorestore`（本机无 Mongo 镜像）。需按 `docs/testing/服务器部署验收清单.md` 第 31–40 行实测（**尚未验证**）。
+
+### 遗留问题
+
+1. `VERSION` 未改，是否作为新版本重新出包待确认。
+2. 未重新执行 `scripts/build-image.sh`；当前交付包仍是修改前的编排文件。
+3. 服务器实机双版本并行验收未执行。
+4. Mongo 账号 / 组织迁移命令未在真实容器上演练，`mongorestore --nsInclude` 的实际行为以服务器实测为准。
+
+### 下一步建议
+
+1. 确认版本号后重新出包，按 §5.8 部署第二实例并执行验收清单第 31–40 行。
+2. 若服务器内存不足以让两套沿用 A 的配额，按 §5.8.3 的等分公式下调 Worker / API 上限，并把两套 `ICD_WORKER_CONCURRENCY` 合计控制在模型服务上限内。
+3. 服务器上按 §5.8.5 演练一次账号 / 组织迁移（B 首启前先备份 B 的空库）。
+4. 后续新增第三套时复用同一套步骤，不再改代码或编排文件。

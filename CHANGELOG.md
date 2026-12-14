@@ -2,6 +2,16 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-10
+
+### Added
+
+- **同一服务器并行部署多个版本**：交付包默认带版本标识——出包脚本把 `__ICD_INSTANCE_SUFFIX__` 替换成 `v<版本>-<出包时间>`（如 `v4-1-1-20261210-153012`）写进服务器编排的默认项目名（`name: ${COMPOSE_PROJECT_NAME:-icd-tool-server-<标识>}`）。不同版本的包默认项目名不同，容器名 / 网络名 / 命名卷名自动隔离，新实例解包即用、无需手工起名；项目名只允许小写字母、数字、连字符与下划线，版本号中的点会被 Compose 静默删除，出包脚本统一转成连字符形式（`4.1.1` → `4-1-1`）。`ICD_HOST_PORT` 仍按实例手工指定（默认 8182）。升级已有实例时必须在替换编排文件前按 §8.1 第 3 步把当前项目名固定进根 `.env`，历史结果与账号留在原卷；同一个包再跑一套时显式覆盖 `COMPOSE_PROJECT_NAME=<本包标识>-b`。每个实例的 `AUTH_COOKIE_NAME` / `AUTH_JWT_SECRET` 必须不同。`部署说明.md` 新增 §5.8（新增第二实例、内存与模型并发分配、按实例升级 / 回滚 / 卸载）与 §5.8.5 可选 Mongo 账号 / 组织迁移（`users` + `organizations`，在第二实例首启前 `mongorestore`，避免重建几十个账号）；备份、升级、卸载命令改为按实际项目名定位卷 — `docker-compose.server.yml`、`scripts/build-image.sh`、`部署说明.md`、`更新说明.md`、`backend/.env.example`。
+
+### 文档
+
+- 同步更新 `docs/testing/服务器部署验收清单.md`（第 31–40 行多实例验收，新增旧实例项目名固定与账号 / 组织迁移）与 `docs/architecture/api.md`（Cookie 名称多实例说明）。
+
 ## [Unreleased] - 2026-12-09
 
 ### Added

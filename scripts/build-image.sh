@@ -28,6 +28,10 @@
 #   NO_TAR=1 bash scripts/build-image.sh              # 不额外打单文件包（只留目录）
 #
 # 镜像 tag 规则：icd-tool-backend:v<版本>-<YYYYMMDD-HHMMSS>
+# 实例项目名规则：icd-tool-server-v<版本去点>-<YYYYMMDD-HHMMSS>
+#   （Compose 项目名只允许小写字母 / 数字 / 连字符 / 下划线；版本号里的点要换成连字符，
+#     否则 4.1.1 会被 Compose 直接删点成 411，与 4.11 冲突。项目名写入 BUILD_INFO 的
+#     instance_project=，部署说明 §5.4 会读取它生成根 .env。）
 # 版本号来源：仓库根 VERSION 文件（出包前更新），也可用 VERSION=... 临时覆盖。
 #
 # 产物（交付目录内含后端镜像、Redis 镜像与 Mongo 镜像三个归档）：
@@ -64,6 +68,11 @@ STAMP="${STAMP:-$(date +%Y%m%d-%H%M%S)}"
 IMAGE_REPO="${IMAGE_REPO:-icd-tool-backend}"
 IMAGE_TAG="v${VERSION}-${STAMP}"
 IMAGE="${IMAGE_REPO}:${IMAGE_TAG}"
+# Compose 项目名/卷名不允许点号：先把版本号转成小写连字符形式（4.1.1 → 4-1-1），
+# 再拼出包时间，保证每次出包的项目名、容器名、卷名都可区分。
+INSTANCE_VERSION="$(printf '%s' "$VERSION" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9]/-/g')"
+INSTANCE_SUFFIX="v${INSTANCE_VERSION}-${STAMP}"
+INSTANCE_PROJECT="icd-tool-server-${INSTANCE_SUFFIX}"
 BUNDLE="$ROOT/dist/icd-deploy-${STAMP}"
 BUILD_TIME_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 GIT_REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -265,11 +274,16 @@ info "Mongo 归档大小：$MONGO_ARCHIVE_SIZE"
 
 # ---------------------------------------------------------------- 4. 组装交付包
 say "[4/7] 组装交付包"
-# compose 中的镜像占位符替换为本次实际 tag，避免 tag 与编排文件不一致
-sed "s|__ICD_BACKEND_IMAGE__|$IMAGE|g" \
+# compose 中的镜像占位符替换为本次实际 tag，实例标识占位符替换为本次版本 + 出包时间，
+# 避免 tag / 项目名与编排文件不一致
+sed -e "s|__ICD_BACKEND_IMAGE__|$IMAGE|g" \
+    -e "s|__ICD_INSTANCE_SUFFIX__|$INSTANCE_SUFFIX|g" \
   "$ROOT/docker-compose.server.yml" > "$BUNDLE/docker-compose.server.yml"
 if grep -q '__ICD_BACKEND_IMAGE__' "$BUNDLE/docker-compose.server.yml"; then
   die "docker-compose.server.yml 中的 __ICD_BACKEND_IMAGE__ 未被替换"
+fi
+if grep -q '__ICD_INSTANCE_SUFFIX__' "$BUNDLE/docker-compose.server.yml"; then
+  die "docker-compose.server.yml 中的 __ICD_INSTANCE_SUFFIX__ 未被替换"
 fi
 cp "$ROOT/部署说明.md" "$BUNDLE/"
 # 更新说明.md：面向运维的「本版 vs 上一版」部署变化说明；发布前必须人工更新到本版
@@ -311,6 +325,7 @@ ICD 工具原型 · 服务器交付包
 镜像标签：$IMAGE
 镜像版本：$VERSION
 镜像 tag：$IMAGE_TAG
+实例项目名：$INSTANCE_PROJECT
 镜像 ID：$IMAGE_ID
 镜像架构：$IMAGE_ARCH
 归档文件：$ARCHIVE_NAME（$ARCHIVE_SIZE）
@@ -327,6 +342,7 @@ Mongo 归档 sha256：$MONGO_SHA
 image=$IMAGE
 image_version=$VERSION
 image_tag=$IMAGE_TAG
+instance_project=$INSTANCE_PROJECT
 arch=$IMAGE_ARCH
 archive=$ARCHIVE_NAME
 sha256=$ARCHIVE_SHA
@@ -370,7 +386,10 @@ cat <<EOF
      docker load -i redis-7-alpine.tar.gz
      docker load -i mongo-image.tar.gz
   4) 首次部署前确认 backend/.env 里的模型地址、密钥与认证配置
-     （AUTH_JWT_SECRET、ICD_ADMIN_USERNAME、ICD_ADMIN_PASSWORD）已填好。
+     （AUTH_JWT_SECRET、ICD_ADMIN_USERNAME、ICD_ADMIN_PASSWORD）已填好；
+  5) 全新部署无需设置 COMPOSE_PROJECT_NAME，编排文件默认使用本包实例项目名
+     （BUILD_INFO 的 instance_project=）；升级已有实例必须先按 部署说明.md
+     §8.1 第 3 步固定原项目名，再覆盖包内容。
 
 详细说明见交付包内的 部署说明.md。
 EOF

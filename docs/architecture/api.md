@@ -1210,7 +1210,7 @@ Cookie 参数：
 
 | 参数 | 值 |
 | --- | --- |
-| 名称 | `AUTH_COOKIE_NAME`，默认 `icd_auth` |
+| 名称 | `AUTH_COOKIE_NAME`，默认 `icd_auth`；同一服务器多实例部署时每个实例必须不同（如 `icd_auth_b`），因为 Cookie 不按端口隔离 |
 | `HttpOnly` | 是 |
 | `SameSite` | `Lax` |
 | `Path` | `/` |
