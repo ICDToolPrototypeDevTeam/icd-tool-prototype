@@ -1,6 +1,17 @@
 # 服务器单端口交付形态：一个后端容器提供 API 与前端页面，另加 Redis + Worker
 # （任务执行层）与 Mongo（账号库）。
-# 对外只有一个端口 8182（后端同时提供 API 与前端页面）；Mongo 不映射宿主端口。
+# 默认对外端口 8182（后端同时提供 API 与前端页面）；Mongo 不映射宿主端口。
+#
+# 多实例（同一服务器并行部署多个版本）：
+#   出包时 scripts/build-image.sh 会把下面的 __ICD_INSTANCE_SUFFIX__ 替换成
+#   “v<版本>-<出包时间>”（如 v4-1-1-20261210-153012）。因此每个交付包默认
+#   就是一个独立实例，容器名 / 网络名 / 命名卷名互不相同；新实例解包即用。
+#     COMPOSE_PROJECT_NAME  覆盖项目名（决定容器名、网络名、卷名）；同包再跑一套时用
+#     ICD_HOST_PORT         宿主机端口（每实例必须不同；默认 8182）
+#   升级已有实例时，必须先在根 .env 固定原项目名（部署说明.md §8.1 第 3 步），
+#   否则新包的版本标识会新建一套空容器与空卷。
+#   另需在 backend/.env 为每个实例设置不同的 AUTH_COOKIE_NAME 与 AUTH_JWT_SECRET。
+#   完整步骤见 部署说明.md §5.8。
 #
 # 与本地开发用的 docker-compose.yml 的区别：
 #   - 无 build 段：镜像在外部构建后 docker load 进来，服务器无需联网构建；
@@ -22,14 +33,18 @@
 #   backend/output/       分析输出落盘目录
 #   Redis 镜像            redis:7-alpine（服务器无外网，需随后端镜像一起离线载入）
 #   Mongo 镜像            mongo:7.0.14（账号库，同样随包离线载入）
-#   根目录 .env           容器内存上限与镜像标签（ICD_MEM_LIMIT / ICD_MEMSWAP_LIMIT /
-#                         ICD_WORKER_MEM_LIMIT / ICD_WORKER_MEMSWAP_LIMIT /
-#                         ICD_REDIS_MEM_LIMIT / MONGO_MEM_LIMIT / MONGO_IMAGE）
+#   根目录 .env           实例身份覆盖（可省略）、容器内存上限与镜像标签
+#                         （COMPOSE_PROJECT_NAME / ICD_HOST_PORT / ICD_MEM_LIMIT /
+#                         ICD_MEMSWAP_LIMIT / ICD_WORKER_MEM_LIMIT /
+#                         ICD_WORKER_MEMSWAP_LIMIT / ICD_REDIS_MEM_LIMIT /
+#                         MONGO_MEM_LIMIT / MONGO_IMAGE）
 #
 # 部署步骤与验收方式见 部署说明.md。
 #
-# 独立项目名：避免与本地开发的 docker-compose.yml（项目名默认取目录名）互相覆盖容器。
-name: icd-tool-server
+# 项目名 = 实例身份。默认值由出包脚本注入版本与出包时间（见文件头）；
+# 仓库原件保留占位符，不能直接拿去部署。
+# 升级已有实例时在根 .env 固定原项目名；同包再跑一套时覆盖 COMPOSE_PROJECT_NAME。
+name: ${COMPOSE_PROJECT_NAME:-icd-tool-server-__ICD_INSTANCE_SUFFIX__}
 
 services:
   redis:
@@ -83,12 +98,14 @@ services:
       start_period: 20s
 
   backend:
-    image: icd-tool-backend-v4.0
+    # 出包时由 scripts/build-image.sh 替换为 icd-tool-backend:v<版本>-<YYYYMMDD-HHMMSS>
+    image: __ICD_BACKEND_IMAGE__
     # 内网服务器无外网出口：镜像缺失时直接报错，而不是尝试联网拉取
     pull_policy: never
     ports:
-      # 宿主机 8182 → 容器内 8000（容器内 uvicorn 仍监听 8000）
-      - '8182:8000'
+      # 宿主机端口 → 容器内 8000（容器内 uvicorn 仍监听 8000）。
+      # 默认 8182 兼容已有单实例部署；第二实例在部署目录根 .env 设置 ICD_HOST_PORT。
+      - '${ICD_HOST_PORT:-8182}:8000'
     volumes:
       # 前端产物只读挂载，后端按 ICD_STATIC_DIR 同源托管
       - ./frontend/dist:/app/static:ro
@@ -147,7 +164,8 @@ services:
     memswap_limit: ${ICD_MEMSWAP_LIMIT:-10g}
 
   worker:
-    image: icd-tool-backend-v4.0
+    # 与 backend 共用同一镜像 tag（出包时由构建脚本替换）
+    image: __ICD_BACKEND_IMAGE__
     pull_policy: never
     volumes:
       # 与 API 共享输出卷：job.json / job.log / 全部产物
