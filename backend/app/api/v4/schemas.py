@@ -156,7 +156,7 @@ class V4JobOutputs(BaseModel):
     consistency_minimax_docx: bool
     consistency_qwen_docx: bool
     consensus_docx: bool
-    analysis_docx: bool = False
+    analysis_xlsx: bool = False
 
 
 class V4JobResultSummary(BaseModel):
@@ -252,7 +252,7 @@ class V4HistoryOutputs(BaseModel):
     consistency_minimax_docx: bool = False
     consistency_qwen_docx: bool = False
     consensus_docx: bool = False
-    analysis_docx: bool = False
+    analysis_xlsx: bool = False
     forward_xlsx: bool = False
     forward_docx: bool = False
 

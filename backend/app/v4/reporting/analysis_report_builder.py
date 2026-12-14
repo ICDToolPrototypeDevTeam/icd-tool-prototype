@@ -11,8 +11,8 @@ that entry falls back to the factual attribute details.
 
 The assembled ``AnalysisReportData`` is persisted as
 ``analysis_report_data.json`` so a later "confirmed export" phase can build a
-filtered DOCX without re-reading ``eoicd_requirements.json`` (deleted after a
-successful reverse task).
+filtered workbook without re-reading ``eoicd_requirements.json`` (deleted after
+a successful reverse task).
 """
 
 from __future__ import annotations

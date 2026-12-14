@@ -1,2 +1,2 @@
 # -*- coding: utf-8 -*-
-"""Document generators (Word, etc.)."""
+"""Document generators (Word / Excel, etc.)."""

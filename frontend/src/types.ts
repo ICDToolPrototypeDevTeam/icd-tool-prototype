@@ -30,7 +30,7 @@ export type V4DownloadKind =
   | 'consistency/minimax'
   | 'consistency/qwen'
   | 'consensus-docx'
-  | 'analysis-docx'
+  | 'analysis-xlsx'
 
 export type V4JobStatus =
   | 'pending'
@@ -132,7 +132,7 @@ export interface V4JobResultResponse {
     consistency_minimax_docx: boolean
     consistency_qwen_docx: boolean
     consensus_docx: boolean
-    analysis_docx: boolean
+    analysis_xlsx: boolean
   }
   mock_models: string[]
   errors: string[]
@@ -189,7 +189,7 @@ export interface V4HistoryOutputs {
   consistency_minimax_docx: boolean
   consistency_qwen_docx: boolean
   consensus_docx: boolean
-  analysis_docx: boolean
+  analysis_xlsx: boolean
   forward_xlsx: boolean
   forward_docx: boolean
 }

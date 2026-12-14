@@ -5460,3 +5460,56 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
 
 1. 在完整依赖环境跑全量后端回归与一次真实 FGMC / AMS 完整任务，评估润色耗时与 token 增量。
 2. 按实际评审流程设计二期确认状态（确认问题 / 排除 / 待定）与按选择导出接口。
+
+## 2026-12-14 不一致性分析报告改为 Excel 对照表（Issue 待补）
+
+### 任务目标
+
+按用户反馈重做人读版不一致性分析报告：输出改为 Excel；固定六列（需求编号 / 对应需求原文 / ICD信息 / 差异类型 / 不一致点 / 分析）；不一致位置标红加粗；目标是只看这一份表即可定位不一致点并人工对照复查。
+
+### 完成内容
+
+1. 新增 `v4/doc_generators/analysis_report_excel_generator.py`，替换原 `analysis_report_word_generator.py`。工作表固定六列，每条不一致需求一行；顶部为系统名 / 条数 / 来源 / 比对基准 / 日期 / MOCK 与规则生成提示，底部为位编号约定、Token 用量与免责声明。
+2. 不一致点使用 openpyxl 富文本（`CellRichText` + `InlineFont`）标红加粗：需求原文按属性类型定位值片段（位段、单位、周期、Label、数据格式、状态编码、信号名、引号短语）；ICD信息按不一致属性名整行标红，并在信号名/语义错配时标红相关块标识；不一致点列标红需求侧值、EoICD 侧属性值与关键对照值，分析列标红关键值。
+3. 「不一致说明」拆为「差异类型 / 不一致点 / 分析」三列：差异类型单独成列；不一致点列用「需求侧「…」 ↔ EoICD 侧「…」」快速对照并附逐项「依据」，无结构化 ICD 值时显示「见依据」；分析列保留 DeepSeek 润色文字。
+4. 可读性布局：ICD 信息按「关键属性」分组、多个 EoICD 块加「【EoICD 块 N】」编号并以空行分隔；后续块只列判定不一致的属性，单条最多展示 2 个相关块；不一致点列的每个条目、依据之间，以及分析列的段落之间留空行；表格下方新增通用的「ICD信息路径说明」，解释“来源表 → 总线类型 → 字/报文 → 方向 → 信号名 → 参数”的读法，以及“分组号/信号名”参数标识中斜杠不是文件夹；冻结标题与表头、自动筛选、隔行浅色底、按内容估算行高、A3 横向打印并重复表头、隐藏网格线；空结果时输出「本次分析未发现判定为不一致的条目」。
+5. 修复 Excel 首次打开触发修复：`openpyxl` 对纯空白富文本 run 不写 `xml:space="preserve"`，原实现用独立 `TextBlock("\n")` 表示换行，`sheet1.xml` 出现 `<t>\n</t>` 纯空白节点。改为把换行追加到上一个文本 run，重新生成后无纯空白 `<t>`，XML 良构。
+6. API 契约同步：`V4_OUTPUT_FILES` 的 `analysis_docx` → `analysis_xlsx`，下载段 `/outputs/analysis-docx` → `/outputs/analysis-xlsx`（`MEDIA_XLSX`），`/result` 与历史结果 `outputs` 字段 `analysis_docx` → `analysis_xlsx`；前端结果页 / 历史结果页下载入口改为 Excel 卡片。
+7. 旧任务磁盘上的 `EoICD与SWHLR不一致性分析报告.docx` 保留不删，但新下载入口只识别 `.xlsx`；旧任务在历史结果页显示「暂未生成」。
+
+### 修改文件
+
+1. `backend/app/v4/doc_generators/analysis_report_excel_generator.py`（新增）
+2. `backend/app/v4/doc_generators/analysis_report_word_generator.py`（删除）
+3. `backend/app/v4/pipeline.py`
+4. `backend/app/v4/reporting/analysis_report_builder.py`
+5. `backend/app/api/v4/runner.py`
+6. `backend/app/api/v4/schemas.py`
+7. `backend/app/api/v4/jobs.py`
+8. `backend/app/api/v4/outputs.py`
+9. `backend/tests/test_analysis_report.py`
+10. `frontend/src/types.ts`
+11. `frontend/src/components/CorrectnessResultView.tsx`
+12. `frontend/src/components/HistoryList.tsx`
+13. 文档：`README.md`、`CHANGELOG.md`、`docs/project/scope.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/architecture/api.md`、`docs/development/debug-log.md`
+
+### 验证方式与结果
+
+1. `cd backend && python -m pytest tests/test_analysis_report.py -q` → **6 passed**（六列结构、红色富文本、空行分隔、无纯空白富文本 run、LLM 润色、失败回退、无不一致条目；**已验证**）。
+2. `cd backend && python -m pytest tests/test_token_docx.py tests/test_analysis_report.py -q` → **9 passed**（现有 4 份 docx 的 token 行未受影响；**已验证**）。
+3. `cd frontend && npm run build` → **通过**（tsc + vite；**已验证**）。
+4. 用真实任务 `cdaba33b-6dc6-44d3-8a38-8b8678d8eb8a` 的 `analysis_report_data.json` 生成样例工作簿：8 条不一致需求、6 列、单位/周期/位段/编码/信号名均按预期标红；ICD 信息按块编号/关键属性分组，不一致点按条目/依据留空行，分析列独立；抽查第 1/2/3/4/5/6/7/8 行富文本 run 与行高正常（**已验证**）。
+5. 解包生成的 `sheet1.xml`：`whitespace-only t: 0`，`sheet1.xml` / `styles.xml` 均通过 `ElementTree` 解析（**已验证**）。
+6. `python -c "import app.v4.pipeline; import app.v4.doc_generators.analysis_report_excel_generator"` → 通过（**已验证**）。
+7. API 层 `jobs.py` / `outputs.py` 导入仍受本机缺少 `beanie` 阻塞，未在本地启动 API 做下载接口实测；`compileall` 通过（**部分验证**）。
+
+### 遗留问题
+
+1. 全量后端 pytest 与 API 下载接口未在完整依赖环境验证，需在容器 / 完整依赖环境补跑。
+2. 旧任务的历史 docx 不再有下载入口；如需兼容，可另开 Issue 增加 legacy 下载路由或在历史页按文件类型回退。
+3. `docs/development/development-log.md` 暂缺对应 GitHub Issue 编号，待补登后回填。
+
+### 下一步建议
+
+1. 在完整依赖环境跑全量回归，并上传真实不一致样例走一遍 `/outputs/analysis-xlsx` 下载。
+2. 按用户实际查阅习惯评估是否需要在二期「勾选确认条目后导出」中沿用本表六列结构。

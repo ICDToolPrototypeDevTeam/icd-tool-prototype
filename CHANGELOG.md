@@ -2,6 +2,20 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-14
+
+### Changed
+
+- **人读版不一致性分析报告改为 Excel 对照表**：产物由 `EoICD与SWHLR不一致性分析报告.docx` 改为 `EoICD与SWHLR不一致性分析报告.xlsx`，固定六列——需求编号 / 对应需求原文 / ICD信息 / 差异类型 / 不一致点 / 分析；每条需求一行，不一致位置以红色加粗富文本标出（需求侧值、EoICD 侧属性值、不一致点列的关键对照值），不一致点列附「需求侧 ↔ EoICD 侧」快速对照与逐项判定依据，分析列保留 DeepSeek 润色文字，便于只看这一份表即可人工复查。ICD 信息按「关键属性」分组、多块编号并以空行分隔；不一致点列的每个条目、依据之间，以及分析列的段落之间留空行。顶部保留系统名、条数、来源、比对基准、日期与 MOCK / 规则生成提示；底部保留位编号约定与免责声明，并新增通用的「ICD信息路径说明」，解释“来源表 → 总线类型 → 字/报文 → 方向 → 信号名 → 参数”的读法，以及“分组号/信号名”参数标识中斜杠不是文件夹。API 下载段由 `analysis-docx` 改为 `analysis-xlsx`，`/result` 与历史结果 `outputs` 字段由 `analysis_docx` 改为 `analysis_xlsx`；生成器由 `analysis_report_word_generator.py` 改为 `analysis_report_excel_generator.py`。旧任务磁盘上的 docx 文件仍保留，但不再出现在新的下载入口 — `v4/doc_generators/analysis_report_excel_generator.py`、`v4/pipeline.py`、`api/v4/{runner,schemas,jobs,outputs}.py`、`frontend/src/{types.ts,components/CorrectnessResultView.tsx,components/HistoryList.tsx}`。
+
+### Fixed
+
+- **不一致性分析 Excel 首次打开触发 Excel 修复**：`openpyxl` 对纯空白富文本 run 不写 `xml:space="preserve"`，生成器用独立 `TextBlock("\n")` 表示换行，导致 `sheet1.xml` 出现 `<t>\n</t>` 纯空白节点，Excel 提示「已修复的记录：/xl/worksheets/sheet1.xml 部分的 字符串属性」。现将换行追加到上一个文本 run，避免生成纯空白节点；重新生成的样例已无纯空白 `<t>`，XML 良构 — `v4/doc_generators/analysis_report_excel_generator.py`。
+
+### 文档
+
+- 同步更新 `README.md`、`docs/project/scope.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/architecture/api.md`、`docs/development/development-log.md`。
+
 ## [Unreleased] - 2026-12-09
 
 ### Added

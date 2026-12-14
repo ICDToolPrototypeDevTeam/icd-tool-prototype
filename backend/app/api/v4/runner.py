@@ -56,7 +56,7 @@ V4_OUTPUT_FILES = {
     "consistency_minimax_docx": "EoICD与SWHLR单模型差异分析报告_MiniMax.docx",
     "consistency_qwen_docx": "EoICD与SWHLR单模型差异分析报告_Qwen.docx",
     "consensus_docx": "EoICD与SWHLR多模型差异分析报告.docx",
-    "analysis_docx": "EoICD与SWHLR不一致性分析报告.docx",
+    "analysis_xlsx": "EoICD与SWHLR不一致性分析报告.xlsx",
 }
 
 # V4 内部使用的 JSON 中间产物；D7 不作为下载 API 暴露
@@ -774,7 +774,7 @@ def run_v4_pipeline_thread(
             "consistency_minimax_docx": (output_dir / V4_OUTPUT_FILES["consistency_minimax_docx"]).exists(),
             "consistency_qwen_docx": (output_dir / V4_OUTPUT_FILES["consistency_qwen_docx"]).exists(),
             "consensus_docx": (output_dir / V4_OUTPUT_FILES["consensus_docx"]).exists(),
-            "analysis_docx": (output_dir / V4_OUTPUT_FILES["analysis_docx"]).exists(),
+            "analysis_xlsx": (output_dir / V4_OUTPUT_FILES["analysis_xlsx"]).exists(),
             "mock_models": [],
             "degradation": {},
             "errors": [f"{type(e).__name__}: {e}"],

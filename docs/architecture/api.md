@@ -53,7 +53,7 @@ API 设计应遵守以下原则：
 | `/api/v4/jobs/{job_id}/result`                 | `GET`  | 查询任务处理结果摘要（按 `task_type` 分发正确性/完整性两种 schema） |
 | `/api/v4/jobs/{job_id}/outputs/eoicd-xlsx`     | `GET`  | 下载 EoICD 条目化清单（xlsx）      |
 | `/api/v4/jobs/{job_id}/outputs/consensus-docx` | `GET`  | 下载多模型共识差异分析报告（docx）            |
-| `/api/v4/jobs/{job_id}/outputs/analysis-docx` | `GET`  | 下载人读版不一致性分析报告（docx，仅含不一致条目） |
+| `/api/v4/jobs/{job_id}/outputs/analysis-xlsx` | `GET`  | 下载人读版不一致性分析报告（xlsx，仅含不一致条目；六列含差异类型 / 不一致点 / 分析 + 不一致点红色加粗） |
 | `/api/v4/jobs/{job_id}/outputs/consistency/{model}` | `GET`  | 下载单模型差异分析报告（docx）           |
 | `/api/v4/jobs/{job_id}/outputs/forward-xlsx`   | `GET`  | 下载正向完整性分析明细表（xlsx）            |
 | `/api/v4/jobs/{job_id}/outputs/forward-docx`   | `GET`  | 下载正向完整性分析报告（docx）            |
@@ -287,7 +287,7 @@ GET /api/v4/jobs/{job_id}/result
     "consistency_minimax_docx": true,
     "consistency_qwen_docx": true,
     "consensus_docx": true,
-    "analysis_docx": true
+    "analysis_xlsx": true
   },
   "mock_models": ["minimax", "qwen"],
   "degradation": {
@@ -332,7 +332,7 @@ GET /api/v4/jobs/{job_id}/result
 ```text
 GET /api/v4/jobs/{job_id}/outputs/eoicd-xlsx
 GET /api/v4/jobs/{job_id}/outputs/consensus-docx
-GET /api/v4/jobs/{job_id}/outputs/analysis-docx
+GET /api/v4/jobs/{job_id}/outputs/analysis-xlsx
 GET /api/v4/jobs/{job_id}/outputs/consistency/{model}
 ```
 
@@ -344,7 +344,7 @@ GET /api/v4/jobs/{job_id}/outputs/consistency/{model}
 | --- | --- |
 | `eoicd-xlsx` | `EoICD条目化清单.xlsx` |
 | `consensus-docx` | `EoICD与SWHLR多模型差异分析报告.docx` |
-| `analysis-docx` | `EoICD与SWHLR不一致性分析报告.docx` |
+| `analysis-xlsx` | `EoICD与SWHLR不一致性分析报告.xlsx` |
 | `consistency/deepseek` | `EoICD与SWHLR单模型差异分析报告_DeepSeek.docx` |
 | `consistency/minimax` | `EoICD与SWHLR单模型差异分析报告_MiniMax.docx` |
 | `consistency/qwen` | `EoICD与SWHLR单模型差异分析报告_Qwen.docx` |
@@ -739,7 +739,7 @@ GET /api/v4/history
       "consistency_minimax_docx": false,
       "consistency_qwen_docx": false,
       "consensus_docx": true,
-      "analysis_docx": true,
+      "analysis_xlsx": true,
       "forward_xlsx": false,
       "forward_docx": false
     },

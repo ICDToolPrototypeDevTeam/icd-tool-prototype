@@ -87,7 +87,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 6. 执行反向匹配（含追溯表预筛选）；
 7. 编排多智能体裁判（DeepSeek / MiniMax / Qwen）与降级保护；
 8. 执行 Review Agent 共识复核与星级评分；
-9. 生成 1 份 xlsx + 5 份 docx 报告（含只列不一致条目的人读版分析报告）；
+9. 生成 2 份 xlsx + 4 份 docx 报告（含只列不一致条目、红色加粗标注不一致点的人读版分析报告）；
 10. 提供任务状态查询和结果下载接口，并按任务归属做统一访问校验；
 11. 记录登录与操作审计日志（异步批量写入 MongoDB，fail-open），并向审计管理员提供日志查询、概览与系统运行状态接口。
 
@@ -299,8 +299,9 @@ Step 5 Review Agent 共识
    模块: v4/comparison/{review_agent,re_review}.py + v4/degradation/context.py
     ↓
 Step 6 报告生成
-   1 份 xlsx + 3 份单模型 docx + 1 份共识 docx + 1 份人读版不一致性分析 docx
-   人读版只收 inconsistent 条目；每条一次 DeepSeek 润色（并发 3，失败回退规则文字）
+   2 份 xlsx（条目化清单 + 人读版不一致性分析）+ 3 份单模型 docx + 1 份共识 docx
+   人读版只收 inconsistent 条目，固定六列（需求编号 / 原文 / ICD信息 / 差异类型 / 不一致点 / 分析），
+   不一致点红色加粗；每条一次 DeepSeek 润色（并发 3，失败回退规则文字）
    模块: v4/doc_generators/* + v4/comparison/report_generator.py
          + v4/reporting/analysis_report_builder.py
     ↓
@@ -591,12 +592,13 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
    模块: comparison/{review_agent,re_review}.py
 
 6. 报告生成
-   1 份 xlsx + 3 份单模型 docx + 1 份共识 docx + 1 份人读版不一致性分析 docx
-   人读版只收 final_coverage_status=inconsistent 的条目：确定性模板写需求/EoICD 事实，
-   每条一次 DeepSeek 调用合成不一致性分析（并发 3；单条失败回退属性明细文字），
-   条目数据落盘 analysis_report_data.json（任务完成后保留）
-   模块: doc_generators/{excel_generator,word_generator,consensus_word_generator,
-         analysis_report_word_generator}.py
+   2 份 xlsx（条目化清单 + 人读版不一致性分析）+ 3 份单模型 docx + 1 份共识 docx
+   人读版只收 final_coverage_status=inconsistent 的条目：固定六列（需求编号 / 原文 /
+   ICD信息 / 差异类型 / 不一致点 / 分析），不一致位置用红色加粗富文本标出；每条一次 DeepSeek 调用
+   合成不一致性分析（并发 3；单条失败回退属性明细文字），条目数据落盘
+   analysis_report_data.json（任务完成后保留）
+   模块: doc_generators/{excel_generator,analysis_report_excel_generator,
+         word_generator,consensus_word_generator}.py
    + comparison/report_generator.py + reporting/analysis_report_builder.py
 ```
 
@@ -617,7 +619,7 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
     ├── EoICD与SWHLR单模型差异分析报告_MiniMax.docx    # 对外 (URL: .../consistency/minimax)
     ├── EoICD与SWHLR单模型差异分析报告_Qwen.docx       # 对外 (URL: .../consistency/qwen)
     ├── EoICD与SWHLR多模型差异分析报告.docx         # 对外 (URL: .../consensus-docx)
-    ├── EoICD与SWHLR不一致性分析报告.docx           # 对外 (URL: .../analysis-docx)
+    ├── EoICD与SWHLR不一致性分析报告.xlsx           # 对外 (URL: .../analysis-xlsx)
     ├── analysis_report_data.json        # 内部（人读版报告条目快照；任务完成后保留）
     ├── eoicd_requirements.json          # 内部
     ├── hlr_requirements.json            # 内部

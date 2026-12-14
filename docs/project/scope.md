@@ -34,7 +34,7 @@ ICD工具原型 是一套双向覆盖性分析工具：
 3. `EoICD与SWHLR单模型差异分析报告_MiniMax.docx` — MiniMax 单模型裁判结论（当前 mock fallback）。
 4. `EoICD与SWHLR单模型差异分析报告_Qwen.docx` — Qwen 单模型裁判结论（当前 mock fallback）。
 5. `EoICD与SWHLR多模型差异分析报告.docx` — 3 模型共识 + Review Agent 复核 + 星级 1-3。
-6. `EoICD与SWHLR不一致性分析报告.docx` — 人读版逐条分析，仅包含最终判定为「不一致」的条目；每条给出需求、EoICD 定义与差异分析（DeepSeek 润色，失败回退规则文字）。
+6. `EoICD与SWHLR不一致性分析报告.xlsx` — 人读版逐条分析，仅包含最终判定为「不一致」的条目；固定六列——需求编号 / 对应需求原文 / ICD信息 / 差异类型 / 不一致点 / 分析，ICD 信息按 EoICD 块与关键属性分组，不一致点按条目 / 依据分段留空行，底部附通用的「ICD信息路径说明」，不一致点用红色加粗标出（DeepSeek 润色，失败回退规则文字）。
 7. 8 个内部 JSON 中间产物（按 ADR-001 D7 **不**作为下载 API 暴露；唯一例外：`reverse_matches.json` 按用户要求开放**只读查看**入口——历史结果页新标签页内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节）：
    - `multi_judge_results.json` / `consensus_results.json` / `reverse_matches.json` / `reverse_report.json`
    - `eoicd_requirements.json` / `hlr_requirements.json` / `hlr_labels.json` / `analysis_report_data.json`
@@ -155,7 +155,7 @@ consistency_deepseek_docx   -> EoICD与SWHLR单模型差异分析报告_DeepSeek
 consistency_minimax_docx    -> EoICD与SWHLR单模型差异分析报告_MiniMax.docx
 consistency_qwen_docx       -> EoICD与SWHLR单模型差异分析报告_Qwen.docx
 consensus_docx              -> EoICD与SWHLR多模型差异分析报告.docx
-analysis_docx               -> EoICD与SWHLR不一致性分析报告.docx
+analysis_xlsx               -> EoICD与SWHLR不一致性分析报告.xlsx
 ```
 
 当前版本输出结果用于辅助需求整理和差异分析，不替代人工工程判断；输出结果应尽量保留来源信息，便于人工追溯。

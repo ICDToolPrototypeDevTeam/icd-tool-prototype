@@ -3864,3 +3864,70 @@ env LLM_STREAM_READ_TIMEOUT='60'
 1. `DegradationConfig.stream_read_timeout` 仍无消费点（配置对象中的冗余字段），后续可评估删除或接入。
 2. 内网网关实测仍未执行；本次仅证明配置值已到达 HTTP 边界。
 3. 改动未提交。
+
+### BUG-20261214-001：不一致性分析 Excel 打开时报「字符串属性」并触发修复
+
+#### 状态
+
+fixed
+
+#### 发现日期
+
+2026-12-14
+
+#### 关联 Issue / PR
+
+- Issue 待补
+
+#### 问题现象
+
+用 Excel 打开 `EoICD与SWHLR不一致性分析报告_20261214_0942.xlsx` 时提示：
+
+```text
+已修复的记录: /xl/worksheets/sheet1.xml 部分的 字符串属性
+```
+
+Excel 修复后文件内容仍可打开。
+
+#### 复现方式
+
+1. 用改造后的 Excel 生成器生成任一带不一致条目的报告；
+2. 用 Excel 打开生成的 `.xlsx`；
+3. 出现上述修复提示。
+
+#### 影响范围
+
+人读版不一致性分析 Excel 产物；首次打开触发 Excel 修复，影响交付观感，但不阻断查看。
+
+#### 原因分析
+
+`openpyxl` 的富文本序列化对纯空白 `TextBlock` 不会写 `xml:space="preserve"`。生成器此前用独立的 `TextBlock("\n")` 表示换行，`sheet1.xml` 中出现 `<t>\n</t>` 这类纯空白节点；Excel 将其视为需要修复的字符串属性。
+
+#### 修复方案
+
+1. `_RichBuilder.newline()` 不再新建纯空白 run，而是把换行追加到上一个文本 run，避免生成 `<t>\n</t>`。
+2. 顺带调整版式：ICD 信息增加「关键属性」标题、块间空行与多块编号；原「不一致说明」拆为「差异类型 / 不一致点 / 分析」三列，不一致点列的每个条目、依据之间，以及分析列的段落之间增加空行。
+
+#### 修改文件
+
+1. `backend/app/v4/doc_generators/analysis_report_excel_generator.py`
+2. `backend/tests/test_analysis_report.py`
+
+#### 验证方式
+
+1. 重新生成样例并解包 `sheet1.xml`，断言不存在纯空白 `<t>` 节点；
+2. 检查含换行的 run 是否需要 `xml:space`（内部换行无需该属性）；
+3. 用 `xml.etree.ElementTree` 解析 `sheet1.xml` / `styles.xml` 验证 XML 良构；
+4. 运行 `python -m pytest tests/test_analysis_report.py -q`。
+
+#### 验证结果
+
+1. 检查用户实际报错文件 `EoICD与SWHLR不一致性分析报告_20261214_0942.xlsx`：`sheet1.xml` 中存在 **190** 个纯空白 `<t>\n</t>` 节点，确认原因。
+2. 修复后样例 `whitespace-only t: 0`；`sheet1.xml` / `styles.xml` 均良构（**已验证**）。
+2. `tests/test_analysis_report.py` → **6 passed**（含新增的「XML 无纯空白 `<t>`」回归断言；**已验证**）。
+3. 尚未在 Excel 客户端重新打开复验；按已知原因判断修复有效，但仍需用户实测确认。
+
+#### 遗留问题
+
+1. 需要用户在 Excel 中重新打开新生成文件确认不再触发修复。
+2. 旧文件（修复前生成）仍会触发修复，需重新生成/重新下载。
