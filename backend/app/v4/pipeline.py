@@ -35,8 +35,10 @@ from app.v4.degradation.concurrency import (
 )
 from app.v4.degradation.fallback import classify_exception, make_error_judgment
 from app.v4.doc_generators.excel_generator import generate_eoicd_excel
-from app.v4.doc_generators.word_generator import generate_consistency_report
-from app.v4.doc_generators.consensus_word_generator import generate_consensus_report as gen_consensus_word
+from app.v4.doc_generators.diff_report_excel_generator import (
+    generate_consistency_report,
+    generate_consensus_report as gen_consensus_report,
+)
 from app.v4.doc_generators.analysis_report_excel_generator import generate_analysis_report
 from app.v4.reporting.analysis_report_builder import (
     ANALYSIS_REPORT_DATA_FILENAME,
@@ -1444,7 +1446,7 @@ def run_reverse_pipeline(
             print("  → 不一致性分析报告")
             generate_analysis_report(
                 analysis_report_data,
-                output_dir / "EoICD与SWHLR不一致性分析报告.xlsx",
+                output_dir / "EoICD与SWHLR不一致问题清单.xlsx",
                 total_tokens=token_snapshot,
             )
         except Exception as exc:  # noqa: BLE001 — 新报告失败不影响其余 5 份产物
@@ -1460,19 +1462,30 @@ def run_reverse_pipeline(
         print(f"  → {display} 单模型报告")
         generate_consistency_report(
             report_path,
-            output_dir / f"EoICD与SWHLR单模型差异分析报告_{display}.docx",
+            output_dir / f"EoICD与SWHLR单模型差异分析报告_{display}.xlsx",
             model=model,
             total_tokens=(
                 tokens_by_model.get(model, 0) if token_snapshot is not None else None
             ),
+            cases=cases,
+            consensus_path=consensus_path,
+            system_name=system_name,
+            hlr_file=hlr_file_name,
+            publisher_file=publisher.name if publisher is not None else "",
+            subscriber_file=subscriber.name if subscriber is not None else "",
         )
 
     print("  → 多模型报告")
-    gen_consensus_word(
+    gen_consensus_report(
         consensus_path,
         output_dir / "reverse_matches.json",
-        output_dir / "EoICD与SWHLR多模型差异分析报告.docx",
+        output_dir / "EoICD与SWHLR多模型差异分析报告.xlsx",
         total_tokens=token_snapshot,
+        cases=cases,
+        system_name=system_name,
+        hlr_file=hlr_file_name,
+        publisher_file=publisher.name if publisher is not None else "",
+        subscriber_file=subscriber.name if subscriber is not None else "",
     )
 
     print()

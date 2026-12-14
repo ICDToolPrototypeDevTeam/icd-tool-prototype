@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import {
   CircleCheck, CircleX, CircleHelp, CircleDashed, Table2, FileText, FileSpreadsheet,
-  ClipboardList, Hourglass, TriangleAlert, type LucideIcon,
+  Hourglass, TriangleAlert, type LucideIcon,
 } from 'lucide-react'
 import { getDownloadUrlV4, getPreviewHtmlV4 } from '../api'
 import type { V4JobResultResponse, V4DownloadKind } from '../types'
@@ -18,26 +18,26 @@ interface Props {
 
 // 图标用 lucide-react 内联 SVG：服务器镜像里只有 9 种西文字体，emoji 会渲染成方框
 const DOWNLOADS: { kind: V4DownloadKind; label: string; desc: string; Icon: LucideIcon }[] = [
-  { kind: 'eoicd-xlsx', label: 'EoICD 条目化清单 (XLSX)', desc: '条目化需求清单', Icon: FileSpreadsheet },
-  { kind: 'consistency/deepseek', label: '差异对比报告(DeepSeek)', desc: 'DeepSeek 模型分析', Icon: FileText },
-  { kind: 'consistency/minimax', label: '差异对比报告(MiniMax)', desc: 'MiniMax 模型分析', Icon: FileText },
-  { kind: 'consistency/qwen', label: '差异对比报告(Qwen)', desc: 'Qwen 模型分析', Icon: FileText },
-  { kind: 'consensus-docx', label: '多模型差异分析报告', desc: '三模型分析', Icon: ClipboardList },
-  { kind: 'analysis-xlsx', label: '不一致性分析报告 (XLSX)', desc: '需求原文 / EoICD 信息 / 差异类型 / 不一致点 / 分析', Icon: FileSpreadsheet },
+  { kind: 'eoicd-xlsx', label: 'EoICD 条目化清单', desc: '条目化需求清单', Icon: FileSpreadsheet },
+  { kind: 'consistency/deepseek', label: '差异对比报告(DeepSeek)', desc: 'DeepSeek 模型分析', Icon: FileSpreadsheet },
+  { kind: 'consistency/minimax', label: '差异对比报告(MiniMax)', desc: 'MiniMax 模型分析', Icon: FileSpreadsheet },
+  { kind: 'consistency/qwen', label: '差异对比报告(Qwen)', desc: 'Qwen 模型分析', Icon: FileSpreadsheet },
+  { kind: 'consensus-xlsx', label: '多模型差异分析报告', desc: '三模型分析', Icon: FileSpreadsheet },
+  { kind: 'analysis-xlsx', label: '不一致问题清单', desc: '需求原文 / EoICD 信息 / 差异类型 / 不一致点 / 分析', Icon: FileSpreadsheet },
 ]
 
 const PREVIEWS: { kind: V4DownloadKind; title: string; desc: string; Icon: LucideIcon }[] = [
   { kind: 'eoicd-xlsx', title: 'EoICD 条目化清单', desc: '条目化需求 Excel 清单', Icon: FileSpreadsheet },
-  { kind: 'consensus-docx', title: '多模型差异分析报告', desc: '三模型差异分析报告', Icon: ClipboardList },
+  { kind: 'consensus-xlsx', title: '多模型差异分析报告', desc: '三模型差异分析 Excel', Icon: FileSpreadsheet },
 ]
 
 function outputAvailable(data: V4JobResultResponse, kind: V4DownloadKind): boolean {
   switch (kind) {
     case 'eoicd-xlsx': return data.outputs.eoicd_xlsx
-    case 'consistency/deepseek': return data.outputs.consistency_deepseek_docx
-    case 'consistency/minimax': return data.outputs.consistency_minimax_docx
-    case 'consistency/qwen': return data.outputs.consistency_qwen_docx
-    case 'consensus-docx': return data.outputs.consensus_docx
+    case 'consistency/deepseek': return data.outputs.consistency_deepseek_xlsx
+    case 'consistency/minimax': return data.outputs.consistency_minimax_xlsx
+    case 'consistency/qwen': return data.outputs.consistency_qwen_xlsx
+    case 'consensus-xlsx': return data.outputs.consensus_xlsx
     case 'analysis-xlsx': return data.outputs.analysis_xlsx
     default: return false
   }

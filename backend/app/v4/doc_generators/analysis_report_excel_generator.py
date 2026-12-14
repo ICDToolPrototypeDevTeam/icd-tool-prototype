@@ -125,6 +125,19 @@ _BLOCK_ATTRS_BY_KEY = {
 
 _CODE_KEYS = {"onestate", "zerostate", "codedset", "sdiexpected", "ssm"}
 _BIT_KEYS = {"bitoffset", "parametersize"}
+_KNOWN_ATTRIBUTE_KEYS = (
+    _CODE_KEYS
+    | _BIT_KEYS
+    | {
+        "units",
+        "lsbres",
+        "dataformattype",
+        "transmissionintervalminimum",
+        "label",
+        "signalname",
+        "direction",
+    }
+)
 
 # 报告正文中的通用词不作为红色强调，避免满屏红字。
 _GENERIC_QUOTE_STOP = {
@@ -144,6 +157,8 @@ _GENERIC_QUOTE_STOP = {
 _BIT_REF_RE = re.compile(
     r"第\s*\d+(?:\s*(?:到|至|~|～|-|—|－)\s*\d+)?\s*位"
     r"|第\s*\d+\s*[、,，和及]\s*\d+\s*位"
+    r"|(?i:bit\s*\d+(?:\s*(?:~|～|-|到|至)\s*\d+)?)"
+    r"|(?i:offset\s*=\s*\d+)"
 )
 _TIME_RE = re.compile(
     r"\d+(?:\.\d+)?\s*(?:ms|毫秒|s|秒|min|分钟|hz|赫兹)", re.IGNORECASE
@@ -634,6 +649,19 @@ def _attribute_terms(
     if key == "signalname":
         identifiers = [value for value in _identifiers(hlr) if value in detail]
         terms.extend(identifiers or _identifiers(hlr))
+    if key not in _KNOWN_ATTRIBUTE_KEYS:
+        # Unknown/new attribute names (e.g. BitOrder): fall back to the bit
+        # ranges, time values and units cited by the detail and present in HLR.
+        terms.extend(_select_bit_refs(hlr, detail))
+        lowered = hlr.lower()
+        terms.extend(
+            match.group(0)
+            for match in _TIME_RE.finditer(detail)
+            if match.group(0).lower() in lowered
+        )
+        terms.extend(
+            value for value in _units_in(detail) if value.lower() in lowered
+        )
 
     terms.extend(_quoted_phrases_in(detail, hlr))
     terms.extend(value for value in _identifiers(hlr) if value in detail)
@@ -740,6 +768,7 @@ def _ordered_attributes(block: AnalysisReportBlock) -> list[tuple[str, str]]:
 
 def _blocks_for_display(
     entry: AnalysisReportEntry,
+    fallback_limit: int = 1,
 ) -> tuple[list[AnalysisReportBlock], int]:
     detail_text = _detail_text(entry)
     mentioned = [
@@ -749,11 +778,12 @@ def _blocks_for_display(
         or (block.signal_family and block.signal_family in detail_text)
     ]
     if not mentioned:
-        # 宽匹配下可能命中几十个块；判定依据没有点名任何块时，只给一个
+        # 宽匹配下可能命中几十个块；判定依据没有点名任何块时，只给少量
         # 代表块，避免 ICD 信息列被无关块撑满。
         if not entry.blocks:
             return [], 0
-        return entry.blocks[:1], len(entry.blocks) - 1
+        limit = max(1, fallback_limit)
+        return entry.blocks[:limit], len(entry.blocks) - limit
     mentioned_keys = {block.block_key for block in mentioned}
     ordered = mentioned + [
         block for block in entry.blocks if block.block_key not in mentioned_keys
@@ -830,9 +860,15 @@ def _sub_signal_text(block: AnalysisReportBlock) -> str:
     return "子信号：" + "；".join(rows) + suffix
 
 
-def _icd_cell(entry: AnalysisReportEntry, data: AnalysisReportData) -> CellRichText | str:
+def _icd_cell(
+    entry: AnalysisReportEntry,
+    data: AnalysisReportData,
+    *,
+    fallback_limit: int = 1,
+    compact_later_blocks: bool = True,
+) -> CellRichText | str:
     builder = _RichBuilder()
-    blocks, omitted = _blocks_for_display(entry)
+    blocks, omitted = _blocks_for_display(entry, fallback_limit)
     if not blocks:
         builder.add("现有匹配结果未包含可复述的 EoICD 定义。", color=_GRAY)
         return builder.value()
@@ -856,7 +892,7 @@ def _icd_cell(entry: AnalysisReportEntry, data: AnalysisReportData) -> CellRichT
         attributes = _ordered_attributes(block)
         # 不一致属性置顶：行高有限时也能先看到要红色标出的那几行。
         attributes.sort(key=lambda item: 0 if item[0] in highlight_attrs else 1)
-        if index > 0:
+        if index > 0 and compact_later_blocks:
             # 后续块只列判定不一致的属性，避免多个块的完整属性表把行撑爆。
             attributes = [
                 (name, value)
@@ -1041,7 +1077,7 @@ def generate_analysis_report(
     """Write the six-column inconsistency workbook."""
     wb = Workbook()
     ws = wb.active
-    ws.title = "不一致分析"
+    ws.title = "不一致问题清单"
     ws.sheet_view.showGridLines = False
     ws.sheet_view.zoomScale = 90
 
@@ -1049,7 +1085,7 @@ def generate_analysis_report(
         ws.column_dimensions[chr(ord("A") + index - 1)].width = width
 
     system_name = (data.system_name or "软件高层需求").strip()
-    title = f"{system_name} 软件高层需求与 EoICD 不一致分析"
+    title = f"{system_name} 软件高层需求与 EoICD 不一致问题清单"
     ws.merge_cells("A1:F1")
     title_cell = ws.cell(row=1, column=1, value=title)
     title_cell.font = _TITLE_FONT

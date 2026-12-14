@@ -18,7 +18,7 @@ interface Props {
 
 // 图标用 lucide-react 内联 SVG：服务器镜像里只有 9 种西文字体，emoji 会渲染成方框
 const DOWNLOADS: { kind: V4ForwardDownloadKind; label: string; desc: string; Icon: LucideIcon }[] = [
-  { kind: 'forward-xlsx', label: '正向完整性分析明细 (XLSX)', desc: '覆盖结果明细', Icon: FileSpreadsheet },
+  { kind: 'forward-xlsx', label: '正向完整性分析明细', desc: '覆盖结果明细', Icon: FileSpreadsheet },
   { kind: 'forward-docx', label: '正向完整性分析报告 (DOCX)', desc: '完整性分析报告', Icon: ClipboardList },
 ]
 

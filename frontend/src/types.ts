@@ -29,7 +29,7 @@ export type V4DownloadKind =
   | 'consistency/deepseek'
   | 'consistency/minimax'
   | 'consistency/qwen'
-  | 'consensus-docx'
+  | 'consensus-xlsx'
   | 'analysis-xlsx'
 
 export type V4JobStatus =
@@ -128,10 +128,10 @@ export interface V4JobResultResponse {
   }
   outputs: {
     eoicd_xlsx: boolean
-    consistency_deepseek_docx: boolean
-    consistency_minimax_docx: boolean
-    consistency_qwen_docx: boolean
-    consensus_docx: boolean
+    consistency_deepseek_xlsx: boolean
+    consistency_minimax_xlsx: boolean
+    consistency_qwen_xlsx: boolean
+    consensus_xlsx: boolean
     analysis_xlsx: boolean
   }
   mock_models: string[]
@@ -185,10 +185,10 @@ export interface V4ForwardJobResultResponse {
 /** 历史结果里各类产物的存在性（后端 V4HistoryOutputs）。 */
 export interface V4HistoryOutputs {
   eoicd_xlsx: boolean
-  consistency_deepseek_docx: boolean
-  consistency_minimax_docx: boolean
-  consistency_qwen_docx: boolean
-  consensus_docx: boolean
+  consistency_deepseek_xlsx: boolean
+  consistency_minimax_xlsx: boolean
+  consistency_qwen_xlsx: boolean
+  consensus_xlsx: boolean
   analysis_xlsx: boolean
   forward_xlsx: boolean
   forward_docx: boolean

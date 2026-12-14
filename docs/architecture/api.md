@@ -52,9 +52,9 @@ API 设计应遵守以下原则：
 | `/api/v4/jobs/{job_id}/cancel`                 | `POST` | 终止运行中 / 排队中的任务（`running` / `pending` → 200，其余状态 → 409；排队中（尚未绑定管线线程）的任务**立即**落 `canceled`、不等出队，运行中的任务在检查点停止；不删除任何文件，任务最终以 `canceled` 结束） |
 | `/api/v4/jobs/{job_id}/result`                 | `GET`  | 查询任务处理结果摘要（按 `task_type` 分发正确性/完整性两种 schema） |
 | `/api/v4/jobs/{job_id}/outputs/eoicd-xlsx`     | `GET`  | 下载 EoICD 条目化清单（xlsx）      |
-| `/api/v4/jobs/{job_id}/outputs/consensus-docx` | `GET`  | 下载多模型共识差异分析报告（docx）            |
-| `/api/v4/jobs/{job_id}/outputs/analysis-xlsx` | `GET`  | 下载人读版不一致性分析报告（xlsx，仅含不一致条目；六列含差异类型 / 不一致点 / 分析 + 不一致点红色加粗） |
-| `/api/v4/jobs/{job_id}/outputs/consistency/{model}` | `GET`  | 下载单模型差异分析报告（docx）           |
+| `/api/v4/jobs/{job_id}/outputs/consensus-xlsx` | `GET`  | 下载多模型共识差异分析报告（xlsx，6 个 Sheet）            |
+| `/api/v4/jobs/{job_id}/outputs/analysis-xlsx` | `GET`  | 下载人读版不一致问题清单（xlsx，仅含不一致条目；六列含差异类型 / 不一致点 / 分析 + 不一致点红色加粗） |
+| `/api/v4/jobs/{job_id}/outputs/consistency/{model}` | `GET`  | 下载单模型差异分析报告（xlsx，6 个 Sheet）           |
 | `/api/v4/jobs/{job_id}/outputs/forward-xlsx`   | `GET`  | 下载正向完整性分析明细表（xlsx）            |
 | `/api/v4/jobs/{job_id}/outputs/forward-docx`   | `GET`  | 下载正向完整性分析报告（docx）            |
 | `/api/v4/history`                              | `GET`  | 查询服务器上保留的历史结果（磁盘口径，含内存中没有的已完成任务） |
@@ -206,7 +206,7 @@ GET /api/v4/jobs/{job_id}
 
 `mock_models` 按 ADR-001 D5 规则取值：`multi_judge_results.json.providers ∩ {"minimax", "qwen"}`；该交集**总是**执行，故该字段只会出现 `minimax` / `qwen`（`deepseek` 不会出现）。`USE_MOCK_LLM=1` 时三个模型的判定都由 Mock 产生，但该字段的取值规则不变。
 
-`case_index` / `case_total` 为**已完成 / 全部 case 数**（Step 4 多智能体裁判、Step 5.5 低星复查上报）；`REVERSE_CASE_CONCURRENCY > 1` 时按完成数递增（可能跳跃），不表示“当前正在处理第几个 case”。Step 6 生成人读版不一致性分析报告时，这两个字段临时表示**已完成 / 全部不一致条目润色数**（并发 3），前端在 `report` 阶段按「报告润色」展示。
+`case_index` / `case_total` 为**已完成 / 全部 case 数**（Step 4 多智能体裁判、Step 5.5 低星复查上报）；`REVERSE_CASE_CONCURRENCY > 1` 时按完成数递增（可能跳跃），不表示“当前正在处理第几个 case”。Step 6 生成人读版不一致问题清单时，这两个字段临时表示**已完成 / 全部不一致条目润色数**（并发 3），前端在 `report` 阶段按「报告润色」展示。
 
 `resumed` 表示本次运行是否为中断后的恢复运行（`resume` 启动后置 `true`，首跑为 `false`）。`reuse` 仅在恢复运行时非空，以**模型调用次数**为单位反映本次运行的两个去向：`reused` = 直接复用中断前已完成结果、未发起请求的调用次数；`rerun` = 本次接续发起的调用次数（含中断前未执行到的步骤，以及中断时正在执行或已失败、缓存中没有可用结果的调用）。计数按**反向管线的 Step 2（HLR 标注）/4/5/5.5/5.6** 逐条模型调用累计、不去重（同一结果在后续步骤再次命中会再计一次），因此与 `llm_cache.jsonl` 的行数不是同一口径；也与需求条数不同 —— 每个需求对应「每个模型一次判定 + 一次共识」等多次调用。其中 HLR 标注整批完成、命中 `hlr_labels.json` 直接加载时，加载的 N 条按 `reused` 计入。**正向管线不产生 `reuse` 计数**（恒为 `{"reused": 0, "rerun": 0}`）：新正向多 judge 一致性管线的续跑复用发生在任务目录内的正向工作区（代码树副本与各 judge 工作区中间结果原样复用，见第 13.2 节），不逐条经过父进程记账。
 
@@ -283,10 +283,10 @@ GET /api/v4/jobs/{job_id}/result
   },
   "outputs": {
     "eoicd_xlsx": true,
-    "consistency_deepseek_docx": true,
-    "consistency_minimax_docx": true,
-    "consistency_qwen_docx": true,
-    "consensus_docx": true,
+    "consistency_deepseek_xlsx": true,
+    "consistency_minimax_xlsx": true,
+    "consistency_qwen_xlsx": true,
+    "consensus_xlsx": true,
     "analysis_xlsx": true
   },
   "mock_models": ["minimax", "qwen"],
@@ -331,7 +331,7 @@ GET /api/v4/jobs/{job_id}/result
 
 ```text
 GET /api/v4/jobs/{job_id}/outputs/eoicd-xlsx
-GET /api/v4/jobs/{job_id}/outputs/consensus-docx
+GET /api/v4/jobs/{job_id}/outputs/consensus-xlsx
 GET /api/v4/jobs/{job_id}/outputs/analysis-xlsx
 GET /api/v4/jobs/{job_id}/outputs/consistency/{model}
 ```
@@ -343,13 +343,13 @@ GET /api/v4/jobs/{job_id}/outputs/consistency/{model}
 | URL 段 | 物理文件名 |
 | --- | --- |
 | `eoicd-xlsx` | `EoICD条目化清单.xlsx` |
-| `consensus-docx` | `EoICD与SWHLR多模型差异分析报告.docx` |
-| `analysis-xlsx` | `EoICD与SWHLR不一致性分析报告.xlsx` |
-| `consistency/deepseek` | `EoICD与SWHLR单模型差异分析报告_DeepSeek.docx` |
-| `consistency/minimax` | `EoICD与SWHLR单模型差异分析报告_MiniMax.docx` |
-| `consistency/qwen` | `EoICD与SWHLR单模型差异分析报告_Qwen.docx` |
+| `consensus-xlsx` | `EoICD与SWHLR多模型差异分析报告.xlsx` |
+| `analysis-xlsx` | `EoICD与SWHLR不一致问题清单.xlsx` |
+| `consistency/deepseek` | `EoICD与SWHLR单模型差异分析报告_DeepSeek.xlsx` |
+| `consistency/minimax` | `EoICD与SWHLR单模型差异分析报告_MiniMax.xlsx` |
+| `consistency/qwen` | `EoICD与SWHLR单模型差异分析报告_Qwen.xlsx` |
 
-下载保存名在上述物理文件名基础上追加产物生成时刻后缀 `_YYYYMMDD_HHMM`（东八区，取自产物文件落盘时刻，非下载时刻——重复下载文件名稳定不变）。例：`EoICD与SWHLR单模型差异分析报告_DeepSeek_20261009_1715.docx`。磁盘产物文件名不变。
+下载保存名在上述物理文件名基础上追加产物生成时刻后缀 `_YYYYMMDD_HHMM`（东八区，取自产物文件落盘时刻，非下载时刻——重复下载文件名稳定不变）。例：`EoICD与SWHLR单模型差异分析报告_DeepSeek_20261009_1715.xlsx`。磁盘产物文件名不变。
 
 Content-Type：
 - `.xlsx` → `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`
@@ -403,7 +403,7 @@ V4 `input/traceability/` 子目录用于 `enable_traceability_prefilter=true` �
 - `consensus_results.json`
 - `reverse_matches.json` —— **唯一例外**：按用户要求，以「新开子路由」方式开放了**只读查看**（`GET /api/v4/jobs/{job_id}/intermediates/reverse-matches`，浏览器内联渲染、非下载，见 14.4）
 - `reverse_report.json`
-- `analysis_report_data.json`（人读版不一致性分析报告的结构化数据；任务完成后**保留**）
+- `analysis_report_data.json`（人读版不一致问题清单的结构化数据；任务完成后**保留**）
 - `eoicd_requirements.json`
 - `hlr_requirements.json`
 - `hlr_labels.json`
@@ -735,10 +735,10 @@ GET /api/v4/history
     "input_files": ["HLR.docx", "Publisher.xlsx"],
     "outputs": {
       "eoicd_xlsx": true,
-      "consistency_deepseek_docx": false,
-      "consistency_minimax_docx": false,
-      "consistency_qwen_docx": false,
-      "consensus_docx": true,
+      "consistency_deepseek_xlsx": false,
+      "consistency_minimax_xlsx": false,
+      "consistency_qwen_xlsx": false,
+      "consensus_xlsx": true,
       "analysis_xlsx": true,
       "forward_xlsx": false,
       "forward_docx": false

@@ -152,10 +152,10 @@ class V4JobOutputs(BaseModel):
     """V4 输出文件存在性布尔（反向 6 类对外）。"""
 
     eoicd_xlsx: bool
-    consistency_deepseek_docx: bool
-    consistency_minimax_docx: bool
-    consistency_qwen_docx: bool
-    consensus_docx: bool
+    consistency_deepseek_xlsx: bool
+    consistency_minimax_xlsx: bool
+    consistency_qwen_xlsx: bool
+    consensus_xlsx: bool
     analysis_xlsx: bool = False
 
 
@@ -248,10 +248,10 @@ class V4HistoryOutputs(BaseModel):
     """历史结果里各类产物的存在性（反向 6 类 + 正向 2 类，与下载接口一一对应）。"""
 
     eoicd_xlsx: bool = False
-    consistency_deepseek_docx: bool = False
-    consistency_minimax_docx: bool = False
-    consistency_qwen_docx: bool = False
-    consensus_docx: bool = False
+    consistency_deepseek_xlsx: bool = False
+    consistency_minimax_xlsx: bool = False
+    consistency_qwen_xlsx: bool = False
+    consensus_xlsx: bool = False
     analysis_xlsx: bool = False
     forward_xlsx: bool = False
     forward_docx: bool = False

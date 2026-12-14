@@ -87,7 +87,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 6. 执行反向匹配（含追溯表预筛选）；
 7. 编排多智能体裁判（DeepSeek / MiniMax / Qwen）与降级保护；
 8. 执行 Review Agent 共识复核与星级评分；
-9. 生成 2 份 xlsx + 4 份 docx 报告（含只列不一致条目、红色加粗标注不一致点的人读版分析报告）；
+9. 生成 6 份 xlsx 报告（含 3 份单模型 + 1 份多模型差异分析、以及只列不一致条目的人读版分析报告）；
 10. 提供任务状态查询和结果下载接口，并按任务归属做统一访问校验；
 11. 记录登录与操作审计日志（异步批量写入 MongoDB，fail-open），并向审计管理员提供日志查询、概览与系统运行状态接口。
 
@@ -122,7 +122,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `v4/matching/` | HLR 标注、条目过滤、信号画像、Block 聚合、HLR 分类、反向匹配、追溯预筛选；`glossary_index.py` 为每条 case 选取命中的文档术语（只供裁判/复查 prompt，不参与匹配评分）；`internal_channel.py` 为 AMS 内部通道需求前置判断（命中按无匹配 + 内部接口标注，不进入 Block 评分与裁判）；`internal_bus.py` 为全控制器共享的内部串行总线前置判断（RS422/RS232/RS485/SCI/UART/串口等，命中同样按无匹配 + 内部接口标注，可用 `matcher.enable_internal_bus_detection=false` 关闭） |
 | `v4/comparison/` | 多模型裁判、Review Agent 共识、一星复查、报告生成 |
 | `v4/degradation/` | Provider 健康跟踪（NETWORK / TIMEOUT / 软错误分类计数、半开恢复、指数退避）、Case 预算（`budget.py` 的 per-case wait / hard deadline）、熔断、星级降级；`concurrency.py` 仅保留降级专用的进程级 executor / 信号量与 `_submit_with_gate` 背压闸门 |
-| `v4/doc_generators/` | xlsx + 单模型 docx + 共识 docx 生成（反向） |
+| `v4/doc_generators/` | xlsx 报告生成（反向：条目化 / 单模型 / 多模型 / 不一致分析） |
 | `v4/llm/`       | LLM 抽象层：`factory.py`（env 驱动 + mock fallback）、`deadline.py`（Deadline 协议与 StaticDeadline）、`streaming.py`（OpenAI 兼容传输：非流式 / SSE、usage 记录、单一重试入口 `chat_with_retry`）、deepseek/minimax/qwen client、`mock_llm.py` |
 | `v4/prompts/`   | Prompt Markdown 文本资产（reverse_judge / consensus / re_review） |
 | `v4/traceability/` | 追溯表预筛选（独立零耦合模块） |
@@ -299,8 +299,11 @@ Step 5 Review Agent 共识
    模块: v4/comparison/{review_agent,re_review}.py + v4/degradation/context.py
     ↓
 Step 6 报告生成
-   2 份 xlsx（条目化清单 + 人读版不一致性分析）+ 3 份单模型 docx + 1 份共识 docx
-   人读版只收 inconsistent 条目，固定六列（需求编号 / 原文 / ICD信息 / 差异类型 / 不一致点 / 分析），
+   6 份 xlsx：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 1 份不一致问题清单
+   三份单模型与一份多模型报告统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 /
+   已覆盖 / 无匹配），明细含需求原文与详细 ICD 信息；分析摘要保持不变，不一致点与
+   待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红
+   不一致问题清单只收 inconsistent 条目，固定六列（需求编号 / 原文 / ICD信息 / 差异类型 / 不一致点 / 分析），
    不一致点红色加粗；每条一次 DeepSeek 润色（并发 3，失败回退规则文字）
    模块: v4/doc_generators/* + v4/comparison/report_generator.py
          + v4/reporting/analysis_report_builder.py
@@ -532,7 +535,7 @@ backend/app/
     │       └── config.yaml
     ├── matching/           # 反向匹配、信号画像、HLR 分类、entry filter、case 术语索引
     ├── comparison/         # multi_judge + review_agent + 报告生成
-    ├── doc_generators/     # xlsx + 3 类 docx 生成
+    ├── doc_generators/     # xlsx 报告生成（反向）
     ├── prompts/            # reverse_judge / consensus / re_review .md
     ├── llm/                # factory / deepseek_client / minimax_client / qwen_client / mock_llm
     ├── traceability/       # 追溯表预筛选（独立零耦合模块）
@@ -592,13 +595,16 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
    模块: comparison/{review_agent,re_review}.py
 
 6. 报告生成
-   2 份 xlsx（条目化清单 + 人读版不一致性分析）+ 3 份单模型 docx + 1 份共识 docx
-   人读版只收 final_coverage_status=inconsistent 的条目：固定六列（需求编号 / 原文 /
+   6 份 xlsx：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 1 份不一致问题清单
+   三份单模型与一份多模型报告统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 /
+   已覆盖 / 无匹配），明细含需求原文与详细 ICD 信息；分析摘要保持不变，不一致点与
+   待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红
+   不一致问题清单只收 final_coverage_status=inconsistent 的条目：固定六列（需求编号 / 原文 /
    ICD信息 / 差异类型 / 不一致点 / 分析），不一致位置用红色加粗富文本标出；每条一次 DeepSeek 调用
    合成不一致性分析（并发 3；单条失败回退属性明细文字），条目数据落盘
    analysis_report_data.json（任务完成后保留）
-   模块: doc_generators/{excel_generator,analysis_report_excel_generator,
-         word_generator,consensus_word_generator}.py
+   模块: doc_generators/{excel_generator,diff_report_excel_common,
+         diff_report_excel_generator,analysis_report_excel_generator}.py
    + comparison/report_generator.py + reporting/analysis_report_builder.py
 ```
 
@@ -615,11 +621,11 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
 │       └── <file2>.xlsx
 └── output/                             # V4 pipeline 写出的产物
     ├── EoICD条目化清单.xlsx           # 对外下载 (URL: .../outputs/eoicd-xlsx)
-    ├── EoICD与SWHLR单模型差异分析报告_DeepSeek.docx   # 对外 (URL: .../consistency/deepseek)
-    ├── EoICD与SWHLR单模型差异分析报告_MiniMax.docx    # 对外 (URL: .../consistency/minimax)
-    ├── EoICD与SWHLR单模型差异分析报告_Qwen.docx       # 对外 (URL: .../consistency/qwen)
-    ├── EoICD与SWHLR多模型差异分析报告.docx         # 对外 (URL: .../consensus-docx)
-    ├── EoICD与SWHLR不一致性分析报告.xlsx           # 对外 (URL: .../analysis-xlsx)
+    ├── EoICD与SWHLR单模型差异分析报告_DeepSeek.xlsx   # 对外 (URL: .../consistency/deepseek)
+    ├── EoICD与SWHLR单模型差异分析报告_MiniMax.xlsx    # 对外 (URL: .../consistency/minimax)
+    ├── EoICD与SWHLR单模型差异分析报告_Qwen.xlsx       # 对外 (URL: .../consistency/qwen)
+    ├── EoICD与SWHLR多模型差异分析报告.xlsx         # 对外 (URL: .../consensus-xlsx)
+    ├── EoICD与SWHLR不一致问题清单.xlsx           # 对外 (URL: .../analysis-xlsx)
     ├── analysis_report_data.json        # 内部（人读版报告条目快照；任务完成后保留）
     ├── eoicd_requirements.json          # 内部
     ├── hlr_requirements.json            # 内部

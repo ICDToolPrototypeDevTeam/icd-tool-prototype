@@ -5461,11 +5461,11 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
 1. 在完整依赖环境跑全量后端回归与一次真实 FGMC / AMS 完整任务，评估润色耗时与 token 增量。
 2. 按实际评审流程设计二期确认状态（确认问题 / 排除 / 待定）与按选择导出接口。
 
-## 2026-12-14 不一致性分析报告改为 Excel 对照表（Issue 待补）
+## 2026-12-14 不一致问题清单改为 Excel 对照表（Issue 待补）
 
 ### 任务目标
 
-按用户反馈重做人读版不一致性分析报告：输出改为 Excel；固定六列（需求编号 / 对应需求原文 / ICD信息 / 差异类型 / 不一致点 / 分析）；不一致位置标红加粗；目标是只看这一份表即可定位不一致点并人工对照复查。
+按用户反馈重做人读版不一致问题清单：输出改为 Excel；固定六列（需求编号 / 对应需求原文 / ICD信息 / 差异类型 / 不一致点 / 分析）；不一致位置标红加粗；目标是只看这一份表即可定位不一致点并人工对照复查。
 
 ### 完成内容
 
@@ -5513,3 +5513,58 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
 
 1. 在完整依赖环境跑全量回归，并上传真实不一致样例走一遍 `/outputs/analysis-xlsx` 下载。
 2. 按用户实际查阅习惯评估是否需要在二期「勾选确认条目后导出」中沿用本表六列结构。
+
+## 2026-12-14 单模型 / 多模型差异分析报告改为 Excel（Issue 待补）
+
+### 任务目标
+
+将 3 份单模型差异分析报告与 1 份多模型差异分析报告全部改为 Excel，不再生成 Word；每份统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 / 已覆盖 / 无匹配）。明细增加需求原文，原 EoICD Block 列改为详细 ICD 信息；多模型分析列名改为「具体分析」。分析摘要保持原文不变，不一致条目标红不一致点，并在需求原文中同步标红；待确认条目标红关键待确认原因，已覆盖与无匹配不标红。
+
+### 完成内容
+
+1. 新增 `diff_report_excel_common.py`：统一行模型、状态映射、需求原文/分析摘要富文本高亮、详细 ICD 信息渲染、表头/行高/筛选/打印设置。
+2. 新增 `diff_report_excel_generator.py`：提供 `generate_consistency_report` 与 `generate_consensus_report`，分别生成单模型与多模型 6-Sheet 工作簿；删除 `word_generator.py`、`consensus_word_generator.py` 与只服务于两者的 `docx_cells.py`。
+3. Sheet 1「说明与统计」保留原 Word 总结内容：单模型为判定分类说明 + 判定结果概览；多模型为概述、判定分布、星级分布与处置建议。
+4. Sheet 2「汇总」为全部状态的可筛选明细表；Sheet 3-6 依次为不一致、待确认、已覆盖、无匹配。
+5. 明细列：单模型为「序号 / 需求编号 / 需求原文 / 判定 / ICD信息 / 分析摘要 / 置信度」；多模型保留「不一致属性」并增加「共识 / 星级」，分析列名改为「具体分析」。ICD信息复用不一致分析报告的 Block 渲染，展示来源表、总线、字/报文、方向、信号、参数块及完整属性。
+6. 标红规则（纯脚本，不调用 AI）：不一致条目优先匹配模型 `inconsistent_points`、共识 `inconsistent_attributes[].detail` 的精确短语；同时按不一致问题清单的同一套 `_hlr_terms` 规则，在「需求原文」列标红不一致点/值；匹配不到时，在摘要中选取同时包含「矛盾 / 冲突 / 相反 / 错配 / 不符 / inconsistent」等强标记和具体值（bit/offset、数值+单位、标识符、引号值）的**最短相邻句/分句窗口**，并排除「不构成不一致」等否定句与「均判 inconsistent」等纯结论句；待确认条目提取含「建议 / 需确认 / 无法判断 / 信息不足」等关键词的句子并红色加粗；已覆盖 / 无匹配保持黑色。
+7. 管线与 CLI 改为输出 `.xlsx`；`V4_OUTPUT_FILES` 字段 `consistency_*_docx` / `consensus_docx` 改为 `consistency_*_xlsx` / `consensus_xlsx`，下载段 `consensus-docx` 改为 `consensus-xlsx`；前端结果页 / 历史结果页 / 使用说明同步更新。
+8. 旧任务的 docx 产物保留在磁盘，但不再出现在新的下载入口；新任务只生成 Excel。
+
+### 修改文件
+
+1. `backend/app/v4/doc_generators/diff_report_excel_common.py`（新增）
+2. `backend/app/v4/doc_generators/diff_report_excel_generator.py`（新增）
+3. `backend/app/v4/doc_generators/word_generator.py`（删除）
+4. `backend/app/v4/doc_generators/consensus_word_generator.py`（删除）
+5. `backend/app/v4/doc_generators/docx_cells.py`（删除）
+6. `backend/app/v4/doc_generators/analysis_report_excel_generator.py`（`_icd_cell` 增加 `fallback_limit`）
+7. `backend/app/v4/pipeline.py`
+8. `backend/app/v4/cli.py`
+9. `backend/app/api/v4/{runner,schemas,jobs,outputs}.py`
+10. `backend/tests/test_token_docx.py`（重写为 Excel 报告测试）
+11. `backend/tests/{test_history,e2e_history,e2e_history_page}.py`
+12. `frontend/src/{types.ts,api/index.ts,components/CorrectnessResultView.tsx,components/HistoryList.tsx}`
+13. `frontend/src/content/{usage-guide.md,usage-guide.html}`
+14. 文档：`README.md`、`CHANGELOG.md`、`docs/project/{scope,workflow}.md`、`docs/architecture/{api,current-architecture}.md`
+
+### 验证方式与结果
+
+1. `cd backend && python -m pytest tests/test_token_docx.py -q` → **7 passed**（6 Sheet 结构、需求原文、详细 ICD 信息、不一致/待确认标红、否定句/纯结论句不标红、已覆盖/无匹配不标红、XML 无纯空白 `<t>`、token 行；**已验证**）。
+2. `cd backend && python -m pytest tests/test_token_docx.py tests/test_analysis_report.py -q` → **13 passed**（**已验证**）。
+3. `cd frontend && npm run build` → **通过**（tsc + vite；**已验证**）。
+4. 用真实任务 `13311ee9-68ac-42f9-a88c-358431d6c90d` 的 EoICD / 匹配 / 共识数据重建 14 个 case、1628 个 Block，生成单模型与多模型样例：均为 6 个 Sheet（首 Sheet 为“说明与统计”）、16 条明细；多模型分析列名为“具体分析”；汇总含不一致/待确认/已覆盖/无匹配，明细含需求原文与详细 ICD 信息；不一致条目的需求原文与分析摘要均有红色 run，待确认仅摘要标红，已覆盖/无匹配无红色（**已验证**）。
+5. 解包生成的 6 个 Sheet XML：纯空白 `<t>` 节点均为 0，XML 均通过 `ElementTree` 解析（**已验证**）。
+6. API 层 `jobs.py` / `outputs.py` 导入仍受本机缺少 `beanie` 阻塞，未在本地启动 API 做下载接口实测；`compileall` 通过（**部分验证**）。
+
+### 遗留问题
+
+1. 全量后端 pytest 与 API 下载接口未在完整依赖环境验证，需在容器 / 完整依赖环境补跑。
+2. 旧任务的 docx 不再有下载入口；如需兼容，可另开 Issue 增加 legacy 下载路由或在历史页按文件类型回退。
+3. 待确认关键句为规则提取，极端长段落或非常规措辞可能提取不完整，建议用真实样例复核。
+4. `docs/development/development-log.md` 暂缺对应 GitHub Issue 编号，待补登后回填。
+
+### 下一步建议
+
+1. 在完整依赖环境跑全量回归，并上传真实完整任务走一遍 4 份 Excel 下载与 Excel 客户端打开验证。
+2. 用不同控制器的真实任务复核待确认关键句提取与 ICD 信息长度/行高，必要时调整列宽或块展示上限。

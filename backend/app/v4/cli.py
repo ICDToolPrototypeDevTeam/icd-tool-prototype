@@ -19,8 +19,10 @@ from app.v4.models import (
 from app.v4.parsers.eoicd_excel_parser import EoICDExcelParser, write_side_pairs
 from app.v4.parsers.hlr_word_parser import HLRWordParser
 from app.v4.doc_generators.excel_generator import generate_eoicd_excel
-from app.v4.doc_generators.word_generator import generate_consistency_report
-from app.v4.doc_generators.consensus_word_generator import generate_consensus_report as generate_consensus_word
+from app.v4.doc_generators.diff_report_excel_generator import (
+    generate_consistency_report,
+    generate_consensus_report as generate_consensus_word,
+)
 
 
 def _parse_eoicd(
@@ -248,7 +250,7 @@ def _cmd_reverse_analyze(args: argparse.Namespace) -> None:
 
 
 def _cmd_generate_word(args: argparse.Namespace) -> None:
-    """generate-word: read JSON outputs, generate Word documents."""
+    """generate-word: read JSON outputs, generate the Excel diff reports."""
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -266,7 +268,7 @@ def _cmd_generate_word(args: argparse.Namespace) -> None:
             print(f"Generating {model_display} consistency analysis report...")
             generate_consistency_report(
                 Path(args.reverse_report),
-                output_dir / f"EoICD与SWHLR单模型差异分析报告_{model_display}.docx",
+                output_dir / f"EoICD与SWHLR单模型差异分析报告_{model_display}.xlsx",
                 model=model,
             )
 
@@ -276,7 +278,7 @@ def _cmd_generate_word(args: argparse.Namespace) -> None:
 
 
 def _cmd_generate_consensus(args: argparse.Namespace) -> None:
-    """generate-consensus-report: generate multi-model consensus Word report."""
+    """generate-consensus-report: generate the multi-model consensus Excel report."""
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -291,7 +293,7 @@ def _cmd_generate_consensus(args: argparse.Namespace) -> None:
     generate_consensus_word(
         consensus_path=Path(args.consensus),
         match_path=Path(match_path),
-        output_path=output_dir / "EoICD与SWHLR多模型差异分析报告.docx",
+        output_path=output_dir / "EoICD与SWHLR多模型差异分析报告.xlsx",
     )
 
 
