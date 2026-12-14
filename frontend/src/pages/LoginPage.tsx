@@ -79,7 +79,7 @@ export default function LoginPage() {
         <div className="login-card__brand">
           <img src="/logo1.png" alt="Logo" className="login-card__logo" />
           <div>
-            <div className="login-card__title">ICD工具平台(受控)</div>
+            <div className="login-card__title">EoICD和软件高层需求一致性智能检查工具(受控)</div>
             <div className="login-card__subtitle">请使用分配给你的账号登录</div>
           </div>
         </div>
