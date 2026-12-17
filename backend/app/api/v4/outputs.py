@@ -2,8 +2,8 @@
 """GET /api/v4/jobs/{job_id}/outputs/* 下载。
 
 ADR-001 Issue A：
-- 反向 6 类对外：eoicd-xlsx / consistency/{model} / consensus-docx /
-  analysis-docx；
+- 反向 6 类对外：eoicd-xlsx / consistency/{model} / consensus-xlsx /
+  analysis-xlsx；
 - {model} 白名单 ∈ {deepseek,minimax,qwen}；非法 → 400。
 """
 from __future__ import annotations
@@ -146,57 +146,57 @@ def download_eoicd_xlsx(
     )
 
 
-@router.get('/jobs/{job_id}/outputs/consensus-docx')
-def download_consensus_docx(
+@router.get('/jobs/{job_id}/outputs/consensus-xlsx')
+def download_consensus_xlsx(
     job_id: str,
     user: User = Depends(current_user),
     request: Request = None,
 ):
     started = time.perf_counter()
     root = _output_root(job_id, "correctness", user)
-    f = root / V4_OUTPUT_FILES["consensus_docx"]
+    f = root / V4_OUTPUT_FILES["consensus_xlsx"]
     if not f.exists():
-        raise HTTPException(status_code=404, detail='consensus docx not generated (job may be running or failed)')
-    filename = _stamped_name(V4_OUTPUT_FILES["consensus_docx"], f)
+        raise HTTPException(status_code=404, detail='consensus xlsx not generated (job may be running or failed)')
+    filename = _stamped_name(V4_OUTPUT_FILES["consensus_xlsx"], f)
     _record_download(
         request, user, job_id, "correctness",
-        "EoICD与软件高层需求差异报告.docx", f, started,
+        "EoICD与SWHLR多模型差异分析报告.xlsx", f, started,
     )
     return FileResponse(
         path=f,
         filename=filename,
-        media_type=MEDIA_DOCX,
+        media_type=MEDIA_XLSX,
     )
 
 
-@router.get('/jobs/{job_id}/outputs/analysis-docx')
-def download_analysis_docx(
+@router.get('/jobs/{job_id}/outputs/analysis-xlsx')
+def download_analysis_xlsx(
     job_id: str,
     user: User = Depends(current_user),
     request: Request = None,
 ):
     started = time.perf_counter()
     root = _output_root(job_id, "correctness", user)
-    f = root / V4_OUTPUT_FILES["analysis_docx"]
+    f = root / V4_OUTPUT_FILES["analysis_xlsx"]
     if not f.exists():
         raise HTTPException(
             status_code=404,
-            detail='analysis docx not generated (job may be running or failed)',
+            detail='analysis xlsx not generated (job may be running or failed)',
         )
-    filename = _stamped_name(V4_OUTPUT_FILES["analysis_docx"], f)
+    filename = _stamped_name(V4_OUTPUT_FILES["analysis_xlsx"], f)
     _record_download(
         request, user, job_id, "correctness",
-        "EoICD与SWHLR不一致性分析报告.docx", f, started,
+        "EoICD与SWHLR不一致问题清单.xlsx", f, started,
     )
     return FileResponse(
         path=f,
         filename=filename,
-        media_type=MEDIA_DOCX,
+        media_type=MEDIA_XLSX,
     )
 
 
 @router.get('/jobs/{job_id}/outputs/consistency/{model}')
-def download_consistency_docx(
+def download_consistency_xlsx(
     job_id: str,
     model: str,
     user: User = Depends(current_user),
@@ -209,24 +209,24 @@ def download_consistency_docx(
             detail=f"invalid model: {model}; allowed: deepseek|minimax|qwen",
         )
     root = _output_root(job_id, "correctness", user)
-    key = f"consistency_{model}_docx"
+    key = f"consistency_{model}_xlsx"
     if key not in V4_OUTPUT_FILES:
         raise HTTPException(status_code=400, detail=f"unknown output kind: {key}")
     f = root / V4_OUTPUT_FILES[key]
     if not f.exists():
         raise HTTPException(
             status_code=404,
-            detail=f'consistency {model} docx not generated (job may be running or failed)',
+            detail=f'consistency {model} xlsx not generated (job may be running or failed)',
         )
     filename = _stamped_name(V4_OUTPUT_FILES[key], f)
     _record_download(
         request, user, job_id, "correctness",
-        f'{catalog.model_label(model)} 一致性报告.docx', f, started,
+        f'{catalog.model_label(model)} 一致性报告.xlsx', f, started,
     )
     return FileResponse(
         path=f,
         filename=filename,
-        media_type=MEDIA_DOCX,
+        media_type=MEDIA_XLSX,
     )
 
 

@@ -2,6 +2,21 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-14
+
+### Changed
+
+- **人读版不一致问题清单改为 Excel 对照表**：产物由 `EoICD与SWHLR不一致性分析报告.docx` 改为 `EoICD与SWHLR不一致问题清单.xlsx`，固定六列——需求编号 / 对应需求原文 / ICD信息 / 差异类型 / 不一致点 / 分析；每条需求一行，不一致位置以红色加粗富文本标出（需求侧值、EoICD 侧属性值、不一致点列的关键对照值），不一致点列附「需求侧 ↔ EoICD 侧」快速对照与逐项判定依据，分析列保留 DeepSeek 润色文字，便于只看这一份表即可人工复查。ICD 信息按「关键属性」分组、多块编号并以空行分隔；不一致点列的每个条目、依据之间，以及分析列的段落之间留空行。顶部保留系统名、条数、来源、比对基准、日期与 MOCK / 规则生成提示；底部保留位编号约定与免责声明，并新增通用的「ICD信息路径说明」，解释“来源表 → 总线类型 → 字/报文 → 方向 → 信号名 → 参数”的读法，以及“分组号/信号名”参数标识中斜杠不是文件夹。API 下载段由 `analysis-docx` 改为 `analysis-xlsx`，`/result` 与历史结果 `outputs` 字段由 `analysis_docx` 改为 `analysis_xlsx`；生成器由 `analysis_report_word_generator.py` 改为 `analysis_report_excel_generator.py`。旧任务磁盘上的 docx 文件仍保留，但不再出现在新的下载入口 — `v4/doc_generators/analysis_report_excel_generator.py`、`v4/pipeline.py`、`api/v4/{runner,schemas,jobs,outputs}.py`、`frontend/src/{types.ts,components/CorrectnessResultView.tsx,components/HistoryList.tsx}`。
+- **单模型 / 多模型差异分析报告改为 Excel（4 份）**：3 份单模型报告与 1 份多模型报告全部由 `.docx` 改为 `.xlsx`，不再生成 Word 版本。每份统一 6 个 Sheet：`说明与统计`（现 Word 总结内容）、`汇总`（全部状态明细，可筛选）、`不一致`、`待确认`、`已覆盖`、`无匹配`。明细列新增「需求原文」，原「EoICD Block」列改为「ICD信息」（来源表 / 总线 / 字或报文 / 方向 / 信号 / 参数块 + 完整 Block 属性）；多模型明细保留「不一致属性 / 共识 / 星级」，分析列名改为「具体分析」。分析摘要文字保持不变：不一致条目用脚本规则在摘要原文中只红色加粗实际不一致点（精确短语，或同时含强矛盾标记与具体值的最短句/分句窗口，排除否定句与纯结论句），并在需求原文中同步标红不一致点/值；待确认条目自动提取并红色加粗关键待确认原因句，已覆盖 / 无匹配不标红。API 字段 `consistency_*_docx` / `consensus_docx` 改为 `consistency_*_xlsx` / `consensus_xlsx`，下载段 `consensus-docx` 改为 `consensus-xlsx`；结果页 / 历史结果页入口同步改为 Excel — `v4/doc_generators/{diff_report_excel_generator,diff_report_excel_common}.py`、`v4/pipeline.py`、`v4/cli.py`、`api/v4/{runner,schemas,jobs,outputs}.py`、`frontend/src/{types.ts,api/index.ts,components/CorrectnessResultView.tsx,components/HistoryList.tsx}`。
+
+### Fixed
+
+- **不一致性分析 Excel 首次打开触发 Excel 修复**：`openpyxl` 对纯空白富文本 run 不写 `xml:space="preserve"`，生成器用独立 `TextBlock("\n")` 表示换行，导致 `sheet1.xml` 出现 `<t>\n</t>` 纯空白节点，Excel 提示「已修复的记录：/xl/worksheets/sheet1.xml 部分的 字符串属性」。现将换行追加到上一个文本 run，避免生成纯空白节点；重新生成的样例已无纯空白 `<t>`，XML 良构 — `v4/doc_generators/analysis_report_excel_generator.py`。
+
+### 文档
+
+- 同步更新 `README.md`、`docs/project/scope.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/architecture/api.md`、`docs/development/development-log.md`。
+
 ## [Unreleased] - 2026-12-10
 
 ### Added

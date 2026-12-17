@@ -35,9 +35,11 @@ from app.v4.degradation.concurrency import (
 )
 from app.v4.degradation.fallback import classify_exception, make_error_judgment
 from app.v4.doc_generators.excel_generator import generate_eoicd_excel
-from app.v4.doc_generators.word_generator import generate_consistency_report
-from app.v4.doc_generators.consensus_word_generator import generate_consensus_report as gen_consensus_word
-from app.v4.doc_generators.analysis_report_word_generator import generate_analysis_report
+from app.v4.doc_generators.diff_report_excel_generator import (
+    generate_consistency_report,
+    generate_consensus_report as gen_consensus_report,
+)
+from app.v4.doc_generators.analysis_report_excel_generator import generate_analysis_report
 from app.v4.reporting.analysis_report_builder import (
     ANALYSIS_REPORT_DATA_FILENAME,
     build_analysis_report_data,
@@ -1395,7 +1397,7 @@ def run_reverse_pipeline(
 
     # ── 人读版不一致性分析报告（只含 inconsistent 条目）──
     # 这段会为每条不一致条目发起一次 DeepSeek 润色调用；放在 token 快照之前，
-    # 保证所有 Word 报告共用同一份用量口径。单条失败（模型/解析）只回退该条，
+    # 保证所有报告共用同一份用量口径。单条失败（模型/解析）只回退该条，
     # 不让整份报告或整个任务失败；取消（JobCancelled，BaseException）照常上抛。
     analysis_report_data = None
     if hlr.suffix.lower() == ".json":
@@ -1429,11 +1431,11 @@ def run_reverse_pipeline(
         )
         analysis_report_data = None
 
-    # ── Word reports ──
+    # ── Reports ──
     # 总量与分模型用量在同一把锁内取一次快照：单模型报告写各自模型用量
     # （同一 provider 的标注/裁判/共识/报告润色调用都算它的），多模型报告写
     # 任务总量。迟到 drain future 可能在本行之后继续累加；共用一次快照可保证
-    # 5 份文档口径一致。未启用统计（CLI）时传 None，报告不写该行。
+    # 各份文档口径一致。未启用统计（CLI）时传 None，报告不写该行。
     if getattr(job, "token_usage_tracked", False):
         token_snapshot, tokens_by_model = job.token_usage_snapshot()
     else:
@@ -1444,12 +1446,12 @@ def run_reverse_pipeline(
             print("  → 不一致性分析报告")
             generate_analysis_report(
                 analysis_report_data,
-                output_dir / "EoICD与SWHLR不一致性分析报告.docx",
+                output_dir / "EoICD与SWHLR不一致问题清单.xlsx",
                 total_tokens=token_snapshot,
             )
         except Exception as exc:  # noqa: BLE001 — 新报告失败不影响其余 5 份产物
             print(
-                f"  [report] analysis docx generation failed: "
+                f"  [report] analysis xlsx generation failed: "
                 f"{type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
@@ -1460,19 +1462,30 @@ def run_reverse_pipeline(
         print(f"  → {display} 单模型报告")
         generate_consistency_report(
             report_path,
-            output_dir / f"EoICD与SWHLR单模型差异分析报告_{display}.docx",
+            output_dir / f"EoICD与SWHLR单模型差异分析报告_{display}.xlsx",
             model=model,
             total_tokens=(
                 tokens_by_model.get(model, 0) if token_snapshot is not None else None
             ),
+            cases=cases,
+            consensus_path=consensus_path,
+            system_name=system_name,
+            hlr_file=hlr_file_name,
+            publisher_file=publisher.name if publisher is not None else "",
+            subscriber_file=subscriber.name if subscriber is not None else "",
         )
 
     print("  → 多模型报告")
-    gen_consensus_word(
+    gen_consensus_report(
         consensus_path,
         output_dir / "reverse_matches.json",
-        output_dir / "EoICD与SWHLR多模型差异分析报告.docx",
+        output_dir / "EoICD与SWHLR多模型差异分析报告.xlsx",
         total_tokens=token_snapshot,
+        cases=cases,
+        system_name=system_name,
+        hlr_file=hlr_file_name,
+        publisher_file=publisher.name if publisher is not None else "",
+        subscriber_file=subscriber.name if subscriber is not None else "",
     )
 
     print()

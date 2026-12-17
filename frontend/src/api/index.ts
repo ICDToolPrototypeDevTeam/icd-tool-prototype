@@ -637,7 +637,12 @@ export async function getPreviewHtmlV4(jobId: string, kind: V4DownloadKind): Pro
 
   const buf = await res.arrayBuffer()
 
-  if (kind === 'eoicd-xlsx') {
+  if (
+    kind === 'eoicd-xlsx'
+    || kind === 'consensus-xlsx'
+    || kind === 'analysis-xlsx'
+    || kind.startsWith('consistency/')
+  ) {
     return xlsxToHtml(buf)
   }
 

@@ -125,14 +125,17 @@ Step 5.6: 部分共识重跑（含降级后处理）
     模块: comparison/review_agent.py + degradation/context.py
 
 Step 6: 报告生成
-    1 份 xlsx + 3 份单模型 docx + 1 份共识 docx + 1 份人读版不一致性分析 docx
-    人读版报告只收最终判定为 inconsistent 的条目：确定性模板写需求/EoICD 事实，
-    每条用一次 DeepSeek 调用合成“不一致性分析”（并发 3，单条失败回退规则文字），
-    进度按 case_index / case_total 展示为「报告润色」；条目数据落盘
-    analysis_report_data.json（任务完成后保留）
-    模块: doc_generators/{excel_generator,word_generator,consensus_word_generator,
-    analysis_report_word_generator}.py + comparison/report_generator.py
-    + reporting/analysis_report_builder.py
+    6 份 xlsx：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 1 份不一致问题清单
+    三份单模型与一份多模型报告统一分为 6 个 Sheet：说明与统计 / 汇总 / 不一致 / 待确认 /
+    已覆盖 / 无匹配；明细含需求原文与详细 ICD 信息，分析摘要保持不变，不一致点与待确认
+    关键原因在摘要原文中红色加粗；已覆盖与无匹配不标红
+    不一致问题清单只收最终判定为 inconsistent 的条目，固定六列：需求编号 / 对应需求原文 /
+    ICD信息 / 差异类型 / 不一致点 / 分析；每条用一次 DeepSeek 调用合成“不一致性分析”
+    （并发 3，单条失败回退规则文字），进度按 case_index / case_total 展示为「报告润色」；
+    条目数据落盘 analysis_report_data.json（任务完成后保留）
+    模块: doc_generators/{excel_generator,diff_report_excel_common,
+    diff_report_excel_generator,analysis_report_excel_generator}.py
+    + comparison/report_generator.py + reporting/analysis_report_builder.py
 ```
 
 ### 1.2 正向完整性分析（EoICD → HLR，多 judge 一致性管线）
@@ -238,7 +241,7 @@ Review Agent 汇总三个模型的结论，对分歧处复核，给出最终判�
 
 ## 9. 报告生成
 
-将以上结果整理成 1 份 xlsx（条目化清单）+ 5 份 docx（3 份单模型 + 1 份多模型共识 + 1 份只含不一致条目的人读版分析报告）。人读版报告不改变任何判定结果，只对不一致条目的文字做整理。
+将以上结果整理成 6 份 xlsx（条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 只含不一致条目的人读版分析报告）。三份单模型与一份多模型报告统一分为 6 个 Sheet，明细含需求原文与详细 ICD 信息；人读版报告不改变任何判定结果，只对不一致条目的文字做整理。
 
 ## 10. 任务状态
 
@@ -295,9 +298,9 @@ inline 模式（pytest / 回滚）继续使用 `job_scheduler.py` 进程内线�
 | Step 5.5 error provider | 原始 judgment 中 coverage_status="error" | 该 provider 不发起 LLM 调用，保留 error 状态 | degradation 统计 surviving provider 时正确排除 |
 | Step 5.6 部分共识重跑 | 共识重跑失败 | 该 case 保持 Step 5 原结果 | 仅影响 re_reviewed_ids 中的失败条目 |
 | Step 5.6 降级 | 存活 provider ≤ 2 | 星级受硬上限约束（0 个存活强制 1★，1 个 ≤1★，2 个 ≤2★），agreement 可能被覆盖为 single_source / no_consensus | `degradation.review_star_capped_count` 递增 |
-| Step 6 报告生成 | docx 写盘失败 | `outputs.<key>` 某项为 false | `/result.outputs` 部分 false |
+| Step 6 报告生成 | 报告写盘失败 | `outputs.<key>` 某项为 false | `/result.outputs` 部分 false |
 | Step 6 人读版报告 | 单条润色调用失败 / 返回非法 JSON / 命中评审术语 | 该条回退 `inconsistent_attributes[].detail` 规则文字，其余条目继续；整份报告仍生成 | 报告内标注“规则生成”条数 |
-| Step 6 人读版报告 | 报告数据组装或 docx 写盘失败 | 不影响已有 5 类产物；`analysis_docx` 为 false | `/result.outputs.analysis_docx` 为 false |
+| Step 6 人读版报告 | 报告数据组装或 xlsx 写盘失败 | 不影响已有 5 类产物；`analysis_xlsx` 为 false | `/result.outputs.analysis_xlsx` 为 false |
 | Step 4 降级超时 | 单 case 超时（t2+120s 或 300s 兜底） | 超时 provider 先得 TIMEOUT error judgment，任务转后台；drain 上限（`drain_max_tasks`）内任务保留等待 join，超限任务 cancel；Step 4.5 预算内返回的有效结果替换占位 | `degradation.total_case_timeouts` 递增；迟到有效结果使 `degradation.drained_late_count` 递增 |
 | Step 4 降级熔断 | NETWORK 连续 3 次 / TIMEOUT 连续 5 次 / AUTH 1 次 | 该 provider 被标记 unhealthy，后续 case 跳过；软错误只计数不熔断 | `degradation.provider_status` 显示 unhealthy，`provider_stats` 记录分类计数 |
 | Step 4 全部 unhealthy | 所有 provider 均熔断 | `AllProvidersUnhealthyError` → job FAILED | `/result` 返 409 |

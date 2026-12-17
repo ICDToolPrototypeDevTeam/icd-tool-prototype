@@ -265,11 +265,11 @@ def _reverse_result(job, base_outputs_dir: Path) -> V4JobResultResponse:
 
     job_outputs = V4JobOutputs(
         eoicd_xlsx=outputs["eoicd_xlsx"],
-        consistency_deepseek_docx=outputs["consistency_deepseek_docx"],
-        consistency_minimax_docx=outputs["consistency_minimax_docx"],
-        consistency_qwen_docx=outputs["consistency_qwen_docx"],
-        consensus_docx=outputs["consensus_docx"],
-        analysis_docx=outputs["analysis_docx"],
+        consistency_deepseek_xlsx=outputs["consistency_deepseek_xlsx"],
+        consistency_minimax_xlsx=outputs["consistency_minimax_xlsx"],
+        consistency_qwen_xlsx=outputs["consistency_qwen_xlsx"],
+        consensus_xlsx=outputs["consensus_xlsx"],
+        analysis_xlsx=outputs["analysis_xlsx"],
     )
 
     return V4JobResultResponse(

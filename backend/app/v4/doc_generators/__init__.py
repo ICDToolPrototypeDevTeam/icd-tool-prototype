@@ -1,2 +1,2 @@
 # -*- coding: utf-8 -*-
-"""Document generators (Word, etc.)."""
+"""Excel document generators for the reverse pipeline."""
