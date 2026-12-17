@@ -1,0 +1,214 @@
+{
+  "schema_version": "1",
+  "scenario": {
+    "id": "C04",
+    "main": "设备软件高层需求.docx",
+    "hlr_id": "HLR-017",
+    "ordinal": 0,
+    "raw_content": "软件应按 DD 文件中 A 通道设备状态的周期发送 DEV_STATUS。",
+    "abbreviations": {
+      "DD": "设备数据字典"
+    },
+    "attachments": [
+      {
+        "doc_id": "att-0",
+        "name": "设备数据字典_V2.1.xlsx",
+        "selected": true,
+        "model_allowed": true,
+        "report_allowed": true,
+        "sheet": "状态发送",
+        "range": "A17:D20",
+        "rows": [
+          [
+            "通道",
+            "信号名",
+            "周期（ms）",
+            "位宽（bit）"
+          ],
+          [
+            "A",
+            "DEV_STATUS",
+            "100",
+            "3"
+          ],
+          [
+            "B",
+            "DEV_STATUS",
+            "200",
+            "3"
+          ],
+          [
+            "A",
+            "DEV_MODE",
+            "200",
+            "4"
+          ]
+        ]
+      },
+      {
+        "doc_id": "att-1",
+        "name": "设备数据字典_V1.0.xlsx",
+        "selected": false
+      }
+    ],
+    "eoicd_for_b_only": {
+      "signal": "DEV_STATUS",
+      "channel": "A",
+      "direction": "发送",
+      "period_ms": "200",
+      "width_bit": "4"
+    }
+  },
+  "response": {
+    "schema_version": "1",
+    "results": [
+      {
+        "req_key": "main:0",
+        "hlr_id": "HLR-017",
+        "status": "resolved",
+        "critical_unresolved": false,
+        "refs": [
+          {
+            "ref_id": "R1",
+            "quote": "软件应按 DD 文件中 A 通道设备状态的周期发送 DEV_STATUS。",
+            "role": "normative",
+            "status": "resolved",
+            "scope": [
+              "Period"
+            ],
+            "candidates": [
+              {
+                "doc_id": "att-0",
+                "sheet": "状态发送",
+                "range": "C18",
+                "header": "C17"
+              }
+            ],
+            "reason": "DD 唯一对应选中文件，按方向、通道及信号限定到第 18 行，仅采纳周期。",
+            "evidence_ids": [
+              "E1"
+            ]
+          }
+        ],
+        "expected_row_keys": [
+          "att-0/状态发送/18"
+        ],
+        "evidence": [
+          {
+            "evidence_id": "E1",
+            "ref_id": "R1",
+            "row_key": "att-0/状态发送/18",
+            "identity": {
+              "signal": "DEV_STATUS",
+              "channel": "A",
+              "direction": "发送"
+            },
+            "chain": [
+              {
+                "doc_id": "att-0",
+                "sheet": "状态发送",
+                "range": "C18",
+                "header": "C17"
+              }
+            ],
+            "assertions": [
+              {
+                "attribute": "Period",
+                "raw_value": "100",
+                "unit": "ms",
+                "locator": {
+                  "doc_id": "att-0",
+                  "sheet": "状态发送",
+                  "range": "C18",
+                  "header": "C17"
+                }
+              }
+            ]
+          }
+        ],
+        "groups": [
+          {
+            "group_id": "main:0/g1",
+            "row_keys": [
+              "att-0/状态发送/18"
+            ],
+            "evidence_ids": [
+              "E1"
+            ],
+            "match_text": "A 通道 发送 DEV_STATUS 周期 100 ms"
+          }
+        ]
+      }
+    ],
+    "warnings": []
+  },
+  "invoke_examples": [
+    {
+      "purpose": "detect",
+      "source_doc_ids": [
+        "main"
+      ],
+      "payload": {
+        "text": "软件应按 DD 文件中 A 通道设备状态的周期发送 DEV_STATUS。"
+      },
+      "returns": {
+        "references": [
+          {
+            "quote": "软件应按 DD 文件中 A 通道设备状态的周期发送 DEV_STATUS。",
+            "target_hint": "设备数据字典",
+            "scope": [
+              "Period"
+            ],
+            "role": "normative"
+          }
+        ]
+      }
+    },
+    {
+      "purpose": "disambiguate",
+      "source_doc_ids": [
+        "main",
+        "att-0"
+      ],
+      "payload": {
+        "text": "软件应按 DD 文件中 A 通道设备状态的周期发送 DEV_STATUS。",
+        "candidates": [
+          {
+            "id": "K1",
+            "locator": {
+              "doc_id": "att-0",
+              "sheet": "状态发送",
+              "range": "C18",
+              "header": "C17"
+            },
+            "snippet": "A DEV_STATUS 周期（ms）100"
+          }
+        ]
+      },
+      "returns": {
+        "selected_ids": [
+          "K1"
+        ],
+        "quote": "软件应按 DD 文件中 A 通道设备状态的周期发送 DEV_STATUS。",
+        "scope": [
+          "Period"
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "overall": "不一致",
+    "differences": [
+      "Period"
+    ],
+    "excluded": [
+      "ParameterSize",
+      "C19",
+      "C20",
+      "D18",
+      "att-1"
+    ],
+    "hlr_count": 1,
+    "critical_unresolved": false
+  }
+}
