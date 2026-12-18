@@ -147,6 +147,7 @@ def _extract_requirement(
     skip_when_empty: bool,
     non_requirement_field_aliases: tuple[str, ...] = ("is_requirement",),
     require_content_value: bool = False,
+    location_out: dict | None = None,
 ) -> HLRRequirement | None:
     """Extract one HLRRequirement from a table by matching row headers.
 
@@ -158,6 +159,7 @@ def _extract_requirement(
     # First pass: build a dict of {std_field: row_value} by reading row 0 (header)
     # then row 1 (value).  For multi-row tables the same pattern is repeated.
     rows_data: dict[str, str] = {}
+    field_rows: dict[str, int] = {}
     is_requirement_value: str | None = None
 
     for r in range(len(table.rows)):
@@ -170,6 +172,7 @@ def _extract_requirement(
             continue
         value = _cell_text(table, r, 1)
         rows_data[std_field] = value
+        field_rows[std_field] = r
 
         # Track the is-requirement indicator.  The std_field name must be
         # one of the configured aliases (default: "is_requirement").  No
@@ -196,7 +199,7 @@ def _extract_requirement(
     if skip_when_empty and not req_id:
         return None
 
-    return HLRRequirement(
+    req = HLRRequirement(
         requirement_id=req_id,
         content=rows_data.get("content", ""),
         object_type=rows_data.get("object_type", ""),
@@ -213,6 +216,12 @@ def _extract_requirement(
         input_data=rows_data.get("input_data", ""),
         output_data=rows_data.get("output_data", ""),
     )
+    if location_out is not None:
+        location_out["field_rows"] = field_rows
+        location_out["row_index"] = field_rows.get(
+            "content", field_rows.get("id", 0)
+        )
+    return req
 
 
 class HLRWordParser:
@@ -227,11 +236,22 @@ class HLRWordParser:
         self.source_name = source_path.name
         self.profile = profile
         self.cfg = profile.hlr_parser
+        self.requirement_locations: list[dict] = []
 
     def parse(self) -> HLROutput:
         """Main entry point. Parse the Word document and return HLROutput."""
         doc = Document(str(self.source_path))
+        return self.parse_document(doc)
+
+    def parse_document(self, document) -> HLROutput:
+        """Parse an already-opened python-docx Document (single parse).
+
+        Existing callers keep using ``parse()``; reference extraction calls
+        this method with a shared handle so the document is opened once.
+        """
+        doc = document
         tables = doc.tables
+        self.requirement_locations = []
 
         glossary: list[HLRGlossaryEntry] = []
         terms: list[HLRTermEntry] = []
@@ -346,6 +366,7 @@ class HLRWordParser:
             if required and not required <= _table_field_names(table, field_index):
                 continue
             has_id_row, _ = id_info[idx]
+            location: dict = {}
             req = _extract_requirement(
                 table,
                 field_index,
@@ -355,6 +376,7 @@ class HLRWordParser:
                 skip_when_empty=self.cfg.skip_requirement_when_empty,
                 non_requirement_field_aliases=self.cfg.non_requirement_field_aliases,
                 require_content_value=scan_cfg.require_content_value,
+                location_out=location,
             )
             if id_re is not None and req is not None and not id_re.match(req.requirement_id):
                 # 强信号：最终提取出的 id 不匹配 id_pattern → 拒收（D2 登记）。
@@ -373,6 +395,13 @@ class HLRWordParser:
                 continue
             if req is not None:
                 requirements.append(req)
+                self.requirement_locations.append(
+                    {
+                        "table_index": idx,
+                        "row_index": location.get("row_index", 0),
+                        "field_rows": location.get("field_rows", {}),
+                    }
+                )
                 continue
             # 弱信号：恰 2 列、≥ warn_min_rows 行、无 id 行头行——形状近似
             # 需求表却不是（如修订记录表）。宽表（目录表）与空表/小表不告警。

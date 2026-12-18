@@ -123,14 +123,16 @@ def _scan_sheet_header(
     ws,
     field_index: Mapping[str, tuple[str, int]],
 ) -> (
-    tuple[dict[str, list[tuple[int, int]]], Iterator[Sequence[Any]]]
-    | tuple[None, None]
+    tuple[dict[str, list[tuple[int, int]]], Iterator[Sequence[Any]], int]
+    | tuple[None, None, None]
 ):
     """Find a sheet's header while buffering only the leading rows.
 
-    Returns ``(columns, data_rows_iterator)`` or ``(None, None)`` when no row
-    within ``_HEADER_SCAN_ROWS`` resolves id + content.  Data rows are streamed
-    so a large sheet is never materialised in memory.
+    Returns ``(columns, data_rows_iterator, header_row)`` or
+    ``(None, None, None)`` when no row within ``_HEADER_SCAN_ROWS`` resolves
+    id + content.  ``header_row`` is the 1-based Excel row number of the
+    header row.  Data rows are streamed so a large sheet is never
+    materialised in memory.
     """
     rows_iter = ws.iter_rows(values_only=True)
     buffered: list[Sequence[Any]] = []
@@ -142,8 +144,8 @@ def _scan_sheet_header(
 
     header_index, columns = _find_header_row(buffered, field_index)
     if header_index is None:
-        return None, None
-    return columns, chain(buffered[header_index + 1:], rows_iter)
+        return None, None, None
+    return columns, chain(buffered[header_index + 1:], rows_iter), header_index + 1
 
 
 def _single_column_value(
@@ -213,29 +215,35 @@ class HLRExcelParser(HLRParserBase):
     def __init__(self, source_path: Path, profile=None):
         super().__init__(source_path)
         self.profile = profile
+        self.requirement_locations: list[dict] = []
 
     def parse(self) -> HLROutput:
         wb = openpyxl.load_workbook(str(self.source_path), data_only=True)
         try:
-            if self.profile is None:
-                # Direct/legacy callers without a profile keep the fixed
-                # A/B/C layout used before the header-driven parser.
-                requirements = self._parse_legacy(wb)
-            else:
-                config = self.profile.hlr_parser
-                field_index = _build_field_index(config.field_map)
-                matched, requirements = self._parse_header_driven(
-                    wb, config, field_index
-                )
-                if not matched:
-                    if self._is_xlsx_native():
-                        # RPDU-style workbook without a resolvable header:
-                        # fall back to the historical fixed layout.
-                        requirements = self._parse_legacy(wb)
-                    else:
-                        raise ValueError(self._header_mismatch_message(config))
+            return self.parse_workbook(wb)
         finally:
             wb.close()
+
+    def parse_workbook(self, wb) -> HLROutput:
+        """Parse an already-opened openpyxl workbook (single parse)."""
+        self.requirement_locations = []
+        if self.profile is None:
+            # Direct/legacy callers without a profile keep the fixed
+            # A/B/C layout used before the header-driven parser.
+            requirements = self._parse_legacy(wb)
+        else:
+            config = self.profile.hlr_parser
+            field_index = _build_field_index(config.field_map)
+            matched, requirements = self._parse_header_driven(
+                wb, config, field_index
+            )
+            if not matched:
+                if self._is_xlsx_native():
+                    # RPDU-style workbook without a resolvable header:
+                    # fall back to the historical fixed layout.
+                    requirements = self._parse_legacy(wb)
+                else:
+                    raise ValueError(self._header_mismatch_message(config))
 
         return HLROutput(
             source_file=self.source_name,
@@ -267,14 +275,27 @@ class HLRExcelParser(HLRParserBase):
         for ws in wb.worksheets:
             # Scan only the leading rows for the header, then stream the data
             # rows: large workbooks must not be materialised in memory.
-            columns, data_rows = _scan_sheet_header(ws, field_index)
+            columns, data_rows, header_row = _scan_sheet_header(ws, field_index)
             if columns is None:
                 continue
             matched = True
-            for row in data_rows:
+            col_positions = {
+                field: positions[0][1]
+                for field, positions in columns.items()
+                if positions
+            }
+            for offset, row in enumerate(data_rows):
                 requirement = self._extract_row(row, columns, config)
                 if requirement is not None:
                     requirements.append(requirement)
+                    self.requirement_locations.append(
+                        {
+                            "sheet": ws.title,
+                            "row": header_row + 1 + offset,
+                            "header_row": header_row,
+                            "columns": col_positions,
+                        }
+                    )
 
         return matched, requirements
 
@@ -347,8 +368,11 @@ class HLRExcelParser(HLRParserBase):
         ws = wb[wb.sheetnames[0]]
         requirements: list[HLRRequirement] = []
 
-        for row in ws.iter_rows(
-            min_row=_DATA_START_ROW, max_row=ws.max_row, values_only=True
+        for row_number, row in enumerate(
+            ws.iter_rows(
+                min_row=_DATA_START_ROW, max_row=ws.max_row, values_only=True
+            ),
+            start=_DATA_START_ROW,
         ):
             requirement_id = (
                 _cell_str(row[_COL_REQUIREMENT_ID])
@@ -379,6 +403,18 @@ class HLRExcelParser(HLRParserBase):
                     implementation_method=module_name,
                     source_file=self.source_name,
                 )
+            )
+            self.requirement_locations.append(
+                {
+                    "sheet": ws.title,
+                    "row": row_number,
+                    "header_row": 2,
+                    "columns": {
+                        "id": _COL_REQUIREMENT_ID,
+                        "implementation": _COL_MODULE_NAME,
+                        "content": _COL_CONTENT,
+                    },
+                }
             )
 
         return requirements
