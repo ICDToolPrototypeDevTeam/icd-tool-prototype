@@ -9,17 +9,63 @@ from app.v4.models import (
     ReverseJudgmentOutput,
     ReverseMatchOutput,
 )
+from app.v4.reference_integration.report_view import (
+    append_report_note,
+    lookup_reference_note,
+)
+
+
+def _note_for_row(notes, match_row, ordinal: int, case_id: str = ""):
+    if not notes:
+        return None
+    req_key = getattr(match_row, "internal_key", "") if match_row is not None else ""
+    if not req_key:
+        req_key = f"main:{ordinal}"
+    return lookup_reference_note(
+        notes,
+        case_id=case_id,
+        req_key=req_key,
+        index=ordinal,
+    )
 
 
 def generate_reverse_report(
     judgments: list[ReverseJudgmentResult],
     match_output: ReverseMatchOutput | None = None,
+    reference_notes=None,
 ) -> ReverseJudgmentOutput:
     """Aggregate reverse judgments into output with an overall summary.
 
     When match_output is provided, also reports "待确定" and "无匹配" HLRs
     that were filtered before AI judging.
     """
+    matched_rows = (
+        [
+            (row_index, row)
+            for row_index, row in enumerate(match_output.results)
+            if row.match_type in ("已匹配", "待确定")
+        ]
+        if match_output is not None else []
+    )
+    if reference_notes:
+        updated_judgments: list[ReverseJudgmentResult] = []
+        for judgment_index, judgment in enumerate(judgments):
+            match_row = None
+            ordinal = judgment_index
+            if judgment_index < len(matched_rows):
+                ordinal, match_row = matched_rows[judgment_index]
+            note = _note_for_row(
+                reference_notes,
+                match_row,
+                ordinal,
+                case_id=judgment.case_id or "",
+            )
+            if note:
+                judgment = judgment.model_copy(update={
+                    "analysis": append_report_note(judgment.analysis, note),
+                })
+            updated_judgments.append(judgment)
+        judgments = updated_judgments
     total = len(judgments)
 
     # Per-status counts
@@ -57,8 +103,13 @@ def generate_reverse_report(
     # ── Match-layer 无匹配 (never sent to AI) ──
     no_match_judgments: list[ReverseJudgmentResult] = []
     if match_output:
-        for r in match_output.results:
+        for row_index, r in enumerate(match_output.results):
             if r.match_type == "无匹配":
+                analysis = r.summary or "匹配层未在EoICD中找到对应的信号定义，建议人工确认。"
+                if reference_notes:
+                    note = _note_for_row(reference_notes, r, row_index)
+                    if note:
+                        analysis = append_report_note(analysis, note)
                 no_match_judgments.append(ReverseJudgmentResult(
                     case_id=f"NOMATCH-{len(no_match_judgments) + 1:04d}",
                     hlr_id=r.hlr_id,
@@ -67,7 +118,7 @@ def generate_reverse_report(
                     matched_profiles_summary=[],
                     match_evidence={k: v for k, v in r.match_evidence.items() if k != "top_scores"},
                     coverage_status="无匹配",
-                    analysis=r.summary or "匹配层未在EoICD中找到对应的信号定义，建议人工确认。",
+                    analysis=analysis,
                     confidence=0.0,
                 ))
 
@@ -112,12 +163,22 @@ def generate_reverse_report(
 def generate_consensus_reverse_report(
     consensus_out: ConsensusOutput,
     match_output: ReverseMatchOutput | None = None,
+    reference_notes=None,
 ) -> ReverseJudgmentOutput:
     """Generate reverse report from consensus review results.
 
     Maps ConsensusResult fields to ReverseJudgmentResult for backward-compatible
     output format, augmented with consensus metadata (star ratings, agreement).
     """
+    matched_rows = (
+        [
+            (row_index, row)
+            for row_index, row in enumerate(match_output.results)
+            if row.match_type in ("已匹配", "待确定")
+        ]
+        if match_output is not None else []
+    )
+
     # ── Per-status counts ──
     status_counts: dict[str, int] = {}
     for c in consensus_out.results:
@@ -133,12 +194,26 @@ def generate_consensus_reverse_report(
 
     # ── Convert to ReverseJudgmentResult for output compatibility ──
     converted: list[ReverseJudgmentResult] = []
-    for c in consensus_out.results:
+    for consensus_index, c in enumerate(consensus_out.results):
+        analysis = c.final_analysis
+        if reference_notes:
+            match_row = None
+            ordinal = consensus_index
+            if consensus_index < len(matched_rows):
+                ordinal, match_row = matched_rows[consensus_index]
+            note = _note_for_row(
+                reference_notes,
+                match_row,
+                ordinal,
+                case_id=c.case_id,
+            )
+            if note:
+                analysis = append_report_note(analysis, note)
         converted.append(ReverseJudgmentResult(
             case_id=c.case_id,
             coverage_status=c.final_coverage_status,
             difference_type="",
-            analysis=c.final_analysis,
+            analysis=analysis,
             confidence=c.confidence,
             # Preserve consensus metadata in match_evidence
             match_evidence={
@@ -152,7 +227,7 @@ def generate_consensus_reverse_report(
     pending_review: list[dict] = []
     no_match_judgments: list[ReverseJudgmentResult] = []
     if match_output:
-        for r in match_output.results:
+        for row_index, r in enumerate(match_output.results):
             if r.match_type in ("待确定", "无匹配"):
                 pending_review.append({
                     "hlr_id": r.hlr_id,
@@ -161,6 +236,11 @@ def generate_consensus_reverse_report(
                     "summary": r.summary,
                 })
             if r.match_type == "无匹配":
+                analysis = r.summary or "匹配层未在EoICD中找到对应的信号定义，建议人工确认。"
+                if reference_notes:
+                    note = _note_for_row(reference_notes, r, row_index)
+                    if note:
+                        analysis = append_report_note(analysis, note)
                 no_match_judgments.append(ReverseJudgmentResult(
                     case_id=f"NOMATCH-{len(no_match_judgments) + 1:04d}",
                     hlr_id=r.hlr_id,
@@ -168,7 +248,7 @@ def generate_consensus_reverse_report(
                     signal_category=r.signal_category,
                     matched_profiles_summary=[],
                     coverage_status="无匹配",
-                    analysis=r.summary or "匹配层未在EoICD中找到对应的信号定义，建议人工确认。",
+                    analysis=analysis,
                     confidence=0.0,
                 ))
 

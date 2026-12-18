@@ -23,6 +23,10 @@ from app.v4.matching.hlr_classifier import (
     extract_bit_value_assertions,
 )
 from app.v4.models import ReverseCase, ReverseJudgmentResult
+from app.v4.reference_integration.prompt_section import (
+    reference_context_for_case,
+    render_reference_prompt_section,
+)
 
 # 调用参数指纹：既用于实际调用，也编入缓存 key（llm_cache.compute_key）。
 # 改这里 ⇒ key 变化 ⇒ 旧缓存自动失效。
@@ -529,7 +533,11 @@ def _build_reverse_user_prompt(case: ReverseCase) -> str:
     else:
         parts.append("请以 EoICD 信号块为基准，判断其定义的接口要求是否在 SWHLR 中得到了正确落实，并输出 JSON。")
 
-    return "\n".join(parts)
+    prompt = "\n".join(parts)
+    section = render_reference_prompt_section(reference_context_for_case(case))
+    if section:
+        return prompt + "\n\n" + section
+    return prompt
 
 
 def _http_error_type(status: int) -> str:

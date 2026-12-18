@@ -158,6 +158,9 @@ def filter_matched_blocks(
     match_data: dict,
     hlr_labels: Optional[dict] = None,
     block_index: Optional[dict] = None,
+    *,
+    result_keys: Optional[list[str]] = None,
+    match_texts: Optional[dict[str, str]] = None,
 ) -> dict:
     """原地处理 reverse_matches.json 数据：过滤无关 block + 从完整 ICD 补采漏采信号。
 
@@ -178,13 +181,34 @@ def filter_matched_blocks(
             labels = inner
 
     results = match_data.get("results", [])
-    for r in results:
+    for idx, r in enumerate(results):
+        unit_key = ""
+        if result_keys is not None:
+            if isinstance(result_keys, (list, tuple)) and idx < len(result_keys):
+                unit_key = result_keys[idx] if isinstance(result_keys[idx], str) else ""
+            elif isinstance(result_keys, dict):
+                for candidate in (r.get("hlr_id"), idx, str(idx)):
+                    if candidate in result_keys:
+                        unit_key = result_keys[candidate]
+                        break
+        if not unit_key:
+            unit_key = r.get("internal_key") or r.get("hlr_id", "")
+        if result_keys is not None:
+            r["internal_key"] = unit_key
+
         # 内部接口（内部通道 / 内部总线）是有意判无匹配，不得被精确补采或
         # 同义词补采重新拉入 Block。
         if is_internal_match_evidence(r.get("match_evidence")):
             continue
-        content = r.get("hlr_content", "")
-        label = _to_label_dict(labels.get(r.get("hlr_id", "")))
+        # Matching uses the analysis copy (with confirmed constraints) while
+        # the original display content in hlr_content is never rewritten.
+        analysis = ""
+        if isinstance(match_texts, dict):
+            analysis = match_texts.get(unit_key, "")
+            if not isinstance(analysis, str):
+                analysis = ""
+        content = analysis or r.get("hlr_content", "")
+        label = _to_label_dict(labels.get(unit_key))
         names = hlr_signal_names(content, label)
         keys = r.get("matched_profile_keys", []) or []
         kept = [k for k in keys if keep_block_key(k, names)]

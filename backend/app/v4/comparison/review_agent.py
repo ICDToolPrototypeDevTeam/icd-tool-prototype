@@ -19,6 +19,7 @@ from app.v4.models import (
     MultiJudgeResult,
 )
 from app.v4.prompts import load_prompt
+from app.v4.reference_integration.prompt_section import render_reference_prompt_section
 
 
 # ADR-004 v2: 12 个关键字段，minority 涉及则触发 2★
@@ -45,6 +46,7 @@ def review_judgments(
     tracker=None,
     case_concurrency: int | None = None,
     dynamic: DynamicConcurrency | None = None,
+    reference_context_by_case_id: dict[str, dict] | None = None,
 ) -> ConsensusOutput:
     """Review per-case multi-agent judgments and produce consensus.
 
@@ -78,7 +80,12 @@ def review_judgments(
     model = resolve_model(CONSENSUS_PROVIDER) if cache is not None else ""
 
     def _review_one(mr: MultiJudgeResult) -> tuple[ConsensusResult, bool]:
-        user_prompt = _build_review_user_prompt(mr)
+        ref_ctx = (
+            reference_context_by_case_id.get(mr.case_id)
+            if reference_context_by_case_id
+            else None
+        )
+        user_prompt = _build_review_user_prompt(mr, reference_context=ref_ctx)
         key = (
             compute_key(
                 kind=KIND_CONSENSUS,
@@ -155,7 +162,10 @@ def review_judgments(
     )
 
 
-def _build_review_user_prompt(mr: MultiJudgeResult) -> str:
+def _build_review_user_prompt(
+    mr: MultiJudgeResult,
+    reference_context: dict | None = None,
+) -> str:
     """Present all judgments for one case to the review agent."""
     parts = []
     parts.append(f"## 案例: {mr.case_id}")
@@ -179,7 +189,11 @@ def _build_review_user_prompt(mr: MultiJudgeResult) -> str:
         parts.append("")
 
     parts.append("请综合以上结果，输出共识判定 JSON。")
-    return "\n".join(parts)
+    prompt = "\n".join(parts)
+    section = render_reference_prompt_section(reference_context)
+    if section:
+        return prompt + "\n\n" + section
+    return prompt
 
 
 def _call_review_api(

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import sys
 import textwrap
@@ -76,6 +77,17 @@ from app.v4.parsers import create_hlr_parser
 from app.v4.parsers.zip_entry_normalize import ensure_standard_zip
 from app.v4.profiles.base import ControllerProfile, TraceabilityConfig
 from app.v4.profiles import apply_hlr_preprocess_hook
+from app.v4.reference_integration import store as reference_store
+from app.v4.reference_integration.aggregate import aggregate_reference_stage
+from app.v4.reference_integration.keys import analysis_text, req_internal_key
+from app.v4.reference_integration.options import normalize_reference_options
+from app.v4.reference_integration.prompt_section import review_context_by_case_id
+from app.v4.reference_integration.report_view import (
+    build_reference_notes,
+    build_safe_reference_summary,
+)
+from app.v4.reference_integration.resolution import run_reference_stage
+from app.v4.reference_integration.units import build_reference_units
 from app.v4.traceability import build_trace_index, name_to_block_key
 
 
@@ -249,14 +261,7 @@ def _parse_hlr(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # 解析登记（parse_warnings）与术语表（terms）仅在非空时写入 JSON：没有
     # 对应维度的文档，产物与改动前逐字节一致。
-    exclude: set[str] = set()
-    if not result.parse_warnings:
-        exclude.add("parse_warnings")
-    if not result.terms:
-        exclude.add("terms")
-    text = result.model_dump_json(
-        indent=2, ensure_ascii=False, exclude=exclude or None
-    )
+    text = reference_store.serialize_hlr_output(result)
     _write_text_atomic(output_path, text)
 
     print(f"  Output: {output_path}")
@@ -304,10 +309,11 @@ def match_reverse_per_hlr(
 
     all_results: list = []
     for hlr in hlr_requirements:
-        eoicd_subset = per_hlr_eoicd.get(hlr.requirement_id, [])
+        unit_key = req_internal_key(hlr)
+        eoicd_subset = per_hlr_eoicd.get(unit_key, [])
         single_hlr_labels = (
-            {hlr.requirement_id: hlr_labels[hlr.requirement_id]}
-            if hlr.requirement_id in hlr_labels
+            {unit_key: hlr_labels[unit_key]}
+            if unit_key in hlr_labels
             else {}
         )
         out = _match_reverse(
@@ -412,11 +418,13 @@ def _match_reverse_with_trace(
     hlr_traced_blocks: dict[str, set[str]] = {}
 
     for hlr in hlr_requirements:
+        # Traceability lookup remains by the original HLR display id; grouping
+        # and result maps use the unique unit key so duplicate ids never merge.
         traced_blocks = trace_index.hlr_to_blocks.get(hlr.requirement_id)
         if traced_blocks:
             group_a_hlrs.append(hlr)
             all_traced_block_keys.update(traced_blocks)
-            hlr_traced_blocks[hlr.requirement_id] = traced_blocks
+            hlr_traced_blocks[req_internal_key(hlr)] = traced_blocks
         else:
             group_b_hlrs.append(hlr)
 
@@ -424,8 +432,8 @@ def _match_reverse_with_trace(
     print(f"  Group B (fallback):  {len(group_b_hlrs)} SWHLRs")
     print(f"  Union traced block_keys: {len(all_traced_block_keys)}")
 
-    group_a_ids = {h.requirement_id for h in group_a_hlrs}
-    group_b_ids = {h.requirement_id for h in group_b_hlrs}
+    group_a_ids = {req_internal_key(h) for h in group_a_hlrs}
+    group_b_ids = {req_internal_key(h) for h in group_b_hlrs}
 
     # Issue #74 (RPDU): opt-in per-HLR prefilter pool. AMS/FGMC/HSCU keep
     # legacy union-pool semantics (``profile.prefilter_per_hlr`` defaults
@@ -482,13 +490,15 @@ def _match_reverse_with_trace(
         # 内部接口条目（内部通道 / 内部总线）是有意判无匹配，不应触发
         # 全量 EoICD 重试。
         fallback_ids = {
-            r.hlr_id
+            (r.internal_key or r.hlr_id)
             for r in result_a.results
             if r.match_type == "无匹配"
             and not is_internal_match_evidence(r.match_evidence)
         }
         if fallback_ids:
-            fallback_hlrs = [h for h in group_a_hlrs if h.requirement_id in fallback_ids]
+            fallback_hlrs = [
+                h for h in group_a_hlrs if req_internal_key(h) in fallback_ids
+            ]
             print(f"  Prefilter fallback: {len(fallback_hlrs)} SWHLR(s) retrying on full EoICD")
             result_fb = match_reverse(
                 fallback_hlrs,
@@ -496,10 +506,14 @@ def _match_reverse_with_trace(
                 eoicd_requirements,
                 profile=profile,
             )
-            # Replace the failed results with fallback results
-            fb_map = {r.hlr_id: r for r in result_fb.results}
+            # Replace the failed results with fallback results (keyed by unit
+            # key, never by display hlr_id, so duplicate ids are not collapsed).
+            fb_map = {
+                (r.internal_key or r.hlr_id): r for r in result_fb.results
+            }
             result_a.results = [
-                fb_map.get(r.hlr_id, r) for r in result_a.results
+                fb_map.get((r.internal_key or r.hlr_id), r)
+                for r in result_a.results
             ]
             print(f"  After fallback — Group A stats: {_count_match_types(result_a.results)}")
     else:
@@ -1048,6 +1062,9 @@ def run_reverse_pipeline(
     profile: ControllerProfile | None = None,
     refine: bool = False,
     dynamic: DynamicConcurrency | None = None,
+    reference_options: dict | None = None,
+    attachment_snapshots: list[dict] | None = None,
+    main_snapshot: dict | None = None,
 ) -> PipelineResult:
     """Run reverse pipeline: parse → label → match → judge → report.
 
@@ -1074,6 +1091,13 @@ def run_reverse_pipeline(
     # eagerly so any registry/load error surfaces before the long-running
     # parse/label steps.
     resolved_profile = _resolve_profile(profile)
+    reference_enabled = bool(
+        reference_options is not None
+        and normalize_reference_options(reference_options)["enabled"]
+    )
+    if reference_enabled and hlr.suffix.lower() == ".json":
+        raise ValueError("reference_resolution_requires_source_hlr")
+    reference_stage = None
 
     # Step 1: Parse
     print("=" * 50)
@@ -1102,6 +1126,21 @@ def run_reverse_pipeline(
         print(f"  [skip] Using cached SWHLR JSON: {hlr}")
         hlr_data = json.loads(hlr.read_text(encoding="utf-8"))
         hlr_out = HLROutput(**hlr_data)
+    elif reference_enabled:
+        stage = run_reference_stage(
+            hlr_path=hlr,
+            profile=resolved_profile,
+            attachment_snapshots=attachment_snapshots or [],
+            main_snapshot=main_snapshot,
+            options=reference_options,
+            job_dir=output_dir.parent,
+            output_dir=output_dir,
+            job_id=str(getattr(job, "job_id", None) or "unknown"),
+            invoke=None,
+            check_cancel=raise_if_cancelled,
+        )
+        hlr_out = stage.baseline_hlr_out
+        reference_stage = stage
     else:
         hlr_out = _parse_hlr(
             hlr,
@@ -1110,6 +1149,58 @@ def run_reverse_pipeline(
         )
 
     raise_if_cancelled()
+
+    # Reference integration: build runtime analysis units once after the
+    # single parse stage.  Without any reference effect the original
+    # requirement objects, prompt text, labels and serialized files stay
+    # byte-identical to the legacy path.
+    reference_contexts: dict[str, dict] | None = None
+    reference_match_texts: dict[str, str] | None = None
+    reference_digest: str | None = None
+    reference_units = None
+    pipeline_hlrs = hlr_out.requirements
+    if reference_stage is not None and reference_stage.resolution is not None:
+        reference_units = build_reference_units(
+            baseline_hlr_out=reference_stage.baseline_hlr_out,
+            resolution=reference_stage.resolution,
+            bundle=reference_stage.bundle,
+            options=reference_options,
+            attachments=attachment_snapshots or [],
+            permissions=None,
+            main_snapshot=main_snapshot,
+        )
+        if any(unit.has_effect for unit in reference_units):
+            pipeline_hlrs = [unit.requirement for unit in reference_units]
+            reference_contexts = {
+                unit.unit_key: unit.reference_context
+                for unit in reference_units
+                if unit.has_effect
+            }
+            reference_match_texts = {
+                unit.unit_key: analysis_text(unit.requirement)
+                for unit in reference_units
+            }
+            digest_payload = [
+                {
+                    "unit_key": unit.unit_key,
+                    "req_key": unit.req_key,
+                    "group_id": unit.group_id,
+                    "hlr_id": unit.hlr_id,
+                    "ordinal": unit.ordinal,
+                    "content": unit.requirement.content,
+                    "analysis_text": analysis_text(unit.requirement),
+                    "reference_context": unit.reference_context,
+                    "has_effect": unit.has_effect,
+                }
+                for unit in reference_units
+            ]
+            canonical = json.dumps(
+                digest_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            reference_digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     # Document glossary/terminology index: case-scoped hits are attached to
     # the judge cases below.  An empty index leaves every prompt unchanged.
@@ -1139,15 +1230,16 @@ def run_reverse_pipeline(
     job.update(JobStatus.RUNNING, "Step 2/6: SWHLR AI labeling")
     labels_cache = output_dir / "hlr_labels.json"
     hlr_labels = label_hlrs(
-        hlr_out.requirements,
+        pipeline_hlrs,
         cache_path=labels_cache,
         profile=resolved_profile,
         cache=cache,
         tracker=tracker,
         dynamic=dynamic,
+        cache_context_digest=reference_digest,
     )
     hlr_labels = enrich_all_labels(
-        hlr_out.requirements,
+        pipeline_hlrs,
         hlr_labels,
         keywords=resolved_profile.classifier_keywords,
     )
@@ -1159,11 +1251,11 @@ def run_reverse_pipeline(
     print()
     print("=" * 50)
     if trace_dir:
-        print(f"Step 3/6: Traceability-filtered reverse matching ({len(hlr_out.requirements)} SWHLR → {len(eoicd_out.requirements)} EoICD)")
+        print(f"Step 3/6: Traceability-filtered reverse matching ({len(pipeline_hlrs)} SWHLR → {len(eoicd_out.requirements)} EoICD)")
         print("=" * 50)
         job.update(JobStatus.RUNNING, "Step 3/6: Traceability-filtered reverse matching")
         match_result = _match_reverse_with_trace(
-            hlr_out.requirements,
+            pipeline_hlrs,
             hlr_labels,
             eoicd_out.requirements,
             trace_dir,
@@ -1171,11 +1263,11 @@ def run_reverse_pipeline(
             profile=resolved_profile,
         )
     else:
-        print(f"Step 3/6: Reverse matching ({len(hlr_out.requirements)} SWHLR → {len(eoicd_out.requirements)} EoICD)")
+        print(f"Step 3/6: Reverse matching ({len(pipeline_hlrs)} SWHLR → {len(eoicd_out.requirements)} EoICD)")
         print("=" * 50)
         job.update(JobStatus.RUNNING, "Step 3/6: Reverse matching")
         match_result = match_reverse(
-            hlr_out.requirements,
+            pipeline_hlrs,
             hlr_labels,
             eoicd_out.requirements,
             profile=resolved_profile,
@@ -1197,11 +1289,16 @@ def run_reverse_pipeline(
         print("=" * 50)
         job.update(JobStatus.RUNNING, "Refine: 过滤无关 EoICD Block + 补采")
         from app.v4.refine.runner import run_pipeline_refined_stage
+        refine_kwargs = {}
+        if reference_contexts:
+            refine_kwargs["reference_contexts"] = reference_contexts
+            refine_kwargs["match_texts"] = reference_match_texts
         match_result, cases = run_pipeline_refined_stage(
             eoicd_out=eoicd_out,
             hlr_labels=hlr_labels,
             match_result=match_result,
             output_dir=output_dir,
+            **refine_kwargs,
         )
         match_path.write_text(  # 覆盖写过滤后的 reverse_matches.json
             match_result.model_dump_json(indent=2, ensure_ascii=False),
@@ -1220,9 +1317,14 @@ def run_reverse_pipeline(
         )
         block_index: dict[str, ICDBlock] = {b.block_key: b for b in blocks}
 
-        cases = build_reverse_cases(match_result, block_index)
+        cases = build_reverse_cases(
+            match_result,
+            block_index,
+            reference_contexts=reference_contexts,
+        )
 
     attach_glossary_hits(cases, glossary_index)
+    review_contexts_by_case = review_context_by_case_id(cases) or None
     glossary_case_count = sum(1 for case in cases if case.glossary_hits)
     if glossary_case_count:
         print(
@@ -1288,7 +1390,11 @@ def run_reverse_pipeline(
     raise_if_cancelled()
     job.update(JobStatus.RUNNING, "Step 5/6: Review agent consensus")
     consensus_out = review_judgments(
-        multi_out.results, cache=cache, tracker=tracker, dynamic=dynamic
+        multi_out.results,
+        cache=cache,
+        tracker=tracker,
+        dynamic=dynamic,
+        reference_context_by_case_id=review_contexts_by_case,
     )
     consensus_out = _apply_degradation_review(consensus_out, ctx)
     consensus_path = output_dir / "consensus_results.json"
@@ -1344,6 +1450,7 @@ def run_reverse_pipeline(
                 tag="consensus(5.6)",
                 tracker=tracker,
                 dynamic=dynamic,
+                reference_context_by_case_id=review_contexts_by_case,
             )
             for case_id, cr in zip(target_ids, new_consensus.results):
                 consensus_map[case_id] = cr
@@ -1370,6 +1477,63 @@ def run_reverse_pipeline(
         print("  No cases re-reviewed, skipping consensus update")
         print(f"  Summary: {consensus_out.summary}")
 
+    # Reference aggregation: merge all runtime units of one original
+    # requirement into one logical match/case/consensus row and enforce the
+    # conservative evidence gate.  No reference effect keeps legacy products.
+    reference_notes = None
+    if reference_units is not None and any(
+        getattr(unit, "has_effect", False) for unit in reference_units
+    ):
+        merged_stage = aggregate_reference_stage(
+            units=reference_units,
+            match_result=match_result,
+            cases=cases,
+            multi_out=multi_out,
+            consensus_out=consensus_out,
+            resolution=getattr(reference_stage, "resolution", None),
+            attachments=attachment_snapshots or [],
+            coverage=None,
+            degradation_ctx=ctx,
+        )
+        match_result = merged_stage.match_output
+        cases = merged_stage.cases
+        multi_out = merged_stage.multi_out
+        consensus_out = merged_stage.consensus_out
+        reference_notes = build_reference_notes(
+            units=reference_units,
+            resolution=getattr(reference_stage, "resolution", None),
+            attachments=attachment_snapshots or [],
+            coverage=merged_stage.coverage,
+            merged_notes=merged_stage.reference_notes_by_req,
+            main_snapshot=main_snapshot,
+        ) or None
+        match_path = output_dir / "reverse_matches.json"
+        match_path.write_text(
+            match_result.model_dump_json(indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        multi_path = output_dir / "multi_judge_results.json"
+        multi_path.write_text(
+            multi_out.model_dump_json(indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        consensus_path = output_dir / "consensus_results.json"
+        consensus_data = json.loads(
+            consensus_out.model_dump_json(indent=2, ensure_ascii=False)
+        )
+        consensus_data["degradation"] = ctx.to_summary()
+        consensus_path.write_text(
+            json.dumps(consensus_data, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        safe_stats = merged_stage.statistics or {}
+        print(
+            "  [reference] merged: "
+            f"requirements={safe_stats.get('total_requirements', 0)} "
+            f"cases={safe_stats.get('merged_cases', 0)} "
+            f"status_counts={safe_stats.get('final_status_counts', {})}"
+        )
+
     # Step 6: Report (uses re-reviewed multi_judge + re-computed consensus)
     print()
     print("=" * 50)
@@ -1384,6 +1548,7 @@ def run_reverse_pipeline(
     report = generate_consensus_reverse_report(
         consensus_out,
         match_output=match_result,
+        reference_notes=reference_notes,
     )
     report_path = output_dir / "reverse_report.json"
     report_path.write_text(
@@ -1416,6 +1581,7 @@ def run_reverse_pipeline(
             subscriber_file=subscriber.name if subscriber is not None else "",
             system_name=system_name,
             cache=cache,
+            reference_notes=reference_notes,
         )
         analysis_data_path = output_dir / ANALYSIS_REPORT_DATA_FILENAME
         _write_text_atomic(
@@ -1448,6 +1614,7 @@ def run_reverse_pipeline(
                 analysis_report_data,
                 output_dir / "EoICD与SWHLR不一致问题清单.xlsx",
                 total_tokens=token_snapshot,
+                reference_notes=reference_notes,
             )
         except Exception as exc:  # noqa: BLE001 — 新报告失败不影响其余 5 份产物
             print(
@@ -1473,6 +1640,7 @@ def run_reverse_pipeline(
             hlr_file=hlr_file_name,
             publisher_file=publisher.name if publisher is not None else "",
             subscriber_file=subscriber.name if subscriber is not None else "",
+            reference_notes=reference_notes,
         )
 
     print("  → 多模型报告")
@@ -1486,6 +1654,7 @@ def run_reverse_pipeline(
         hlr_file=hlr_file_name,
         publisher_file=publisher.name if publisher is not None else "",
         subscriber_file=subscriber.name if subscriber is not None else "",
+        reference_notes=reference_notes,
     )
 
     print()
@@ -1494,6 +1663,13 @@ def run_reverse_pipeline(
     clock.mark("Step 6/6: Generating report")
     report_progress(force_flush=True)
     job.update(JobStatus.COMPLETED, "Reverse pipeline complete")
+    reference_summary = None
+    if reference_enabled:
+        # 最终判定口径以合并后的 reference_notes 为准，避免 resolution 阶段
+        # 的旧计数覆盖模型权限/无匹配等最终门控结果。
+        reference_summary = build_safe_reference_summary(
+            {"enabled": True}, reference_notes
+        )
     return PipelineResult(
         parsed_count=len(hlr_out.requirements),
         match_count=len(match_result.results),
@@ -1503,4 +1679,5 @@ def run_reverse_pipeline(
         # 12 万条时峰值 +163~247MB（BUG-20260923-008）
         eoicd_count=eoicd_out.total_after_dedup,
         hlr_count=len(hlr_out.requirements),
+        reference_summary=reference_summary,
     )

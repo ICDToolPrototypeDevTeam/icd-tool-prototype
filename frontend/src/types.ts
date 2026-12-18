@@ -1,5 +1,12 @@
 export type PageState = 'upload' | 'processing' | 'success' | 'error';
 
+/** 引用解析增强：单个附件的分析/模型/报告权限（默认全 false）。 */
+export interface AttachmentPermissions {
+  selected: boolean;
+  model_allowed: boolean;
+  report_allowed: boolean;
+}
+
 export interface FileItem {
   id: string;
   name: string;
@@ -8,6 +15,8 @@ export interface FileItem {
   file?: File;
   /** 该文件的密级（上传时手选）；空串 / 未设置 = 尚未选择 */
   securityLevel?: SecurityLevel | '';
+  /** 仅“参与引用解析增强”的附件使用；未设置等同全 false */
+  attachmentOptions?: AttachmentPermissions;
 }
 
 /** 单个上传文件的密级（随任务保存，用于历史 / 结果展示）。 */
@@ -113,6 +122,17 @@ export interface V4JobListItem {
   owner_username?: string | null
 }
 
+/** 引用解析增强安全摘要（仅计数/原因码，无证据正文、文件名或路径）。 */
+export interface V4ReferenceSummary {
+  enabled: boolean
+  affected_count?: number
+  resolved_count?: number
+  gap_count?: number
+  critical_unresolved_count?: number
+  gap_reason_counts?: Record<string, number>
+  all_verified?: boolean
+}
+
 export interface V4JobResultResponse {
   job_id: string
   status: string
@@ -142,6 +162,8 @@ export interface V4JobResultResponse {
   security_levels?: V4FileSecurityLevel[] | null
   /** 密级汇总文案（去重）；未设置时为「未设置」 */
   security_level_label?: string
+  /** 引用解析增强安全摘要；未启用或旧任务为 null/缺省 */
+  reference_summary?: V4ReferenceSummary | null
 }
 
 // ========== V4 Forward (Completeness) Types ==========
