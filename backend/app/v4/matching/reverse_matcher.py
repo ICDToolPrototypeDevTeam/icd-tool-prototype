@@ -44,6 +44,7 @@ from app.v4.models import (
     EoICDRequirement,
 )
 from app.v4.profiles.base import ControllerProfile, MatcherEnhancementConfig
+from app.v4.reference_integration.keys import analysis_text, display_text, req_internal_key
 
 # ── Scoring constants ────────────────────────────────────────────────
 
@@ -196,7 +197,8 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
     """Build an enriched HLR profile from requirement + AI label + classifier extraction."""
     # Pre-compute Chinese→English token injection
     cn_english_tokens: set[str] = set()
-    content_text = hlr.content or ""
+    analysis = analysis_text(hlr)
+    content_text = analysis or ""
     for kw in lbl.signal_keywords_set:
         if _has_chinese(kw):
             for cn_word, en_tokens in CN_SIGNAL_KEYWORD_MAP.items():
@@ -212,7 +214,7 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
     # 再合并正则提取结果，统一成 L<num> 并去重。
     labels: list[str] = []
     seen_labels: set[str] = set()
-    for raw_label in [*lbl.labels, *extract_labels(hlr.content)]:
+    for raw_label in [*lbl.labels, *extract_labels(analysis)]:
         label = raw_label.strip().upper()
         if not label:
             continue
@@ -222,7 +224,7 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
             seen_labels.add(label)
             labels.append(label)
 
-    signal_category = classify_hlr(hlr.content)
+    signal_category = classify_hlr(analysis)
     # 表格式 SWHLR 的 LABEL 列只有裸数字时，classify_hlr 会落到
     # A429隐式/逻辑非通信；既然 labeler 已给出 label，应走 A429 显式路径。
     if labels and signal_category in ("A429隐式", "逻辑/非通信"):
@@ -230,13 +232,13 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
 
     return HLRMatchProfile(
         hlr_id=hlr.requirement_id,
-        content=hlr.content,
+        content=analysis,
 
         signal_category=signal_category,
         labels=labels,
-        bit_fields=extract_bit_fields(hlr.content),
-        sdi_value=extract_sdi(hlr.content),
-        extracted_direction=extract_direction(hlr.content),
+        bit_fields=extract_bit_fields(analysis),
+        sdi_value=extract_sdi(analysis),
+        extracted_direction=extract_direction(analysis),
 
         bus_types=lbl.bus_types_set,
         devices=lbl.devices_set,
@@ -1132,17 +1134,20 @@ def match_reverse(
     matched_block_keys: set[str] = set()
 
     for hlr in hlr_reqs:
-        lbl = hlr_labels.get(hlr.requirement_id)
+        unit_key = req_internal_key(hlr)
+        lbl = hlr_labels.get(unit_key)
 
         # 内部接口前置过滤：内部通道（AMS 跨通道数据）与内部串行总线
         # （全控制器共享：RS422/SCI/串口等）都不在 EoICD Pub/Sub 表中，
         # 按 Label 号命中的 Block 信号名/位定义无法对应。直接按“无匹配 +
         # 内部接口标注”处理，不进入 Block 评分，也不计入
-        # matched_block_keys；未标注 HLR 同样适用。
+        # matched_block_keys；未标注 HLR 同样适用。该判断只使用原始正文，
+        # 以免引用补充背景词误触发内部通道/总线过滤。
+        original_content = display_text(hlr)
         internal_kind = ""
-        if is_internal_channel_requirement(hlr.content, enhancements):
+        if is_internal_channel_requirement(original_content, enhancements):
             internal_kind = "channel"
-        elif is_internal_bus_requirement(hlr.content, enhancements):
+        elif is_internal_bus_requirement(original_content, enhancements):
             internal_kind = "bus"
         if internal_kind:
             prof = build_hlr_profile(hlr, lbl) if lbl is not None else None
@@ -1164,6 +1169,7 @@ def match_reverse(
             results.append(HLRCoverageResult(
                 hlr_id=hlr.requirement_id,
                 hlr_content=hlr.content,
+                internal_key=unit_key,
                 hlr_rationale=hlr.rationale,
                 signal_category=cat,
                 match_type="无匹配",
@@ -1179,6 +1185,7 @@ def match_reverse(
             results.append(HLRCoverageResult(
                 hlr_id=hlr.requirement_id,
                 hlr_content=hlr.content,
+                internal_key=unit_key,
                 hlr_rationale=hlr.rationale,
                 match_type="无匹配",
                 overall="unmatched",
@@ -1325,6 +1332,7 @@ def match_reverse(
         results.append(HLRCoverageResult(
             hlr_id=hlr.requirement_id,
             hlr_content=hlr.content,
+            internal_key=unit_key,
             hlr_rationale=hlr.rationale,
             signal_category=cat,
             match_type=match_type,

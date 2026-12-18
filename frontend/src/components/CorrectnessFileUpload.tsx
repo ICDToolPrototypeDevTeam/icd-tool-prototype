@@ -1,6 +1,6 @@
 import { useRef, type ReactNode } from 'react'
 import { Eye, FileSpreadsheet, FileText, FolderOpen, Paperclip, X } from 'lucide-react'
-import type { FileItem, SecurityLevel } from '../types'
+import type { AttachmentPermissions, FileItem, SecurityLevel } from '../types'
 import FilePreview from './FilePreview'
 import FileSecurityLevelSelect from './FileSecurityLevelSelect'
 
@@ -11,8 +11,12 @@ interface Props {
   eoicdPublisherFile: FileItem | null
   eoicdSubscriberFile: FileItem | null
   traceabilityFiles: FileItem[]
-  /** 任务附件：只随任务保存，不参与任何解析（仅管理员可在历史结果页下载） */
+  /** 任务附件：默认只随任务保存，不参与任何解析（仅管理员可在历史结果页下载） */
   attachmentFiles: FileItem[]
+  /** 引用解析增强总开关（默认关闭；关闭时不显示/不发送逐文件权限） */
+  referenceEnabled: boolean
+  onReferenceEnabledChange: (enabled: boolean) => void
+  onAttachmentOptionsChange: (fileId: string, patch: Partial<AttachmentPermissions>) => void
   selectedPreviewFile: FileItem | null
   onHlrWordChange: (file: FileItem | null) => void
   onEoicdPublisherChange: (file: FileItem | null) => void
@@ -46,6 +50,9 @@ export default function CorrectnessFileUpload({
   eoicdSubscriberFile,
   traceabilityFiles,
   attachmentFiles,
+  referenceEnabled,
+  onReferenceEnabledChange,
+  onAttachmentOptionsChange,
   selectedPreviewFile,
   onHlrWordChange,
   onEoicdPublisherChange,
@@ -82,7 +89,7 @@ export default function CorrectnessFileUpload({
   function handleAttachments(e: React.ChangeEvent<HTMLInputElement>) {
     const files = e.target.files
     if (!files) return
-    // 附件不参与分析，也不进预览；只追加到待上传清单。
+    // 附件默认仅存档不进预览；开启引用解析增强后可按逐文件权限参与引用分析。
     const items = Array.from(files).map(makeFileItem)
     onAttachmentChange([...attachmentFiles, ...items])
   }
@@ -242,34 +249,92 @@ export default function CorrectnessFileUpload({
             )}
           </div>
 
-          {/* Attachment files (optional, multi, any type, not analyzed) */}
+          {/* Attachment files (optional, multi; archive-only by default) */}
           <div className="file-section">
             <div className="file-section__title">
               <Paperclip size={16} /> 其他支撑材料（如 DD 表） <span className="file-section__optional">选填（0-N）</span>
             </div>
+            <div style={{ fontSize: 13, margin: '4px 0 8px' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={referenceEnabled}
+                  onChange={(e) => onReferenceEnabledChange(e.target.checked)}
+                />
+                启用引用解析增强（实验）
+              </label>
+              <div className="file-section__optional" style={{ marginTop: 4 }}>
+                {referenceEnabled
+                  ? '开启后需在解析规则中显式选择系统类型；引用解析仅支持 Word（.docx）/ Excel（.xlsx），未选或未授权附件不进模型/报告。'
+                  : '附件仅随任务存档，不参与分析'}
+              </div>
+            </div>
             {attachmentFiles.length > 0 && (
               <div className="file-list">
-                {attachmentFiles.map((f) => (
-                  <div key={f.id} className="file-item">
-                    <div className="file-item__icon"><Paperclip size={18} /></div>
-                    <div className="file-item__info">
-                      <div className="file-item__name">{f.name}</div>
-                      <div className="file-item__meta">{formatSize(f.size)}</div>
+                {attachmentFiles.map((f) => {
+                  const opts: AttachmentPermissions = f.attachmentOptions ?? {
+                    selected: false,
+                    model_allowed: false,
+                    report_allowed: false,
+                  }
+                  return (
+                    <div key={f.id} className="file-item" style={{ flexWrap: 'wrap', rowGap: 6 }}>
+                      <div className="file-item__icon"><Paperclip size={18} /></div>
+                      <div className="file-item__info">
+                        <div className="file-item__name">{f.name}</div>
+                        <div className="file-item__meta">{formatSize(f.size)}</div>
+                        {referenceEnabled && (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 12, marginTop: 4 }}>
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <input
+                                type="checkbox"
+                                checked={opts.selected}
+                                onChange={(e) =>
+                                  onAttachmentOptionsChange(f.id, { selected: e.target.checked })
+                                }
+                              />
+                              参与引用分析
+                            </label>
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, opacity: opts.selected ? 1 : 0.5 }}>
+                              <input
+                                type="checkbox"
+                                disabled={!opts.selected}
+                                checked={opts.selected && opts.model_allowed}
+                                onChange={(e) =>
+                                  onAttachmentOptionsChange(f.id, { model_allowed: e.target.checked })
+                                }
+                              />
+                              允许发送模型
+                            </label>
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, opacity: opts.selected ? 1 : 0.5 }}>
+                              <input
+                                type="checkbox"
+                                disabled={!opts.selected}
+                                checked={opts.selected && opts.report_allowed}
+                                onChange={(e) =>
+                                  onAttachmentOptionsChange(f.id, { report_allowed: e.target.checked })
+                                }
+                              />
+                              允许在报告中展示
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                      <FileSecurityLevelSelect
+                        value={f.securityLevel}
+                        onChange={(level) => onFileSecurityLevelChange(f.id, level)}
+                      />
+                      <button
+                        className="file-item__remove"
+                        onClick={() =>
+                          onAttachmentChange(attachmentFiles.filter((x) => x.id !== f.id))
+                        }
+                      >
+                        <X size={14} />
+                      </button>
                     </div>
-                    <FileSecurityLevelSelect
-                      value={f.securityLevel}
-                      onChange={(level) => onFileSecurityLevelChange(f.id, level)}
-                    />
-                    <button
-                      className="file-item__remove"
-                      onClick={() =>
-                        onAttachmentChange(attachmentFiles.filter((x) => x.id !== f.id))
-                      }
-                    >
-                      <X size={14} />
-                    </button>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
             {renderUploadButton(

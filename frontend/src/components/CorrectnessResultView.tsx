@@ -160,6 +160,13 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
   const starDist = s.star_distribution || {}
   // 逐文件密级（`文件名（密级）`）；旧任务无清单时回退到汇总文案
   const fileSecurityText = fileSecurityLevelsText(data.security_levels) || data.security_level_label
+  const refSummary = data.reference_summary
+  const refReasonCodes = refSummary?.gap_reason_counts
+    ? Object.entries(refSummary.gap_reason_counts)
+        .filter(([, count]) => count > 0)
+        .map(([code, count]) => `${code}×${count}`)
+        .join('、')
+    : ''
 
   const statCards = [
     { label: 'EoICD 条目', value: s.eoicd_count.toLocaleString(), Icon: Table2, color: '#1565c0' },
@@ -177,6 +184,16 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
       {fileSecurityText && (
         <div style={{ fontSize: 13, color: '#666', marginBottom: 12 }}>
           上传文件密级：{fileSecurityText}
+        </div>
+      )}
+      {refSummary?.enabled && (refSummary.affected_count ?? 0) > 0 && (
+        <div style={{ fontSize: 13, color: '#555', marginBottom: 12 }}>
+          引用解析增强：受影响需求 {refSummary.affected_count ?? 0} · 已解决{' '}
+          {refSummary.resolved_count ?? 0} · 存在缺口 {refSummary.gap_count ?? 0}
+          {(refSummary.critical_unresolved_count ?? 0) > 0 &&
+            ` · 关键未核实 ${refSummary.critical_unresolved_count}`}
+          {refSummary.all_verified === false && ' · 存在未核实引用'}
+          {refReasonCodes && ` · 原因码：${refReasonCodes}`}
         </div>
       )}
       <TokenUsageCard totalTokens={data.token_usage?.total_tokens ?? null} mock={mock} />

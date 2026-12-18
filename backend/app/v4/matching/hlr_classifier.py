@@ -10,6 +10,7 @@ import re
 from typing import TYPE_CHECKING
 
 from app.v4.models import HLRLabel, HLRRequirement
+from app.v4.reference_integration.keys import analysis_text, req_internal_key
 
 if TYPE_CHECKING:
     from app.v4.profiles.base import ClassifierKeywords
@@ -438,7 +439,7 @@ def enrich_label(
     label: HLRLabel,
     keywords: "ClassifierKeywords | None" = None,
 ) -> HLRLabel:
-    text = hlr.content
+    text = analysis_text(hlr)
     label.signal_category = classify_hlr(text, keywords=keywords)
     label.bit_fields = extract_bit_fields(text)
     label.sdi_value = extract_sdi(text)
@@ -468,7 +469,7 @@ def enrich_all_labels(
     keywords: "ClassifierKeywords | None" = None,
 ) -> dict[str, HLRLabel]:
     for hlr in hlr_reqs:
-        lbl = ai_labels.get(hlr.requirement_id)
+        lbl = ai_labels.get(req_internal_key(hlr))
         if lbl is not None:
             enrich_label(hlr, lbl, keywords=keywords)
     return ai_labels

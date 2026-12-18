@@ -20,6 +20,7 @@ import {
   resumeJobV4,
 } from '../api'
 import type {
+  AttachmentPermissions,
   FileItem,
   HlrSchemaPayload,
   SecurityLevel,
@@ -38,8 +39,10 @@ export default function CorrectnessPage() {
   const [publisherFile, setPublisherFile] = useState<FileItem | null>(null)
   const [subscriberFile, setSubscriberFile] = useState<FileItem | null>(null)
   const [traceabilityFiles, setTraceabilityFiles] = useState<FileItem[]>([])
-  // 任务附件：只保存、不参与分析（仅管理员可在历史结果页下载）
+  // 任务附件：默认只保存、不参与分析（仅管理员可在历史结果页下载）
   const [attachmentFiles, setAttachmentFiles] = useState<FileItem[]>([])
+  // 引用解析增强总开关：默认关闭；关闭时前端不发送任何逐文件权限字段。
+  const [referenceEnabled, setReferenceEnabled] = useState(false)
   const [selectedPreviewFile, setSelectedPreviewFile] = useState<FileItem | null>(null)
   // Reverse-pipeline only: AMS / FGMC / HSCU / RPDU / generic controller profile.
   // Forward (Completeness) analysis does not use this selector.
@@ -83,6 +86,39 @@ export default function CorrectnessPage() {
     setSelectedPreviewFile(patch)
   }
 
+  /** 更新单个附件的引用权限；取消“参与引用分析”时强制清空模型/报告权限。 */
+  function handleAttachmentOptionsChange(
+    fileId: string,
+    patch: Partial<AttachmentPermissions>,
+  ) {
+    setAttachmentFiles((files) =>
+      files.map((f) => {
+        if (f.id !== fileId) return f
+        const prev = f.attachmentOptions ?? {
+          selected: false,
+          model_allowed: false,
+          report_allowed: false,
+        }
+        const next = { ...prev, ...patch }
+        if (!next.selected) {
+          next.model_allowed = false
+          next.report_allowed = false
+        }
+        return { ...f, attachmentOptions: next }
+      }),
+    )
+  }
+
+  function handleReferenceEnabledChange(enabled: boolean) {
+    setReferenceEnabled(enabled)
+    if (!enabled) {
+      // 关闭后不保留也不发送逐文件权限，回到仅存档。
+      setAttachmentFiles((files) =>
+        files.map((f) => ({ ...f, attachmentOptions: undefined })),
+      )
+    }
+  }
+
   function handleStart() {
     if (!hlrWordFile) {
       alert('请上传 SWHLR 需求文件（Word / Excel）')
@@ -114,6 +150,10 @@ export default function CorrectnessPage() {
       alert('其他系统需要先完成表格样式配置')
       return
     }
+    if (referenceEnabled && !v4ControllerProfile) {
+      alert('启用引用解析增强时请先在解析规则中选择系统类型')
+      return
+    }
 
     const formData = new FormData()
     if (hlrWordFile.file) formData.append('hlr_word_file', hlrWordFile.file)
@@ -143,13 +183,31 @@ export default function CorrectnessPage() {
       formData.append('enable_traceability_prefilter', 'true')
     }
 
-    // 附件只随任务保存，后端不会把它们交给管线。
-    attachmentFiles.forEach((f) => {
+    // 附件：关闭引用增强时保持旧表单（仅存档）；开启时按同序附加逐文件权限。
+    const uploadableAttachments = attachmentFiles.filter((f) => f.file)
+    uploadableAttachments.forEach((f) => {
       if (f.file) {
         formData.append('attachment_files', f.file)
         formData.append('attachment_files_security_levels', f.securityLevel || '')
       }
     })
+    if (referenceEnabled) {
+      formData.append('reference_options', JSON.stringify({ enabled: true }))
+      const attachmentOptions = uploadableAttachments.map((f) => {
+        const opts: AttachmentPermissions = f.attachmentOptions ?? {
+          selected: false,
+          model_allowed: false,
+          report_allowed: false,
+        }
+        const selected = !!opts.selected
+        return {
+          selected,
+          model_allowed: selected && !!opts.model_allowed,
+          report_allowed: selected && !!opts.report_allowed,
+        }
+      })
+      formData.append('attachment_files_options', JSON.stringify(attachmentOptions))
+    }
 
     job.start(
       () => analyzeFilesV4(formData),
@@ -164,6 +222,7 @@ export default function CorrectnessPage() {
     setSubscriberFile(null)
     setTraceabilityFiles([])
     setAttachmentFiles([])
+    setReferenceEnabled(false)
     setSelectedPreviewFile(null)
     setHlrSchemaPayload(null)
     setHlrCustomActive(false)
@@ -218,6 +277,9 @@ export default function CorrectnessPage() {
             eoicdSubscriberFile={subscriberFile}
             traceabilityFiles={traceabilityFiles}
             attachmentFiles={attachmentFiles}
+            referenceEnabled={referenceEnabled}
+            onReferenceEnabledChange={handleReferenceEnabledChange}
+            onAttachmentOptionsChange={handleAttachmentOptionsChange}
             selectedPreviewFile={selectedPreviewFile}
             onHlrWordChange={(f) => { setHlrWordFile(f); if (f) setSelectedPreviewFile(f) }}
             onEoicdPublisherChange={(f) => { setPublisherFile(f); if (f) setSelectedPreviewFile(f) }}

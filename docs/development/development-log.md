@@ -5621,3 +5621,73 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
 
 1. 在完整依赖环境跑全量回归，并上传真实完整任务走一遍 4 份 Excel 下载与 Excel 客户端打开验证。
 2. 用不同控制器的真实任务复核待确认关键句提取与 ICD 信息长度/行高，必要时调整列宽或块展示上限。
+
+## 2026-12-18 反向管线引用增强 P0：按 A 确认回复完成 B-1～B-7 修复（Issue 待补）
+
+### 任务目标
+
+依据 A《A 对 B 核实回复的确认回复》（v0.1，2026-12-18）确认的范围，完成反向管线引用增强 P0 的 B 侧修复与文档更新；仅处理 B-1～B-7/B-6（C01）冻结口径，不实施 P1，不修改 A 目录/A 实现，不执行 Git 协作操作。当前工作区不存在 A 模块与 A 测试，因此本轮验证限定为 B 离线单测与前端构建，不宣称真实 A+B 联调或 C01–C11 全部通过。
+
+### 完成内容
+
+1. **B-1（仅加固测试）**：A 已撤回原 Critical；新增混合 effect/无 effect 且 `cases` 顺序与单元顺序不同的回归测试，验证匹配/裁判/共识/报告备注对齐。
+2. **B-2（已修复）**：`partial` 引用的已确认证据按模型/报告权限投影并进入约束处理；保留 `PARTIAL` 缺失缺口、`critical=True` 与保守门控，受限证据不泄漏；补充模型/报告/聚合回归。
+3. **B-3/B-7（已修复）**：扩展安全 locator 白名单支持 Word 严格整数 `table_index>=0`、`row/col/header_row/header_col>=1`（拒绝 bool/字符串/浮点/越界）；`reference_evidence.json` 候选保留白名单字段，原 `assertions[].locator`/`chain[]` 保留；报告 `_render_location` 输出 Word 表/行/列/表头，Excel 格式化保持不变；补证据视图/落盘、备注、报告 JSON/分析报告/三份 Excel 回读断言。
+4. **B-4（已同步）**：B-P0 示例与 B 测试夹具更新为冻结短键形状 `{"schema_version":"1","versions":{"schema_version":"1","parse":"...","resolve":"...","prompt":"..."}}`；断言嵌套 `schema_version` 参与解析指纹，A `SCHEMA_VERSION` 变化触发解析/消解失效重建；长键别名仅保留内部兼容。
+5. **B-5（已修复）**：`build_reference_units`/`build_reference_notes` 增加 `main_snapshot`，管线透传；units/report 优先用 `main_snapshot["name"]` 覆盖主文档显示名，缺失时保留 bundle 名称兜底；补单测与管线 AST 接线回归。
+6. **B-6/C01（已修复/确认）**：前端结果页摘要行条件改为 `refSummary?.enabled && (refSummary.affected_count ?? 0) > 0`，零计数不显示但保留字段；补后端零计数安全摘要与前端静态源码回归；四份内部引用 JSON 允许保留且不改变旧输出/业务值/提示词/缓存逻辑。
+7. **文档更新**：`docs/development/reverse-work/B/B-P0.md` 同步签名、冻结示例、C01–C11 状态、测试记录、修复说明与当前完整差异；新增给 A 的修复说明；本开发日志追加记录。
+
+### 修改文件
+
+1. `backend/app/v4/reference_integration/units.py`（B-2、B-3/B-7 locator 复用、B-5 主文档显示名）
+2. `backend/app/v4/reference_integration/resolution.py`（B-3/B-7 安全 locator 白名单与候选保留）
+3. `backend/app/v4/reference_integration/report_view.py`（B-3 Word 定位渲染、B-5 主文档显示名）
+4. `backend/app/v4/pipeline.py`（B-5 向 units/notes 透传 `main_snapshot`）
+5. `frontend/src/components/CorrectnessResultView.tsx`（B-6/C01 零计数摘要行隐藏）
+6. `backend/reference_tests/b/test_units_keys.py`（B-2/B-3/B-4/B-5 回归与夹具）
+7. `backend/reference_tests/b/test_report_view.py`（B-2/B-3/B-5 回归与夹具）
+8. `backend/reference_tests/b/test_store_resume.py`（B-3/B-4/B-7 回归与夹具）
+9. `backend/reference_tests/b/test_aggregate_gate.py`（B-1 回归、B-4 夹具）
+10. `backend/reference_tests/b/test_failure_cancel_resume.py`（B-4 夹具）
+11. `backend/reference_tests/b/test_reference_summary_wiring.py`（B-6/C01 回归）
+12. `docs/development/reverse-work/B/B-P0.md`
+13. `docs/development/development-log.md`（本记录）
+
+> 注：`backend/reference_tests/` 为 B 侧新增本地验证测试目录，当前整个目录在 Git 中仍为未跟踪工作区新增项，未提交。
+
+### 新增文件
+
+1. `docs/development/reverse-work/B/B-对A确认回复的修复说明-v0.1.md`（给 A 的修复结果与联调待办说明）
+
+### 删除文件
+
+无。
+
+### 更新文档
+
+1. `docs/development/reverse-work/B/B-P0.md`
+2. `docs/development/reverse-work/B/B-对A确认回复的修复说明-v0.1.md`（新增）
+3. `docs/development/development-log.md`
+
+### 验证方式与结果
+
+1. `cd backend && PYTHONIOENCODING=utf-8 python -m unittest discover -s reference_tests/b -p "test_*.py"` → `Ran 104 tests in 2.802s`，`OK`，`EXIT=0`（较上一轮 91 项新增 13 项回归；**已验证**）。
+2. `cd frontend && npm run build` → `EXIT=0`，`✓ 2284 modules transformed`，`✓ built in 4.12s`；仅有既有 >500 kB chunk 提示（**已验证**）。
+3. `git diff --check` → `EXIT=0`（**已验证**；`git diff` 仅覆盖已跟踪修改文件，新增测试/文档为未跟踪工作区文件）。
+4. A 真实模块联调未执行：本工作区不存在 `backend/app/v4/references/` 与 `backend/reference_tests/a/`；未运行真实 A 的 C01–C11 联调与真实 Word/Excel 报告回读（**尚未验证**，原因：A 模块尚未同步到本工作区）。
+5. 前端真实浏览器界面未手工验证（**尚未验证**，仅静态断言 + `npm run build` 通过）。
+
+### 遗留问题
+
+1. A 模块与 A 测试未同步到本工作区，B-P0-8、C01–C11 真实 A 联调、真实报告回读与参考路径恢复均待执行。
+2. B-5 主文档显示名覆盖需在 B-P0-8 联调时以 A 实际 bundle 片段（规范化副本名场景）复核。
+3. 真实旧任务样本的基线/关闭/开启无引用三组逐字节对照（提示词 hash、缓存 key、报告业务值）尚未执行。
+4. 前端零计数摘要行隐藏未做真实浏览器手工验收。
+5. 以上新增回归均使用合成文件、替身 A 服务与离线桩，未调用真实模型。
+
+### 下一步建议
+
+1. 待 A 模块合入可运行工作区后执行 B-P0-8：运行 A/B 测试、真实样本 C01–C11 联调与报告回读。
+2. 用真实 Word/Excel 样本复核 B-3 Word 定位与 B-5 原始上传名显示，并补真实旧样本三组逐字节对照。
+3. 在浏览器手工验证启用引用但无引用时页面不显示摘要行及旧路径外观一致。

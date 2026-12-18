@@ -24,6 +24,7 @@ from app.api.v4.runner import (
     derive_forward_summary,
     derive_mock_models,
     derive_outputs,
+    derive_reference_summary,
     ForwardPipelineDisabled,
     job_input_filenames,
     relaunch_from_manifest,
@@ -60,6 +61,7 @@ from app.job_log import LOG_FILE_NAME, job_log_store
 from app.job_manager import Job, JobStatus, job_manager
 from app.task_quota import ensure_can_submit, submission_slot
 from app.v4.config import get_output_root
+from app.v4.reference_integration.report_view import build_safe_reference_summary
 
 import json
 from pathlib import Path
@@ -272,6 +274,17 @@ def _reverse_result(job, base_outputs_dir: Path) -> V4JobResultResponse:
         analysis_xlsx=outputs["analysis_xlsx"],
     )
 
+    reference_summary = None
+    raw_ref_summary = res.get('reference_summary')
+    if isinstance(raw_ref_summary, dict):
+        candidate = build_safe_reference_summary(raw_ref_summary, None)
+        if candidate.get("enabled") is True:
+            reference_summary = candidate
+    else:
+        raw_ref_options = (job.params or {}).get('reference_options')
+        if isinstance(raw_ref_options, dict) and raw_ref_options.get('enabled') is True:
+            reference_summary = derive_reference_summary(base_outputs_dir)
+
     return V4JobResultResponse(
         job_id=job.job_id,
         status=job.status,
@@ -283,6 +296,7 @@ def _reverse_result(job, base_outputs_dir: Path) -> V4JobResultResponse:
         token_usage=_job_token_usage(job, res),
         security_levels=security_levels,
         security_level_label=security_level_label_text,
+        reference_summary=reference_summary,
     )
 
 

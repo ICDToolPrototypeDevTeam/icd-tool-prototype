@@ -7,6 +7,7 @@ structured cases for the AI judge.
 
 from __future__ import annotations
 
+import copy
 import re
 
 from app.v4.config import REVERSE_KEY_ATTRS
@@ -194,6 +195,8 @@ def _serialize_block(block: ICDBlock, include_protocol_fields: bool = True) -> d
 def build_reverse_cases(
     match_output: ReverseMatchOutput,
     block_index: dict[str, ICDBlock],
+    *,
+    reference_contexts: dict[str, dict] | None = None,
 ) -> list[ReverseCase]:
     """Convert reverse match results into agent-judgeable ReverseCases.
 
@@ -230,6 +233,10 @@ def build_reverse_cases(
             "rationale": result.hlr_rationale,
             "signal_category": result.signal_category,
         }
+        context_key = result.internal_key or result.hlr_id
+        context = (reference_contexts or {}).get(context_key)
+        if isinstance(context, dict) and context:
+            hlr_req["reference_context"] = copy.deepcopy(context)
 
         cases.append(ReverseCase(
             case_id=case_id,

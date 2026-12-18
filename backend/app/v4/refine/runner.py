@@ -21,6 +21,10 @@ def run_pipeline_refined_stage(
     hlr_labels: dict,
     match_result: ReverseMatchOutput,
     output_dir: Path,
+    *,
+    reference_contexts: dict[str, dict] | None = None,
+    match_texts: dict[str, str] | None = None,
+    result_keys: list[str] | None = None,
 ) -> tuple[ReverseMatchOutput, list[ReverseCase]]:
     """过滤无关 + 精确补采 + 同义词补采 → 覆盖写盘 → 重建 cases。
 
@@ -46,8 +50,24 @@ def run_pipeline_refined_stage(
     block_index = {b.block_key: b for b in blocks}
 
     # Step B: 过滤无关 + 精确补采 + 同义词补采
+    # 运行时内部键在 JSON dump 前捕获，落盘 JSON 不包含隐藏键；过滤后按同一
+    # 行序恢复 internal_key，重复 hlr_id 的各行不会被合并/覆盖。
+    keys_for_filter = (
+        list(result_keys)
+        if result_keys is not None
+        else [
+            (r.internal_key or r.hlr_id)
+            for r in match_result.results
+        ]
+    )
     match_data = json.loads(match_result.model_dump_json(indent=2, ensure_ascii=False))
-    match_data = filter_matched_blocks(match_data, hlr_labels, block_index=block_index)
+    match_data = filter_matched_blocks(
+        match_data,
+        hlr_labels,
+        block_index=block_index,
+        result_keys=keys_for_filter,
+        match_texts=match_texts,
+    )
     new_match_result = ReverseMatchOutput(**match_data)
 
     # 覆盖写盘：reverse_matches.json 被过滤+补采后内容替换
@@ -58,6 +78,10 @@ def run_pipeline_refined_stage(
     )
 
     # Step C: 用过滤后的匹配重建 cases
-    new_cases = build_reverse_cases(new_match_result, block_index)
+    new_cases = build_reverse_cases(
+        new_match_result,
+        block_index,
+        reference_contexts=reference_contexts,
+    )
 
     return new_match_result, new_cases

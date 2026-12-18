@@ -192,6 +192,8 @@ class V4JobResultResponse(BaseModel):
     security_levels: list[V4FileSecurityLevel] = []
     # 去重后的密级汇总文案（如「公开、普通商密」）；旧任务为「未设置」
     security_level_label: str = "未设置"
+    # 引用解析增强安全摘要（仅计数/原因码）；旧任务或未启用为 None
+    reference_summary: Optional[dict] = None
 
 
 # ============================================================================

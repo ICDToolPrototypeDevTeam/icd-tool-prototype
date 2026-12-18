@@ -83,6 +83,11 @@ class HLRRequirement(BaseModel):
     notes: str = ""
     input_data: str = ""
     output_data: str = ""
+    # Reference-integration runtime-only fields.  Excluded from every dump so
+    # legacy hlr_requirements.json remains byte-identical.
+    internal_key: str = Field(default="", exclude=True)
+    match_content: str = Field(default="", exclude=True)
+    reference_context: dict = Field(default_factory=dict, exclude=True)
 
 
 class HLRGlossaryEntry(BaseModel):
@@ -193,6 +198,7 @@ class HLRCoverageResult(BaseModel):
     match_evidence: dict = Field(default_factory=dict)  # match details (labels, scores, etc.)
     overall: str = ""                  # "matched" | "unmatched"
     summary: str = ""                  # human-readable summary
+    internal_key: str = Field(default="", exclude=True)
 
 
 class ReverseMatchOutput(BaseModel):
@@ -420,6 +426,8 @@ class PipelineResult(BaseModel):
     # 这两个稳定语义。默认 0 保证旧调用点不受影响（BUG-20260923-008）。
     eoicd_count: int = 0
     hlr_count: int = 0
+    # 引用解析增强的安全计数摘要；仅在启用且成功时由 pipeline 返回。
+    reference_summary: dict | None = None
 
 
 # ============================================================
