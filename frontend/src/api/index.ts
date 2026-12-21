@@ -17,6 +17,7 @@ import type {
   HlrSchemaScanTable,
   HlrSchemaPreviewResult,
   HlrSchemaPayload,
+  HlrProfileDetectionResult,
   AuthUser,
   AdminUser,
   AdminUserCreatePayload,
@@ -718,6 +719,18 @@ export async function previewHlrSchema(
   fd.append('schema', JSON.stringify(schema))
   fd.append('controller_profile', controllerProfile)
   const res = await apiFetch(`${API_V4_BASE}/hlr-schemas/preview`, { method: 'POST', body: fd })
+  if (!res.ok) throw new ApiError(res.status, await res.text())
+  return res.json()
+}
+
+/** 上传前识别 HLR 可能归属的内置系统类型：不创建任务，仅返回识别建议。 */
+export async function detectHlrProfile(file: File): Promise<HlrProfileDetectionResult> {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await apiFetch(`${API_V4_BASE}/hlr/detect-profile`, {
+    method: 'POST',
+    body: fd,
+  })
   if (!res.ok) throw new ApiError(res.status, await res.text())
   return res.json()
 }

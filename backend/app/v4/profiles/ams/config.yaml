@@ -138,6 +138,9 @@ ai_labeling:
 auto_detect:
   min_rows: 5
   required_cols: 2
+  id_prefixes: ["FSF21"]
+  title_keywords: ["环控", "空气管理", "空调", "座舱", "温度控制", "压力控制"]
+  domain_keywords: ["环控", "座舱", "空气管理", "空调", "温度控制", "压力控制"]
   cell_patterns:
     "0":
       contains: "需求ID"

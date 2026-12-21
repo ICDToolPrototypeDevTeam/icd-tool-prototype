@@ -3,14 +3,23 @@
 
 - 顶层装载：`app.include_router(router, prefix='/api/v4')`；
 - 包含 health + auth + audit + coverage + completeness + jobs + outputs +
-  history + settings + hlr_schemas；
+  history + settings + hlr_schemas + hlr_detection；
 - 业务路由统一挂 ``require_business_access``：审计管理员只能使用审计中心。
 """
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.api.v4 import completeness, coverage, history, hlr_schemas, jobs, outputs, settings
+from app.api.v4 import (
+    completeness,
+    coverage,
+    history,
+    hlr_detection,
+    hlr_schemas,
+    jobs,
+    outputs,
+    settings,
+)
 from app.approval.router import router as approval_router
 from app.audit.router import authorizer_router, router as audit_router
 from app.auth.db import ping_db
@@ -46,3 +55,4 @@ router.include_router(outputs.router, dependencies=_business_only)
 router.include_router(history.router, dependencies=_business_only)
 router.include_router(settings.router, dependencies=_business_only)
 router.include_router(hlr_schemas.router, dependencies=_business_only)
+router.include_router(hlr_detection.router, dependencies=_business_only)

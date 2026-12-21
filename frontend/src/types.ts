@@ -346,6 +346,43 @@ export type HlrSchemaPayload =
   | { template_id: string }
   | { schema_id: string }
 
+// ========== HLR 系统类型自动识别（上传前预览） ==========
+
+export type HlrProfileDetectionStatus = 'resolved' | 'ambiguous' | 'unknown'
+export type HlrProfileDetectionConfidence = 'high' | 'medium' | 'low'
+
+export interface HlrProfileDetectionEvidence {
+  kind: string
+  text: string
+}
+
+export interface HlrProfileDetectionCandidate {
+  profile: string
+  display_name: string
+  // score / evidence 仅作接口诊断字段，页面不向用户展示。
+  score: number
+  evidence: HlrProfileDetectionEvidence[]
+}
+
+export interface HlrProfileDetectionResult {
+  status: HlrProfileDetectionStatus
+  recommended: string | null
+  confidence: HlrProfileDetectionConfidence
+  candidates: HlrProfileDetectionCandidate[]
+  message: string
+}
+
+/** 系统类型选择来源：自动预填可被手动选择覆盖，并随文件变化重置。 */
+export type HlrProfileSource = 'none' | 'auto' | 'manual'
+
+export type HlrDetectionState =
+  | { phase: 'idle' }
+  | { phase: 'detecting' }
+  | { phase: 'resolved'; result: HlrProfileDetectionResult }
+  | { phase: 'ambiguous'; result: HlrProfileDetectionResult }
+  | { phase: 'unknown'; result: HlrProfileDetectionResult }
+  | { phase: 'error'; message: string }
+
 // ========== Auth Types ==========
 
 /** 四值角色：业务用户 / 系统管理员 / 授权管理员 / 审计管理员（互斥）。 */

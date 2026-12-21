@@ -111,6 +111,8 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `runtime_settings.py` | 运行时模型设置：三个模型名与三个思考开关原子落盘到 `OUTPUT_DIR/settings.json`，保存时写入 `os.environ`，启动时回读；不依赖任何业务管线 |
 | `api/v4/`      | V4 路由层：`router.py`（聚合）、`schemas.py`（响应模型）、`runner.py`（经 `job_scheduler` 入队 + 7 个 derive_*）、`coverage.py` / `jobs.py` / `outputs.py` / `settings.py` |
 | `api/v4/hlr_schemas.py` | HLR 表格样式管理与辅助接口：样式列表 / 新建 / 更新 / 删除、Word 表格 / Excel 表头扫描与试解析（扫描与试解析均不调用 LLM）；内置模板只读（403），未知样式 404、重名 409、配置非法 422 |
+| `api/v4/hlr_detection.py` | 上传前系统类型识别预览接口 `POST /api/v4/hlr/detect-profile`：分块写临时文件（>50MB → 413）、校验 `.docx` / `.xlsx` 后缀、线程池调用 `v4/profile_detection.py`；不创建任务、不落输出、不调用 LLM；损坏文件 → 422；`resolved` / `ambiguous` / `unknown` 均 200 |
+| `v4/profile_detection.py` | HLR 内置系统类型确定性识别（无 FastAPI / LLM / 持久化依赖）：有界提取 `.docx` 表格/段落与 `.xlsx` Sheet 表头/前若干行，按需求编号前缀、结构约束（强信号）与标题/关键词/文件名（弱信号）加权评分；仅候选白名单 `ams` / `fgmc` / `hscu` / `rpdu`（RPDU 仅 `.xlsx`），`generic` / `fsecu` 永不推荐；输出安全摘要证据（不回显完整需求正文）与 `resolved` / `ambiguous` / `unknown` 结论；规则来自各 profile `config.yaml` 的 `auto_detect`（`id_prefixes`、`title_keywords`、`domain_keywords`、`cell_patterns` 等） |
 | `v4/pipeline.py` | V4 反向管线编排（`run_reverse_pipeline`，6 步）；正向管线不在 `v4/` 内（见 `forward/` 与 `app/forward/` 两行） |
 | `v4/config.py` | V4 env 加载（DEEPSEEK_* / USE_MOCK_LLM / JUDGE_PROVIDERS）+ 业务常量 |
 | `v4/concurrency.py` | 通用任务内并行执行器 `run_parallel_ordered`：静态固定窗口 / ADR-012 动态窗口（额度实时变化、全局硬闸租约）、结果按输入顺序归位、线程上下文绑定、取消时停止调度未提交条目；不依赖任何降级模块 |
@@ -204,7 +206,7 @@ backend/app/orgs/
 1. **Mongo 存账号、组织、工单与审计日志**：`mongo` 为 compose 独立服务（命名卷 `mongo_data`），后端容器通过服务名访问；服务器编排不映射宿主端口。任务与产物仍落 `backend/output/v4/{job_id}/`，设置与 HLR 样式仍落 `backend/output/*.json`。
 2. **任务归属**：`Job` 与 `job.json` 增加 `owner_id`（`str(User.id)`，权限键）与 `owner_username`（冗余展示）。创建任务时写入当前登录用户；续跑沿用原归属；CLI 与旧 manifest 无归属 → 仅管理员可见。
 3. **统一访问校验**：所有按 `job_id` 的任务接口（内存 / 磁盘）统一走 `app/auth/access.py` 的 `require_job_access()` / `ensure_owner()`；内存任务先查 `Job.owner_id`，磁盘任务读 manifest，归属不匹配或任务不存在统一 404，管理员放行全部；任务 / 历史列表按 `owner_id` 过滤。`outputs.py` 先校验归属再判断文件存在性，避免通过 404/200 差异探测他人任务。普通用户访问管理员接口 → 403。
-4. **业务路由统一业务准入**：`api/v4/router.py` 用 `_business_only = [Depends(require_business_access)]` 统一挂到业务子路由（coverage、completeness、jobs、outputs、history、settings、hlr_schemas），审计管理员与授权管理员访问业务接口统一 403，不逐个路由重复判断。
+4. **业务路由统一业务准入**：`api/v4/router.py` 用 `_business_only = [Depends(require_business_access)]` 统一挂到业务子路由（coverage、completeness、jobs、outputs、history、settings、hlr_schemas、hlr_detection），审计管理员与授权管理员访问业务接口统一 403，不逐个路由重复判断。
 5. **历史与全局配置**：`GET /history` 按 manifest 的 `owner_id` 过滤（管理员全部）；`POST /history/delete`、`GET/PUT /settings`、HLR 样式新建 / 更新 / 删除限管理员；HLR 样式列表 / 扫描 / 试解析对登录用户开放。这些操作**不纳入**本次三员审批范围，保留直接生效与审计。
 6. **失败语义**：未登录 401；已软删除账号即使持有效 Cookie 也 401；Mongo 运行中失联 → 受保护接口 503 `{"detail": "database unavailable"}`；启动时 Mongo 不可达 → 启动失败并打印明确日志；登录失败返回 400（账号不存在 / 密码错误为 `LOGIN_BAD_CREDENTIALS`，密码正确但账号被禁用或被删除为 `LOGIN_USER_NOT_ACTIVE`；具体原因只写审计日志）。
 7. **静态兜底加固**：SPA 兜底只返回解析后位于静态目录内的文件；含 `..`（含编码形式）或越界的请求返回 404，不回落 `index.html`（不做路径纠正）；`/api/*` 未匹配路由返回 JSON 404；`ICD_DOCS_ENABLED=0` 时 `/docs` / `/redoc` / `/openapi.json` 也不被兜底接住。
@@ -486,7 +488,7 @@ backend/app/
 │   └── adapter.py          # 编排与翻译（run_forward_job）
 ├── api/
 │   └── v4/
-│       ├── router.py       # V4 路由聚合（health + audit + coverage + completeness + jobs + outputs + history + settings + hlr-schemas）
+│       ├── router.py       # V4 路由聚合（health + audit + coverage + completeness + jobs + outputs + history + settings + hlr-schemas + hlr/detect-profile）
 │       ├── schemas.py      # V4Job* / V4ModelSettings* Pydantic
 │       ├── runner.py       # V4 任务启动（celery → execution.dispatcher；inline → job_scheduler）+ 执行函数（runtime 上下文绑定 + derive_*）
 │       ├── coverage.py     # POST /api/v4/coverage-analysis
@@ -494,13 +496,15 @@ backend/app/
 │       ├── jobs.py         # GET /api/v4/jobs/{id}[/result]
 │       ├── outputs.py      # GET /api/v4/jobs/{id}/outputs/{kind}
 │       ├── settings.py     # GET/PUT /api/v4/settings（运行时模型名）
-│       └── hlr_schemas.py  # /api/v4/hlr-schemas（样式 CRUD / 扫描 / 试解析）
+│       ├── hlr_schemas.py  # /api/v4/hlr-schemas（样式 CRUD / 扫描 / 试解析）
+│       └── hlr_detection.py # POST /api/v4/hlr/detect-profile（上传前系统类型识别预览）
 └── v4/                     # V4 业务子包
     ├── cli.py              # V4 CLI 入口
     ├── config.py           # V4 env 加载 + 业务常量
     ├── concurrency.py      # 通用任务内并行执行器（固定窗口 + 保序 + 取消）
     ├── errors.py           # 管线异常 → 用户可读的错误分类与建议
     ├── hlr_schema_store.py # 自定义 HLR 表格样式：output/hlr_schemas.json 持久化 + 引用解析
+    ├── profile_detection.py # HLR 内置系统类型确定性识别（上传前预览；不创建任务/不调用 LLM）
     ├── models.py           # V4 Pydantic 模型
     ├── pipeline.py         # V4 反向管线编排（run_reverse_pipeline）
     ├── parsers/            # EoICD Excel + HLR Word/Excel 解析（Excel 按表头；含 glossary_tables 表头语义识别、hlr_schema 自定义表格样式）

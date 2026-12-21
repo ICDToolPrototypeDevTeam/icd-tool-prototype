@@ -224,6 +224,9 @@ ai_labeling:
 auto_detect:
   min_rows: 10
   required_cols: 2
+  id_prefixes: ["FGMC"]
+  title_keywords: ["燃油", "油量", "油箱", "供油", "测量管理", "燃油测量"]
+  domain_keywords: ["燃油", "油量", "油箱", "供油", "测量管理", "燃油测量"]
   cell_patterns:
     "0":
       contains: "ID"

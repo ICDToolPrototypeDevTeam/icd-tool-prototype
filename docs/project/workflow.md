@@ -11,11 +11,23 @@
 ```text
 用户上传 HLR 需求文件（Word / Excel）+ EoICD PubSub Excel (Publisher 或 Subscriber 至少一个) + 可选追溯 Excel
     ↓
-Step 0: Profile 加载
-    根据 controller_profile 字段从 backend/app/v4/profiles/{id}/config.yaml 加载
-    ControllerProfile（HLR 字段映射、分类关键词、追溯表配置、AI 标注示例）
-    默认 controller_profile = ams；白名单 {ams, fgmc, hscu, rpdu, generic}
-    模块: profiles/__init__.py（ProfileRegistry）+ profiles/base.py
+Step 0: Profile 加载（显式系统类型 + 上传前识别预览）
+    前端上传页在用户选择 HLR 文件后调用只读预览接口 POST /api/v4/hlr/detect-profile
+    （仅临时读取文件并确定性评分，不创建任务、不写输出、不调用 LLM；后台任务仍只在
+    Step 1 解析一次输入文件，不复用预览结果、不在任务内自动识别）
+    预览结果：
+      - resolved（高置信度唯一推荐）→ 界面自动预填对应内置系统类型（可见、可修改）
+      - ambiguous → 不自动选择，展示候选系统供用户选择（不展示匹配度与依据）
+      - unknown / 失败 → 不自动选择，用户手动选择内置系统或「其他系统」，失败可重试
+    手动选择始终优先于异步预览结果；更换/移除 HLR 时清除自动预填值，保留手动选择。
+    自动识别候选白名单仅 {ams, fgmc, hscu, rpdu}（rpdu 仅 .xlsx）；generic / fsecu 永不自动推荐。
+    正式提交时始终显式携带 controller_profile（前端启用引用解析增强时后端要求必填）；
+    根据该字段从 backend/app/v4/profiles/{id}/config.yaml 加载 ControllerProfile
+    （HLR 字段映射、分类关键词、追溯表配置、AI 标注示例）
+    白名单 {ams, fgmc, hscu, rpdu, generic}；generic 只能手动选择且须完成自定义表格样式配置。
+    兼容：未提交 reference_options / attachment_files_options 的旧请求省略 controller_profile 时，
+    后端沿用历史自动识别（仅 ams/fgmc/hscu/rpdu，不覆盖 generic）。
+    模块: api/v4/hlr_detection.py + v4/profile_detection.py；profiles/__init__.py（ProfileRegistry）+ profiles/base.py
     ↓
 Step 1: 解析输入
     HLR 需求文件（Word / Excel）+ EoICD PubSub Excel → 结构化需求列表

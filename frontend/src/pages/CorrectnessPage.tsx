@@ -15,12 +15,16 @@ import { useMockMode } from '../hooks/useMockMode'
 import {
   abandonJobV4,
   analyzeFilesV4,
+  ApiError,
+  detectHlrProfile,
   getJobLogDownloadUrlV4,
   getJobResultV4,
   resumeJobV4,
 } from '../api'
 import type {
   FileItem,
+  HlrDetectionState,
+  HlrProfileSource,
   HlrSchemaPayload,
   SecurityLevel,
   V4JobListItem,
@@ -44,6 +48,14 @@ export default function CorrectnessPage() {
   // Reverse-pipeline only: AMS / FGMC / HSCU / RPDU / generic controller profile.
   // Forward (Completeness) analysis does not use this selector.
   const [v4ControllerProfile, setV4ControllerProfile] = useState<string>('')
+  // 系统类型来源：自动预填可被手动选择覆盖，手动选择优先于异步识别结果。
+  const [profileSource, setProfileSource] = useState<HlrProfileSource>('none')
+  const profileSourceRef = useRef<HlrProfileSource>('none')
+  const [profileDetection, setProfileDetection] = useState<HlrDetectionState>({
+    phase: 'idle',
+  })
+  const detectionReqRef = useRef(0)
+  const detectionFileIdRef = useRef<string | null>(null)
   // 自定义样式是否处于激活状态：与 hlrSchemaPayload 分开，避免「配置不完整
   // （payload 为 null）」被误判为「未使用自定义样式」。
   const [hlrCustomActive, setHlrCustomActive] = useState(false)
@@ -52,6 +64,94 @@ export default function CorrectnessPage() {
   // 「清空全部」时递增：即使当前没有 HLR 文件（hlrFile 保持 null、effect 不会重跑），
   // 也能强制重挂载样式编辑器，让组件内的选择/字段/试解析结果一并清空。
   const [hlrEditorResetKey, setHlrEditorResetKey] = useState(0)
+
+  function applyProfileSource(next: HlrProfileSource) {
+    profileSourceRef.current = next
+    setProfileSource(next)
+  }
+
+  function handleControllerProfileChange(value: string, source: HlrProfileSource) {
+    setV4ControllerProfile(value)
+    applyProfileSource(source)
+  }
+
+  function describeDetectionError(error: unknown): string {
+    if (error instanceof ApiError) {
+      try {
+        const body = JSON.parse(error.message) as { detail?: unknown }
+        if (typeof body.detail === 'string' && body.detail.trim()) {
+          return body.detail
+        }
+        if (Array.isArray(body.detail)) {
+          return '上传文件校验失败，请确认文件为有效的 .docx / .xlsx'
+        }
+      } catch {
+        // 非 JSON 错误体：按状态码给出可读文案
+      }
+      if (error.status === 413) {
+        return '文件过大，请上传不超过 50 MB 的 HLR 文件'
+      }
+      if (error.status === 422) {
+        return '无法解析该 HLR 文件，请确认文件为有效的 .docx / .xlsx'
+      }
+      return '请稍后重试'
+    }
+    return '请检查网络后重试'
+  }
+
+  function startProfileDetection(file: File) {
+    const reqId = ++detectionReqRef.current
+    setProfileDetection({ phase: 'detecting' })
+    detectHlrProfile(file)
+      .then((result) => {
+        if (reqId !== detectionReqRef.current) return
+        if (result.status === 'resolved' && result.recommended) {
+          setProfileDetection({ phase: 'resolved', result })
+        } else if (result.status === 'ambiguous') {
+          setProfileDetection({ phase: 'ambiguous', result })
+        } else {
+          setProfileDetection({ phase: 'unknown', result })
+        }
+      })
+      .catch((error) => {
+        if (reqId !== detectionReqRef.current) return
+        setProfileDetection({ phase: 'error', message: describeDetectionError(error) })
+      })
+  }
+
+  function handleRetryDetection() {
+    const file = hlrWordFile?.file
+    if (!file) return
+    if (profileSourceRef.current === 'auto') {
+      applyProfileSource('none')
+      setV4ControllerProfile('')
+    }
+    startProfileDetection(file)
+  }
+
+  // HLR 文件新增 / 替换 / 移除时触发上传前识别。手动选择优先：保留用户选择，
+  // 仅继续识别作为非阻塞建议；自动预填值在换文件或移除文件时清空。
+  useEffect(() => {
+    const file = hlrWordFile?.file ?? null
+    const fileId = hlrWordFile?.id ?? null
+    if (detectionFileIdRef.current === fileId) return
+    detectionFileIdRef.current = fileId
+    detectionReqRef.current += 1
+    if (!file) {
+      setProfileDetection({ phase: 'idle' })
+      if (profileSourceRef.current === 'auto') {
+        applyProfileSource('none')
+        setV4ControllerProfile('')
+      }
+      return
+    }
+    if (profileSourceRef.current === 'auto') {
+      applyProfileSource('none')
+      setV4ControllerProfile('')
+    }
+    startProfileDetection(file)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hlrWordFile?.id, hlrWordFile?.file])
 
   // 从工具入口页带 ?job=<id> 跳转过来时自动挂到该任务上（StrictMode 下 effect 会跑两次，用 ref 防重入）
   useEffect(() => {
@@ -106,17 +206,19 @@ export default function CorrectnessPage() {
       alert(`请为上传文件「${missingLevel.name}」选择密级`)
       return
     }
-    if (hlrCustomActive && !v4ControllerProfile) {
-      alert('使用自定义样式时请选择系统类型')
+    if (!v4ControllerProfile) {
+      // 引用解析默认开启，后端需要显式系统类型才能按 profile 解析引用。
+      const message =
+        profileDetection.phase === 'detecting'
+          ? '正在识别系统类型，请稍候或手动选择系统类型'
+          : hlrCustomActive
+            ? '使用自定义样式时请选择系统类型'
+            : '请先在解析规则中选择系统类型'
+      alert(message)
       return
     }
     if (v4ControllerProfile === 'generic' && !hlrSchemaPayload) {
       alert('其他系统需要先完成表格样式配置')
-      return
-    }
-    if (!v4ControllerProfile) {
-      // 引用解析默认开启，后端需要显式系统类型才能按 profile 解析引用。
-      alert('请先在解析规则中选择系统类型')
       return
     }
 
@@ -184,6 +286,11 @@ export default function CorrectnessPage() {
     setSelectedPreviewFile(null)
     setHlrSchemaPayload(null)
     setHlrCustomActive(false)
+    detectionReqRef.current += 1
+    detectionFileIdRef.current = null
+    setProfileDetection({ phase: 'idle' })
+    applyProfileSource('none')
+    setV4ControllerProfile('')
     setHlrEditorResetKey((k) => k + 1)
   }
 
@@ -253,7 +360,10 @@ export default function CorrectnessPage() {
             key={hlrEditorResetKey}
             hlrFile={hlrWordFile?.file ?? null}
             controllerProfile={v4ControllerProfile}
-            onControllerProfileChange={setV4ControllerProfile}
+            profileSource={profileSource}
+            detectionState={profileDetection}
+            onControllerProfileChange={handleControllerProfileChange}
+            onRetryDetection={handleRetryDetection}
             onChange={setHlrSchemaPayload}
             onCustomActiveChange={setHlrCustomActive}
           />
