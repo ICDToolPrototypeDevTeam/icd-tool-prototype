@@ -78,7 +78,10 @@ from app.v4.parsers.zip_entry_normalize import ensure_standard_zip
 from app.v4.profiles.base import ControllerProfile, TraceabilityConfig
 from app.v4.profiles import apply_hlr_preprocess_hook
 from app.v4.reference_integration import store as reference_store
-from app.v4.reference_integration.aggregate import aggregate_reference_stage
+from app.v4.reference_integration.aggregate import (
+    aggregate_reference_stage,
+    merge_units_for_judging,
+)
 from app.v4.reference_integration.keys import analysis_text, req_internal_key
 from app.v4.reference_integration.options import normalize_reference_options
 from app.v4.reference_integration.prompt_section import review_context_by_case_id
@@ -1158,6 +1161,7 @@ def run_reverse_pipeline(
     reference_match_texts: dict[str, str] | None = None
     reference_digest: str | None = None
     reference_units = None
+    analysis_units = None
     pipeline_hlrs = hlr_out.requirements
     if reference_stage is not None and reference_stage.resolution is not None:
         reference_units = build_reference_units(
@@ -1282,6 +1286,7 @@ def run_reverse_pipeline(
 
     # 精化分支：仅 RPDU profile 走过滤+补采（refine runner 内部自构 block_index），
     # 后续继续走原 Step 4-6（多模型并发 + drain + degradation + 5星共识 + re_review）。
+    case_block_index: dict[str, ICDBlock] | None = None
     if refine:
         print()
         print("=" * 50)
@@ -1316,12 +1321,49 @@ def run_reverse_pipeline(
             eoicd_out.side_pairs,
         )
         block_index: dict[str, ICDBlock] = {b.block_key: b for b in blocks}
+        case_block_index = block_index
 
         cases = build_reverse_cases(
             match_result,
             block_index,
             reference_contexts=reference_contexts,
         )
+
+    # 引用效果需求在进入裁判前按原始需求合并：保留 Step 2/3 按行精确匹配，
+    # 但同一需求的所有引用行及其命中 EoICD Block 放进同一个裁判 Case，
+    # 只产生一个覆盖性结论，不再按内部单元分别裁判后拼接。
+    reference_effect = reference_units is not None and any(
+        getattr(unit, "has_effect", False) for unit in reference_units
+    )
+    if reference_effect:
+        if case_block_index is None:
+            # refine 分支：用同一完整 EoICD 索引重建合并后的裁判 Case
+            eoicd_kept = [
+                req for req in eoicd_out.requirements if should_keep(req)
+            ]
+            eoicd_profiles = build_profiles(eoicd_kept)
+            blocks = build_blocks(
+                eoicd_profiles,
+                eoicd_out.protocol_anchors,
+                eoicd_out.side_pairs,
+            )
+            case_block_index = {b.block_key: b for b in blocks}
+        analysis_units, match_result = merge_units_for_judging(
+            units=reference_units,
+            match_result=match_result,
+        )
+        merged_reference_contexts = {
+            unit.unit_key: unit.reference_context
+            for unit in analysis_units
+            if getattr(unit, "has_effect", False) and unit.reference_context
+        }
+        cases = build_reverse_cases(
+            match_result,
+            case_block_index,
+            reference_contexts=merged_reference_contexts,
+        )
+    else:
+        analysis_units = reference_units
 
     attach_glossary_hits(cases, glossary_index)
     review_contexts_by_case = review_context_by_case_id(cases) or None
@@ -1481,11 +1523,9 @@ def run_reverse_pipeline(
     # requirement into one logical match/case/consensus row and enforce the
     # conservative evidence gate.  No reference effect keeps legacy products.
     reference_notes = None
-    if reference_units is not None and any(
-        getattr(unit, "has_effect", False) for unit in reference_units
-    ):
+    if reference_effect:
         merged_stage = aggregate_reference_stage(
-            units=reference_units,
+            units=analysis_units,
             match_result=match_result,
             cases=cases,
             multi_out=multi_out,

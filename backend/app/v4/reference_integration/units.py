@@ -65,6 +65,7 @@ class ReferenceUnit:
     expected_row_keys: list[str]
     coverage_state: dict
     has_effect: bool
+    subject: str = ""
 
 
 def validate_resolution_alignment(
@@ -486,6 +487,37 @@ def _compute_ledger(
     return compute_row_ledger(result), expected_row_scope(result)
 
 
+def _subject_from_evidence(
+    evidence_pool: list[dict], expected_row_keys: list[str], group_id: str
+) -> str:
+    """Safe human-readable label for one reference group (row/object)."""
+    subjects: list[str] = []
+    for evidence in evidence_pool:
+        if not isinstance(evidence, dict):
+            continue
+        identity = evidence.get("identity")
+        if not isinstance(identity, dict):
+            continue
+        parts: list[str] = []
+        channel = str(identity.get("channel") or "").strip()
+        direction = str(identity.get("direction") or "").strip()
+        signal = str(identity.get("signal") or "").strip()
+        if channel:
+            parts.append(f"{channel}通道")
+        if direction:
+            parts.append(direction)
+        if signal:
+            parts.append(signal)
+        label = " ".join(parts).strip()
+        if label and label not in subjects:
+            subjects.append(label)
+    if subjects:
+        return " / ".join(subjects)
+    if expected_row_keys:
+        return "、".join(str(key) for key in expected_row_keys if key)
+    return group_id or ""
+
+
 def _evidence_for_group(
     result: dict, group: dict | None
 ) -> tuple[list[dict], bool]:
@@ -826,6 +858,7 @@ def _build_effect_unit(
         expected_row_keys=expected_row_keys,
         coverage_state=ledger,
         has_effect=True,
+        subject=_subject_from_evidence(evidence_pool, expected_row_keys, group_id),
     )
 
 

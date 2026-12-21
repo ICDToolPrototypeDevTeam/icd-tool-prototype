@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 # ——— Default keywords (AMS-equivalent) ———
 
-_DEFAULT_ANALOG = ("ADC", "模拟量", "电压", "电流", "传感器", "采样", "量程",
+_DEFAULT_ANALOG = ("ADC", "模拟量", "电压", "电流", "传感器", "采样",
                    "[Vv]oltage", "[Cc]urrent", "[Ss]ensor", "A/D", "AD转换", "ADCIN")
 _DEFAULT_DISCRETE = ("微动", "开关", "[Tt]rue", "[Ff]alse", "故障", "跳变", "触点",
                      "离散量", "开关量", "BOOL", "BOOLEAN", "DISCRETE", "状态位", "有效位")

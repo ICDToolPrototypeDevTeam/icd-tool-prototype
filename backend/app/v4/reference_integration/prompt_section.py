@@ -79,6 +79,9 @@ def _format_constraint(entry: Any) -> str:
     piece = f"{attribute}={value}" if attribute else value
     if unit:
         piece = f"{piece} {unit}"
+    subject = _clean(entry.get("subject"))
+    if subject:
+        piece = f"{subject}：{piece}"
     return piece
 
 

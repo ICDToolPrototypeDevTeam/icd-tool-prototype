@@ -93,7 +93,6 @@ classifier_keywords:
     - "电流"
     - "传感器"
     - "采样"
-    - "量程"
     - "[Vv]oltage"
     - "[Cc]urrent"
     - "[Ss]ensor"

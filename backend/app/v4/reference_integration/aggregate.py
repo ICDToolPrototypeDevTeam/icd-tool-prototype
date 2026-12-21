@@ -533,6 +533,246 @@ def _conservative_agreement(existing: str, cap: str) -> str:
     return existing_key
 
 
+def _annotate_context_subject(context: dict, subject: str) -> dict:
+    """Attach a per-group subject label to model constraints (prompt clarity)."""
+    annotated = copy.deepcopy(context)
+    if not subject:
+        return annotated
+    model = annotated.get("model")
+    if isinstance(model, dict):
+        for role in ("normative", "auxiliary"):
+            entries = model.get(role)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if isinstance(entry, dict) and not entry.get("subject"):
+                    entry["subject"] = subject
+    return annotated
+
+
+def merge_units_for_judging(
+    *,
+    units: list[Any],
+    match_result: ReverseMatchOutput,
+) -> tuple[list[Any], ReverseMatchOutput]:
+    """Merge per-group reference units of one requirement before Step 4 judging.
+
+    Per-row matching stays untouched: every unit is still labeled and matched
+    independently.  This step only collapses units that share the same
+    ``req_key`` into one analysis object (one judge case) so all referenced
+    rows and their matched EoICD blocks are compared together and yield one
+    conclusion.
+    """
+    from app.v4.reference_integration.units import ReferenceUnit
+
+    match_results = list(match_result.results or [])
+    result_by_key: dict[str, Any] = {}
+    for result in match_results:
+        result_key = getattr(result, "internal_key", "") or ""
+        if not result_key or result_key in result_by_key:
+            raise ReferenceAdapterError("resolution_schema_invalid")
+        result_by_key[result_key] = result
+    if len(match_results) != len(units):
+        raise ReferenceAdapterError("resolution_schema_invalid")
+
+    ordered_groups: dict[str, list[Any]] = {}
+    for unit in units:
+        key = getattr(unit, "unit_key", "") or ""
+        if not key or key not in result_by_key:
+            raise ReferenceAdapterError("resolution_schema_invalid")
+        req_key = getattr(unit, "req_key", "") or ""
+        if not req_key:
+            raise ReferenceAdapterError("resolution_schema_invalid")
+        ordered_groups.setdefault(req_key, []).append(unit)
+
+    merged_units: list[Any] = []
+    merged_results: list[HLRCoverageResult] = []
+    for req_key, group_units in ordered_groups.items():
+        group_results = [result_by_key[unit.unit_key] for unit in group_units]
+        if len(group_units) == 1:
+            merged_units.append(group_units[0])
+            merged_results.append(group_results[0])
+            continue
+
+        contexts: list[dict] = []
+        subjects: list[str] = []
+        for unit in group_units:
+            subject = (
+                getattr(unit, "subject", "")
+                or getattr(unit, "group_id", "")
+                or "、".join(
+                    str(key) for key in (getattr(unit, "expected_row_keys", []) or []) if key
+                )
+            )
+            subjects.append(subject)
+            context = getattr(unit, "reference_context", None)
+            if (
+                getattr(unit, "has_effect", False)
+                and isinstance(context, dict)
+                and context
+            ):
+                contexts.append(_annotate_context_subject(context, subject))
+
+        match_types = [str(getattr(result, "match_type", "") or "") for result in group_results]
+        all_unmatched = all(mt == "无匹配" for mt in match_types)
+        any_unmatched = any(mt == "无匹配" for mt in match_types)
+        if all_unmatched:
+            merged_match_type = "无匹配"
+        elif any(mt in ("无匹配", "待确定") for mt in match_types):
+            merged_match_type = "待确定"
+        else:
+            merged_match_type = "已匹配"
+
+        ledgers = [
+            getattr(unit, "coverage_state", {}) or {}
+            for unit in group_units
+            if getattr(unit, "has_effect", False)
+        ]
+        merged_ledger = _merge_ledger(ledgers, any_unmatched)
+        merged_context = (
+            _merge_reference_context(req_key, contexts, merged_ledger, [])
+            if contexts
+            else {}
+        )
+        if merged_context:
+            merged_context["req_key"] = req_key
+            merged_context["unit_key"] = req_key
+            merged_context["group_id"] = "merged"
+            merged_context["coverage"] = copy.deepcopy(merged_ledger)
+            merged_context["report"] = {
+                role: _dedup_dicts([
+                    entry
+                    for context in contexts
+                    for entry in (
+                        (context.get("report") or {}).get(role) or []
+                    )
+                    if isinstance(entry, dict)
+                ])
+                for role in ("normative", "auxiliary", "referential", "sources")
+            }
+            merged_context["report"]["gaps"] = _dedup_gaps([
+                gap
+                for context in contexts
+                for gap in ((context.get("report") or {}).get("gaps") or [])
+                if isinstance(gap, dict)
+            ])
+
+        signal_category = ""
+        for result in group_results:
+            if getattr(result, "signal_category", ""):
+                signal_category = str(result.signal_category)
+                break
+        if not signal_category:
+            for unit in group_units:
+                value = getattr(
+                    getattr(unit, "requirement", None), "signal_category", ""
+                )
+                if value:
+                    signal_category = str(value)
+                    break
+
+        matched_keys = _union_keys([
+            list(getattr(result, "matched_profile_keys", []) or [])
+            for result in group_results
+        ])
+        matched_from_evidence = _union_keys([
+            (result.match_evidence or {}).get("matched_block_keys") or []
+            for result in group_results
+            if isinstance(result.match_evidence, dict)
+        ])
+        merged_keys = _dedup_strings(matched_keys + matched_from_evidence)
+        merged_evidence = _merge_match_evidence(
+            [
+                result.match_evidence
+                for result in group_results
+                if isinstance(result.match_evidence, dict)
+            ],
+            merged_match_type,
+        )
+        merged_evidence["matched_block_keys"] = list(merged_keys)
+        merged_evidence["matched_block_count"] = len(merged_keys)
+        summaries = _dedup_strings([
+            getattr(result, "summary", "") for result in group_results
+        ])
+        merged_summary = (
+            summaries[0]
+            if len(group_results) == 1 and summaries
+            else "；".join(summaries)
+        )
+        overall = "unmatched" if all_unmatched else (
+            "matched" if merged_match_type == "已匹配" else "uncertain"
+        )
+
+        base_req = getattr(group_units[0], "requirement")
+        hlr_content = getattr(base_req, "content", "") or ""
+        hlr_rationale = getattr(base_req, "rationale", "") or ""
+        merged_results.append(
+            HLRCoverageResult(
+                hlr_id=getattr(group_units[0], "hlr_id", "") or "",
+                hlr_content=hlr_content,
+                hlr_rationale=hlr_rationale,
+                signal_category=signal_category,
+                match_type=merged_match_type,
+                matched_profile_keys=list(merged_keys),
+                matched_profile_count=len(merged_keys),
+                match_evidence=merged_evidence,
+                overall=overall,
+                summary=merged_summary,
+                internal_key=req_key,
+            )
+        )
+
+        req_copy = base_req.model_copy(deep=True)
+        req_copy.internal_key = req_key
+        req_copy.content = hlr_content
+        req_copy.match_content = ""
+        req_copy.reference_context = merged_context
+        expected_row_keys = _union_keys([
+            list(getattr(unit, "expected_row_keys", []) or [])
+            for unit in group_units
+        ])
+        merged_units.append(
+            ReferenceUnit(
+                unit_key=req_key,
+                req_key=req_key,
+                group_id="merged",
+                hlr_id=getattr(group_units[0], "hlr_id", "") or "",
+                ordinal=getattr(group_units[0], "ordinal", 0),
+                requirement=req_copy,
+                reference_context=merged_context,
+                expected_row_keys=expected_row_keys,
+                coverage_state=merged_ledger,
+                has_effect=any(
+                    getattr(unit, "has_effect", False) for unit in group_units
+                ),
+                subject=" / ".join(subject for subject in subjects if subject),
+            )
+        )
+
+    stats = dict(match_result.stats or {})
+    stats["hlr_total"] = len(merged_results)
+    stats["hlr_已匹配"] = sum(
+        1 for result in merged_results if result.match_type == "已匹配"
+    )
+    stats["hlr_待确定"] = sum(
+        1 for result in merged_results if result.match_type == "待确定"
+    )
+    stats["hlr_无匹配"] = sum(
+        1 for result in merged_results if result.match_type == "无匹配"
+    )
+    merged_match_output = ReverseMatchOutput(
+        generated_at=match_result.generated_at,
+        total_hlr=len(merged_results),
+        total_eoicd_profiles=match_result.total_eoicd_profiles,
+        stats=stats,
+        results=merged_results,
+        eoicd_unmatched_profile_keys=list(
+            match_result.eoicd_unmatched_profile_keys or []
+        ),
+    )
+    return merged_units, merged_match_output
+
+
 def aggregate_reference_stage(
     *,
     units: list[Any],
