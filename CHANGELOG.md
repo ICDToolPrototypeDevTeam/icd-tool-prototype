@@ -2,6 +2,21 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-21
+
+### Added
+
+- **正确性分析上传页系统类型自动识别**：前端上传 HLR 文件后先调用新的只读预览接口 `POST /api/v4/hlr/detect-profile`（只校验 `.docx` / `.xlsx`、分块写入临时文件并在请求结束清理，不创建任务、不写 `OUTPUT_DIR`、不调用 LLM 或 profile hook），由确定性评分给出 `resolved` / `ambiguous` / `unknown` 结论、最多 3 个候选及安全证据摘要（需求编号前缀 / 结构 / 标题或 Sheet 名 / 关键词 / 文件名，不回显完整需求正文）。仅对内置 `ams` / `fgmc` / `hscu` / `rpdu` 自动推荐（RPDU 仅 `.xlsx`），`generic` / `fsecu` 永不自动推荐。识别明确时页面自动预填并标注“自动识别”，预填值可见、可修改；多候选时仅列出候选系统供人工选择，页面不展示匹配度、依据等内部评分细节（`score` / `evidence` 仅保留在接口响应中用于诊断与测试）；未识别或失败时不自动选择并支持重试/手动选择；手动选择始终优先于异步识别结果，更换或移除 HLR 时清除自动预填值，移除文件或“清空全部”后回到未选择状态。下拉框不再提供“自动识别”选项，提交任务时始终显式携带 `controller_profile`；“其他系统”仍只能手动选择并须完成自定义表格样式配置 — `backend/app/v4/profile_detection.py`、`backend/app/api/v4/hlr_detection.py`、`backend/app/api/v4/{router,schemas}.py`、`backend/app/v4/profiles/{ams,fgmc,hscu,rpdu}/config.yaml`、`frontend/src/{api/index.ts,types.ts,components/HlrSchemaEditor.tsx,pages/CorrectnessPage.tsx,index.css}`、`backend/profile_detection_tests/`。
+- **上传前识别规则配置**：四个内置 profile 的 `auto_detect` 补充 `id_prefixes`、`title_keywords` 与 `domain_keywords`（AMS `FSF21`、FGMC `FGMC`、HSCU `FSF29`、RPDU `FSF24`），沿用各 profile 原有 `cell_patterns` 结构约束；评分优先使用需求编号前缀与结构匹配，文件名仅作弱信号，单独文件名不能触发自动预填。
+
+### Changed
+
+- **正确性分析系统类型选择语义**：旧版上传页“自动识别”选项已移除；启用引用解析增强（前端默认）时任务提交必须显式提供 `controller_profile`，未识别时用户需手动选择内置系统或“其他系统”。仅未提交 `reference_options` / `attachment_files_options` 的旧请求省略该字段时，后端继续沿用历史自动识别逻辑，原反向管线解析入口未改动。
+
+### 文档
+
+- 同步更新 `docs/architecture/api.md`（新增 16.8 上传前识别接口契约、字段、证据与错误码，补充 `controller_profile` 必填/兼容说明）、`docs/project/workflow.md`（Step 0 上传前识别预览与显式系统类型流程）、`docs/architecture/current-architecture.md`（新增模块与路由聚合关系）、`docs/project/scope.md`（控制器 profile 范围、`generic` 与上传前识别/显式选择语义）、`frontend/src/content/usage-guide.{md,html}`（系统类型自动识别/手动选择、候选/未识别/失败处理与故障排查；页面仅展示识别结论与候选系统，不展示匹配度或依据条目）、`backend/app/v4/profiles/rpdu/README.md`（`auto_detect` 新增字段与预览识别用途）、`docs/development/development-log.md`。
+
 ## [Unreleased] - 2026-12-14
 
 ### Changed

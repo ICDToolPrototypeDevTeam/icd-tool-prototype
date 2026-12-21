@@ -174,6 +174,9 @@ ai_labeling:
 auto_detect:
   min_rows: 5
   required_cols: 2
+  id_prefixes: ["FSF29"]
+  title_keywords: ["液压", "作动", "液压泵", "液压系统", "作动器"]
+  domain_keywords: ["液压", "作动", "液压泵", "作动器"]
   cell_patterns:
     "0":
       contains: "需求ID"

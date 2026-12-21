@@ -67,6 +67,7 @@ API 设计应遵守以下原则：
 | `/api/v4/hlr-schemas/{schema_id}`              | `DELETE` | 删除自定义样式（内置模板只读） |
 | `/api/v4/hlr-schemas/scan`                     | `POST` | 扫描上传 .docx 的表格 / .xlsx 的 Sheet 表头（不调用 LLM） |
 | `/api/v4/hlr-schemas/preview`                  | `POST` | 用指定样式试解析 .docx / .xlsx（不调用 LLM） |
+| `/api/v4/hlr/detect-profile`                   | `POST` | 上传前预览 HLR 归属的内置系统类型（只读临时文件；不创建任务、不写输出、不调用 LLM；第 16.8 节） |
 | `/api/v4/audit/logs`                           | `GET`  | 审计日志查询（登录日志 / 操作日志，服务端分页与筛选，第 19 节） |
 | `/api/v4/audit/logs/{log_id}`                  | `GET`  | 单条审计日志详情（含业务明细与原始 User-Agent） |
 | `/api/v4/audit/meta`                           | `GET`  | 审计筛选词表（模块 / 动作 / 角色 / 结果，均为中文标签） |
@@ -123,7 +124,7 @@ Content-Type: multipart/form-data
 | `use_mock_llm` | bool (form) | 否（默认不覆盖） | 显式覆盖 mock 开关；未提供时以 `.env` 的 `USE_MOCK_LLM` 为准（当前前端总是显式提交本字段） |
 | `judge_providers` | list[str] (form) | 否（默认 `["deepseek"]`） | 多模型 panel provider 白名单 ∈ `{deepseek, minimax, qwen}` |
 | `enable_traceability_prefilter` | bool (form) | 否（默认 false） | 是否启用追溯预筛选 |
-| `controller_profile` | str (form) | 否（空 = 自动识别） | 系统类型 ∈ `{ams, fgmc, hscu, rpdu, generic}`，决定 HLR 解析规则、分类关键词、追溯表配置与 AI 标注示例；`generic`（其他系统/通用）必须同时提供 `hlr_schema`，且不会被自动识别命中 |
+| `controller_profile` | str (form) | 启用引用解析增强时必填 | 系统类型 ∈ `{ams, fgmc, hscu, rpdu, generic}`，决定 HLR 解析规则、分类关键词、追溯表配置与 AI 标注示例；启用 `reference_options`（前端默认发送 `enabled=true`）时必须显式提供，缺失或为空 → 422；仅未提交 `reference_options` / `attachment_files_options` 的旧请求省略该字段时沿用旧版自动识别（见下）；`generic`（其他系统/通用）必须同时提供 `hlr_schema`，且不会被自动识别命中 |
 | `no_refine` | bool (form) | 否（默认 false） | 仅 RPDU profile 生效；`true` 时关闭 Step 3.5 refine 后处理（matched ICD Block 无关过滤 + 精确/同义词补采），与最初版 RPDU 行为对齐做 A-B 对照 |
 | `hlr_schema` | str (form, JSON) | 否（默认不启用） | 自定义 HLR 表格样式引用（见下）；Word 按行标签、Excel 按表头生效，且必须同时提供 `controller_profile` |
 | `hlr_word_file_security_level` | str (form) | 是 | SWHLR 需求文件密级 ∈ `{public, commercial_secret}`（公开 / 普通商密）；缺失或非法值 → 422 |
@@ -138,11 +139,11 @@ Content-Type: multipart/form-data
 
 `attachment_files` 为任务附件（任意类型，单文件 / 单请求大小限制同下）。文件保存在 `input/attachment/` 独立子目录，落盘名重名时自动追加 `_1` / `_2` 序号，不覆盖；**不会传给反向管线**，也不进入 `input_files` 列表。每个附件在 manifest 中记录 `{path, name, size}`（`path` 为相对 `job_dir` 的路径，`name` 为上传时的原始文件名），续跑重写 manifest 时保留该清单。
 
-上传并发加固：文件按 1MB 分块流式写入 `.part` 临时文件，完成后原子改名；单文件上限 50MB、单请求全部文件合计上限 200MB（含 `/completeness-analysis`、`/hlr-schemas/scan`、`/hlr-schemas/preview`），超限返回 413。HLR 表格自动识别等 CPU 型探测在线程池执行，不阻塞事件循环。
+上传并发加固：文件按 1MB 分块流式写入 `.part` 临时文件，完成后原子改名；单文件上限 50MB、单请求全部文件合计上限 200MB（含 `/completeness-analysis`、`/hlr-schemas/scan`、`/hlr-schemas/preview`、`/hlr/detect-profile`），超限返回 413。HLR 表格自动识别等 CPU 型探测在线程池执行，不阻塞事件循环。
 
 `judge_providers` 任一不在白名单 → 422。
 
-`controller_profile` 不在白名单 → 422（在创建任务前 fail fast）。不传该字段时按文档内容自动识别（只覆盖 `ams` / `fgmc` / `hscu` / `rpdu`；`.xlsx` 按各 profile 的 `field_map` 匹配 Sheet 表头，命中多个时 422 要求手动选择；无法识别 → 422，提示手动选择）。
+`controller_profile` 不在白名单 → 422（在创建任务前 fail fast）。启用引用解析增强（`reference_options.enabled=true`，前端默认）时必须显式提供 `controller_profile`，缺失或为空 → 422，不允许上传阶段自动识别预读；前端上传页通过 `POST /api/v4/hlr/detect-profile` 预览建议并自动预填，提交时始终显式携带用户确认后的 `controller_profile`。仅未提交 `reference_options` / `attachment_files_options` 的旧请求省略该字段时，继续沿用历史 `_detect_system_type` 自动识别（只覆盖 `ams` / `fgmc` / `hscu` / `rpdu`；`.xlsx` 按各 profile 的 `field_map` 匹配 Sheet 表头，命中多个时 422 要求手动选择；无法识别 → 422，提示手动选择）。
 
 `no_refine` 仅 RPDU profile 生效；非 RPDU profile 传入该字段被忽略。CLI 等价形参为 `reverse-analyze --no-refine`。
 
@@ -368,6 +369,7 @@ Content-Type：
 | 任一上传文件缺少对应密级或密级不在 `{public, commercial_secret}` | 422 | 两个上传端点一致，创建任务前 fail fast |
 | 多文件密级数量与文件数不一致 | 422 | `traceability_files_security_levels` / `attachment_files_security_levels` / `trace_files_security_levels` 必须一个文件一个值 |
 | `controller_profile` 不在白名单 | 422 | `controller_profile: unsupported '<name>'; allowed: ams, fgmc, hscu, rpdu, generic` |
+| 启用引用解析增强（`reference_options.enabled=true`）但未提供 `controller_profile` | 422 | `启用引用解析增强时必须显式选择系统类型（controller_profile），不允许自动识别预读` |
 | 使用 `hlr_schema` 但未提供 `controller_profile` | 422 | `使用自定义样式时请选择系统类型` |
 | `hlr_schema` 引用非法（JSON 损坏 / 未知 `template_id` 或 `schema_id` / 内置模板与系统类型不一致 / 配置校验失败） | 422 | 创建任务前 fail fast |
 | 以 `builtin_rpdu` 作为自定义样式引用 | 422 | RPDU 使用内置解析，不支持自定义表格样式 |
@@ -1147,14 +1149,54 @@ Content-Type: multipart/form-data
 | 未登录 | 401 |
 | 普通用户新建 / 更新 / 删除样式（仅管理员） | 403 |
 | 新建 / 更新时名称非法（空 / 超 50 字符 / 含控制字符、不可见格式字符或孤立代理项）或 `config` 校验失败 | 422 |
-| `scan` / `preview` 上传文件非 `.docx` / `.xlsx` | 422 |
+| `scan` / `preview` / `hlr/detect-profile` 上传文件非 `.docx` / `.xlsx`（或缺少文件名） | 422 |
 | `scan` / `preview` 上传文件超过 50 MB（分块读取，超限即拒绝） | 422（`文件过大`） |
-| `scan` / `preview` 上传的 HLR 文件无法解析（损坏 zip / python-docx / openpyxl 错误） | 422（`无法解析该 HLR 文件`） |
+| `hlr/detect-profile` 上传文件超过 50 MB（分块读取，超限即拒绝） | 413（`文件过大，请上传不超过 50 MB 的 HLR 文件`） |
+| `scan` / `preview` / `hlr/detect-profile` 上传的 HLR 文件无法解析（损坏 zip / python-docx / openpyxl 错误） | 422（`无法解析该 HLR 文件`） |
 | `preview` 的 `controller_profile` 不在白名单，或内置模板与所选控制器不一致 | 422 |
 | 名称与已有自定义样式或内置模板显示名重复（忽略大小写） | 409 |
 | 修改 / 删除内置模板 | 403 |
 | `{schema_id}` 不存在（PUT / DELETE / `preview` 的 `schema_id` 引用） | 404 |
 | 内置控制器配置加载失败（部署包缺失或损坏 profile 目录）：GET 列表与 `preview` 映射为 422；`POST` / `PUT` 在名称唯一性检查中也会间接加载内置模板，部署包损坏时为 500 | 422 / 500 |
+
+### 16.8 上传前识别系统类型
+
+```text
+POST /api/v4/hlr/detect-profile
+Content-Type: multipart/form-data
+```
+
+请求字段：`file`（UploadFile，仅 `.docx` / `.xlsx`）。需登录且通过业务访问校验（审计管理员 → 403）。用于在反向分析上传页预览 HLR 可能归属的内置系统类型，**不创建任务、不落 `OUTPUT_DIR`、不调用 LLM / profile hook**；仅在临时目录读取上传文件并在请求结束后清理。正式任务提交时仍须显式携带 `controller_profile`，不会在任务管线内自动识别。
+
+预期返回（`V4HLRDetectionResponse`）：
+
+```json
+{
+  "status": "resolved",
+  "recommended": "ams",
+  "confidence": "high",
+  "candidates": [
+    {
+      "profile": "ams",
+      "display_name": "空气管理系统控制器 (AMS)",
+      "score": 0.96,
+      "evidence": [
+        { "kind": "requirement_id_prefix", "text": "命中 12 条 FSF21 开头的需求编号" },
+        { "kind": "structure", "text": "需求表头匹配 2 个字段，识别到 12 条需求记录" }
+      ]
+    }
+  ],
+  "message": "已识别为空气管理系统控制器 (AMS)"
+}
+```
+
+- `status`：`resolved`（高置信度唯一推荐，`recommended` 必为内置系统类型）/ `ambiguous`（存在候选但不足以唯一确定，`recommended=null`，前端展示候选系统供人工点击选择）/ `unknown`（无命中候选，`recommended=null`）。三种结果均返回 **200**。
+- `confidence`：`high`（仅 `resolved`）/ `medium` / `low`。
+- `candidates`：最多 3 个候选，按 `score` 降序、同分按 profile 名称排序；每项含 `profile`、`display_name`、`score`（0–1，保留 3 位小数）与 `evidence`。自动识别白名单仅 `ams` / `fgmc` / `hscu` / `rpdu`，`generic` 与 `fsecu` 永不作为候选；`rpdu` 仅对 `.xlsx` 作为候选（Word 不推荐 RPDU）。
+- 识别为确定性本地评分，不调用模型、不读取外部配置：优先使用需求编号前缀与结构约束（需求表头/行标签/字段覆盖率等强信号），标题或 Sheet 名、领域关键词、文件名为弱信号；仅靠文件名不能达到 `resolved`。
+- `evidence[].kind`：`requirement_id_prefix` / `structure` / `title` / `keyword` / `filename`。`text` 为可安全用于诊断的摘要（计数、命中前缀或关键词、文件名等），**不回显完整需求正文**。`score` 与 `evidence` 仅作为接口诊断/测试字段返回，**前端不向用户展示匹配度或依据条目**。
+- 错误：未登录 401；审计管理员 403；缺少文件名或后缀非 `.docx` / `.xlsx` → 422；损坏或无法解析的 `.docx` / `.xlsx` → 422（`无法解析该 HLR 文件，请确认文件为有效的 .docx / .xlsx`）；超过 50 MB → 413（`文件过大，请上传不超过 50 MB 的 HLR 文件`）。
+- 前端行为约定：`resolved` 自动预填（显示为“自动识别 · 系统”，可修改），手动改选其他系统时仅显示识别建议及“使用建议”按钮、不自动覆盖；`ambiguous` 不自动选择，仅列出候选系统名称（选中项标注“已选择”），不展示 `score` / `evidence`；`unknown` / 识别失败不自动选择，提示手动选择系统类型或“其他系统”，失败时可重试；任何手动选择优先于异步识别结果。`generic`（其他系统）只能手动选择并配置表格样式。
 
 ## 17. 认证、账号管理与权限（阶段 A）
 

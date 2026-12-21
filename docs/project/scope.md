@@ -100,14 +100,15 @@ ICD工具原型 是一套双向覆盖性分析工具：
 
 ### 8.2.1 V4 Controller Profile（Issue #63 / Issue #74）
 
-V4 通过 `controller_profile` 字段控制输入解析规则（默认 `ams`）：
+V4 通过 `controller_profile` 字段控制输入解析规则，反向正确性分析支持 `ams` / `fgmc` / `hscu` / `rpdu` / `generic` 五种系统类型。上传 HLR 文件后提供内置系统类型自动识别辅助（仅 `ams` / `fgmc` / `hscu` / `rpdu`，RPDU 仅 `.xlsx`）：识别明确时自动预填且可修改；识别不明确、未识别或失败时不自动选择，由用户手动选择；`generic`（其他系统）只能手动选择并须配置自定义 HLR 表格样式。提交任务时始终显式携带用户确认后的 `controller_profile`。
 
 | profile id | 适用控制器 | 术语表位置 | HLR 需求表结构 | 追溯表文件名 |
 | --- | --- | --- | --- | --- |
-| `ams` | 空气管理系统控制器（默认） | `tables[0]` | ≥ 8 行 × ≥ 2 列 | `设备需求与系统ICD追溯表.xlsx` + `单模块需求矩阵分析（设备2软件高层）-裁剪.xlsx`（精确名） |
+| `ams` | 空气管理系统控制器 | `tables[0]` | ≥ 8 行 × ≥ 2 列 | `设备需求与系统ICD追溯表.xlsx` + `单模块需求矩阵分析（设备2软件高层）-裁剪.xlsx`（精确名） |
 | `fgmc` | 燃油测量管理计算机 | `tables[1]` | ≥ 12 行 × ≥ 2 列（含"是否为需求"= "否" 过滤） | `*追溯*.xlsx` + `*矩阵分析*.xlsx`（glob 模式） |
 | `hscu` | 液压系统控制单元 | 关键字扫描（首行含"缩略语/缩写"的表；未命中 → 空） | 全表扫描；「需求ID」行头 + 值以 `FSF29` 开头；跳过登记写入 `parse_warnings`（行标签用 `需求正文` 而非 `需求中文`） | `附件1*需求*ICD*.xlsx` + `*液压*单模块需求矩阵*.xlsx` |
 | `rpdu` | 远程功率分配单元（Issue #74） | N/A（Excel 无术语表） | `.xlsx` 需求清单：按表头定位（旧版式 A/B/C → 需求编号 / 模块名称 / 需求内容 作为兜底） | `*配电系统需求与EoICD追溯表*.xlsx` + `*单模块需求矩阵分析*.xlsx`（header 关键字自适应） |
+| `generic` | 其他系统（通用） | 由自定义样式驱动 | 无内置规则，必须配置自定义 HLR 表格样式（至少映射需求编号与需求正文） | 不支持追溯预筛 |
 
 profile 配置位于 `backend/app/v4/profiles/{id}/config.yaml`，覆盖 HLR 字段映射、分类关键词（analog / discrete / bus 等）、追溯表配置和 AI 标注示例四类内容。
 
@@ -115,9 +116,9 @@ Excel 需求清单与 Word 共用同一份 `hlr_parser.field_map`：Word 按行�
 
 追溯表文件定位为「模式优先 + 内容兜底」：先按上表模式匹配文件名；某张表未命中模式时按内容判型自动识别（表 1 = 任一 sheet 首个非空行同时含 ERD 与 ICD 列头关键词；表 2 = 前 50 行内含 `_HLR_` 高层需求编号），以适配改名（版本后缀、落盘清洗、编码降级）后的文件；两类判定均不命中时仍报「输入文件缺失」（任务失败）。候选池按 `.xlsx` 扩展名收集、不区分大小写。
 
-不带 `controller_profile` 字段时行为与 Issue A 完全一致（AMS 默认），向后兼容。
+当前前端正确性分析任务始终显式提交 `controller_profile`；仅未提交 `reference_options` / `attachment_files_options` 的旧请求省略该字段时保留历史兼容行为（由后端按文件内容自动识别 `ams` / `fgmc` / `hscu` / `rpdu`，不覆盖 `generic`）。
 
-如后续需要支持上述能力，应通过新的 Issue、设计文档或 ADR 进行明确。
+如需扩展新的系统类型或解析规则，应通过新的 Issue、设计文档或 ADR 明确。
 
 ### 8.2.2 Profile 扩展维度（Issue #74）
 

@@ -51,6 +51,62 @@
 
 ## 3. 开发记录
 
+### 2026-12-21 正确性分析上传页系统类型自动识别
+
+#### 任务目标
+
+反向分析已默认启用引用解析增强，后端在任务提交时要求显式 `controller_profile`，但上传页仍保留旧“自动识别”选项。本次在不恢复任务管线内自动识别预读的前提下，通过上传前只读预览保留智能系统类型识别：识别明确时自动预填且可修改，识别不明确/未知/失败时引导人工选择，手动选择始终优先。
+
+#### 完成内容
+
+1. 后端识别领域模块：新增 `app/v4/profile_detection.py`（无 FastAPI/LLM/持久化依赖）。有界读取 `.docx` 表格/段落与 `.xlsx` Sheet，按需求编号前缀、结构约束（强信号）及标题/关键词/文件名（弱信号）加权评分；候选白名单仅 `ams` / `fgmc` / `hscu` / `rpdu`（RPDU 仅 `.xlsx`），`generic` / `fsecu` 永不作为候选；输出 `resolved` / `ambiguous` / `unknown`、最多 3 个候选与安全证据摘要（不回显完整需求正文）；损坏文件抛出 `ProfileDetectionFileError`。
+2. 后端预览接口：新增 `POST /api/v4/hlr/detect-profile`（`app/api/v4/hlr_detection.py`），接收 multipart `file`，仅接受 `.docx` / `.xlsx`；分块写临时文件并限制 50 MB（413）；在线程池运行识别，临时目录请求结束自动清理；不创建任务、不落 `OUTPUT_DIR`、不调用 LLM；`resolved` / `ambiguous` / `unknown` 均返回 200，不支持后缀或损坏文件 422；路由挂 `_business_only` 业务准入。`router.py` / `schemas.py` 同步注册与响应模型。
+3. 识别规则配置：四个内置 profile 的 `auto_detect` 补充 `id_prefixes`（AMS `FSF21`、FGMC `FGMC`、HSCU `FSF29`、RPDU `FSF24`）、`title_keywords`、`domain_keywords`，沿用原有 `cell_patterns`；仅靠文件名不能达到 `resolved`。
+4. 前端上传前识别与选择状态：`CorrectnessPage.tsx` 在 HLR 文件新增/更换/移除时调用预览接口（请求令牌丢弃过期响应、按文件 id 去重），维护 `idle/detecting/resolved/ambiguous/unknown/error` 状态与 `none/auto/manual` 来源；手动选择优先于异步结果；更换/移除文件清除自动预填并保留手动值；提交前校验系统类型及 `generic` 自定义样式，仍始终显式提交 `controller_profile`。
+5. 前端解析规则卡片：`HlrSchemaEditor.tsx` 下拉框移除“自动识别”选项，改为禁用占位提示；`resolved` 时自动预填并标注“自动识别 · 系统”（手动选择显示“手动选择 · 系统”且不覆盖）；`ambiguous` 仅展示候选系统名称与“已选择”状态并支持点击选择/转选“其他系统”；`unknown` 提示手动选择或“其他系统”；`error` 展示错误并支持“重试识别”；`generic` 仍只能手动选择且先配置样式；同步补充 `index.css` 样式与移动端布局。
+6. 测试：新增 `backend/profile_detection_tests/`（9 个领域测试 + 5 个接口测试）覆盖四类内置系统识别、RPDU 仅 Excel、多候选、无关文档、`generic`/`fsecu` 排除、误导性文件名、仅文件名不解析、证据不泄露正文、损坏文件、接口 200/422/413 契约。
+7. 文档：同步更新 API、业务流程、架构、项目范围（`docs/project/scope.md`）、RPDU profile 说明、使用说明与变更记录。
+8. 根据浏览器实测反馈精简展示（2026-12-21）：移除自动识别/候选下方的证据条目（`EvidenceList`）与候选“匹配度 N%”，候选卡片仅显示系统名称与已选状态；手动改选其他系统时提示改为“识别建议为 X”+“使用建议”按钮，不再显示“不会自动覆盖”等实现细节；错误提示不再拼接后端校验细节或重复“系统类型识别失败”，未知错误统一为简短中文提示。后端 `score` / `evidence` 接口字段保留用于诊断与测试，前端不再展示；同步更新 API 文档、业务流程、使用说明与变更记录。
+
+#### 新增/修改文件
+
+1. 新增 `backend/app/v4/profile_detection.py`、`backend/app/api/v4/hlr_detection.py`。
+2. 新增测试目录 `backend/profile_detection_tests/`（`__init__.py`、`support.py`、`test_profile_detection.py`、`test_hlr_detection_api.py`）。
+3. 修改 `backend/app/api/v4/router.py`、`backend/app/api/v4/schemas.py`、`backend/app/v4/profiles/{ams,fgmc,hscu,rpdu}/config.yaml`。
+4. 修改 `frontend/src/types.ts`、`frontend/src/api/index.ts`、`frontend/src/pages/CorrectnessPage.tsx`、`frontend/src/components/HlrSchemaEditor.tsx`、`frontend/src/index.css`。
+5. 文档：`docs/architecture/api.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/project/scope.md`、`frontend/src/content/usage-guide.md`、`frontend/src/content/usage-guide.html`、`backend/app/v4/profiles/rpdu/README.md`、`CHANGELOG.md`、`docs/development/development-log.md`。
+
+#### 验证方式
+
+1. 后端编译：`cd backend && PYTHONIOENCODING=utf-8 python -m compileall -q app/v4/profile_detection.py app/api/v4/hlr_detection.py app/api/v4/schemas.py app/api/v4/router.py`。
+2. 新增测试：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest discover -s profile_detection_tests -p "test_*.py" -v`。
+3. 回归测试：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest discover -s reference_tests -p "test_*.py" -q`。
+4. 路由注册检查：导入 `app.api.v4.router.router`，确认存在 `POST /hlr/detect-profile`。
+5. 前端类型检查：`cd frontend && npx tsc --noEmit`。
+6. 前端构建：`cd frontend && npm run build`。
+
+#### 验证结果
+
+1. 后端编译通过（`COMPILE_OK`）。
+2. 新增测试 14/14 通过（`Ran 14 tests in 0.578s`, `OK`）。
+3. 现有 reference 回归 105/105 通过（`Ran 105 tests in 3.011s`, `OK`；过程中的取消/损坏用例 traceback 为测试预期日志）。
+4. 路由注册检查通过：`[(['POST'], '/hlr/detect-profile')]`。
+5. 前端类型检查通过（退出码 0）。
+6. 前端生产构建通过（`BUILD_EXIT=0`；仅有既有 chunk 体积提示）。
+7. 2026-12-21 展示精简后复验：`cd frontend && npx tsc --noEmit && npm run build` 通过（退出码 0，生产构建 3.62s；仅有既有 chunk 体积提示）；`frontend/src` 中已无 `EvidenceList`、`hlr-detect__evidence`、“匹配度”、“不会自动覆盖”残留。
+8. **尚未验证**：展示精简后的页面尚未重新在浏览器中走查；原版自动识别展示已由用户浏览器实测并反馈，本地运行后端的完整联调仍未验证。
+
+#### 遗留问题
+
+1. 自动识别评分为启发式确定性规则，基于合成 fixture 与 profile 配置验证；对真实历史样例的覆盖率与阈值仍建议用业务样例做一轮冒烟核对。
+2. 前端上传页的自动识别展示已完成初步浏览器实测并按反馈精简；候选点击、切换/移除文件、手动覆盖、错误重试及精简后的展示仍待浏览器手工验收。
+3. 未修改旧版反向管线中用于兼容旧请求的自动识别逻辑；若后续彻底下线旧请求兼容，可另行收敛。
+
+#### 下一步建议
+
+1. 启动前后端后在浏览器中走查：上传真实 AMS/FGMC/HSCU/RPDU 样例确认自动预填、多候选/未识别/损坏或超限文件提示、手动优先与重试，再试跑一次完整反向任务。
+2. 根据真实样例核对四个 profile 的 `id_prefixes` / 关键词配置是否需要微调，并补充对应回归用例。
+
 ### 2026-12-01 登录后使用说明帮助弹层
 
 #### 任务目标
