@@ -127,7 +127,7 @@ def _build_reports(tmp: Path, merged, notes, *, analysis_data=None):
         cases=merged.cases,
         reference_notes=notes,
     )
-    generate_analysis_report(analysis_data, analysis_xlsx)
+    generate_analysis_report(analysis_data, analysis_xlsx, reference_notes=notes)
 
     return {
         "match_path": match_path,
@@ -533,10 +533,15 @@ class ReportViewTests(unittest.TestCase):
                 by_content = {str(row[2]): str(row[analysis_col]) for row in dup_rows}
                 self.assertIn("需求A：发送信号 A_SIG。", by_content)
                 self.assertIn("需求B：发送信号 B_SIG。", by_content)
-                self.assertIn("设备数据字典_V2.1.xlsx/Sheet1!C1", by_content["需求A：发送信号 A_SIG。"])
-                self.assertNotIn("Sheet1!C2", by_content["需求A：发送信号 A_SIG。"])
-                self.assertIn("设备数据字典_V2.1.xlsx/Sheet1!C2", by_content["需求B：发送信号 B_SIG。"])
-                self.assertNotIn("Sheet1!C1", by_content["需求B：发送信号 B_SIG。"])
+                # 引用信息从具体分析列移出，改写到独立的引用核对 sheet。
+                self.assertNotIn("Sheet1!C1", by_content["需求A：发送信号 A_SIG。"])
+                self.assertNotIn("Sheet1!C2", by_content["需求B：发送信号 B_SIG。"])
+                ref_rows = _xlsx_rows(xlsx, "引用核对")
+                ref_by_content = {str(row[2]): row for row in ref_rows}
+                self.assertIn("设备数据字典_V2.1.xlsx/Sheet1!C1", str(ref_by_content["需求A：发送信号 A_SIG。"][3]))
+                self.assertNotIn("Sheet1!C2", str(ref_by_content["需求A：发送信号 A_SIG。"][3]))
+                self.assertIn("设备数据字典_V2.1.xlsx/Sheet1!C2", str(ref_by_content["需求B：发送信号 B_SIG。"][3]))
+                self.assertNotIn("Sheet1!C1", str(ref_by_content["需求B：发送信号 B_SIG。"][3]))
 
     def test_disabled_or_no_notes_outputs_business_values_unchanged(self):
         hlr_out = _hlr([
@@ -892,11 +897,24 @@ class ReportViewTests(unittest.TestCase):
             )
             for key in ("single_path", "consensus_xlsx", "analysis_xlsx"):
                 workbook_text = _workbook_text(paths[key])
+                self.assertIn("引用核对", workbook_text)
                 self.assertIn("接口数据字典.docx", workbook_text)
                 self.assertIn("表2", workbook_text)
                 self.assertIn("第2行第2列", workbook_text)
                 self.assertIn("表头第1行第2列", workbook_text)
                 self.assertIn("块 att-0:T2", workbook_text)
+                # 具体分析/分析列本身不再拼接引用核对提示。
+                wb = load_workbook(paths[key], rich_text=True)
+                detail_sheet = wb["汇总"] if key != "analysis_xlsx" else wb["不一致问题清单"]
+                detail_text = "\n".join(
+                    str(v)
+                    for row in detail_sheet.iter_rows(min_row=2, values_only=True)
+                    for v in row
+                    if v is not None
+                )
+                wb.close()
+                self.assertNotIn("引用核对提示", detail_text)
+                self.assertNotIn("未核实项 / 引用核对缺口", detail_text)
 
     def test_main_snapshot_display_name_overrides_normalized_source_in_notes(self):
         from types import SimpleNamespace

@@ -49,10 +49,8 @@ from app.v4.doc_generators.diff_report_excel_common import (
     ReportRow,
 )
 from app.v4.models import ReverseCase
-from app.v4.reference_integration.report_view import (
-    append_report_note,
-    lookup_reference_note,
-)
+from app.v4.reference_integration.report_sheet import append_reference_sheet
+from app.v4.reference_integration.report_view import strip_reference_sections
 
 _MODEL_DISPLAY = {
     "deepseek": "DeepSeek",
@@ -337,17 +335,7 @@ def _build_single_rows(
                 .get(model, {})
             )
             status = normalize_status(str(model_result.get("coverage_status") or ""))
-            analysis = str(model_result.get("analysis") or "")
-            if reference_notes:
-                req_key = f"main:{match_ordinal}" if match_ordinal >= 0 else ""
-                note = lookup_reference_note(
-                    reference_notes,
-                    case_id=case_id,
-                    req_key=req_key,
-                    index=match_ordinal if match_ordinal >= 0 else None,
-                )
-                if note:
-                    analysis = append_report_note(analysis, note)
+            analysis = strip_reference_sections(model_result.get("analysis") or "")
             confidence = float(model_result.get("confidence") or 0)
             hlr_id = str(hlr_info.get("hlr_id") or result.get("hlr_id") or "")
             hlr_content = str(hlr_info.get("hlr_content") or result.get("hlr_content") or "")
@@ -391,17 +379,7 @@ def _build_single_rows(
                 if 0 <= candidate < len(indexed_unmatched):
                     match_ordinal = indexed_unmatched[candidate][0]
             no_match_counter += 1
-            analysis = str(result.get("analysis") or "")
-            if reference_notes:
-                req_key = f"main:{match_ordinal}" if match_ordinal >= 0 else ""
-                note = lookup_reference_note(
-                    reference_notes,
-                    case_id=case_id,
-                    req_key=req_key,
-                    index=match_ordinal if match_ordinal >= 0 else None,
-                )
-                if note:
-                    analysis = append_report_note(analysis, note)
+            analysis = strip_reference_sections(result.get("analysis") or "")
             rows.append(
                 ReportRow(
                     case_id=case_id,
@@ -450,17 +428,7 @@ def _build_consensus_rows(
         case_id = str(consensus_result.get("case_id") or "")
         match_result = case_match_map.get(case_id, {})
         match_ordinal = case_match_ordinal.get(case_id, consensus_index)
-        analysis = str(consensus_result.get("final_analysis") or "")
-        if reference_notes:
-            req_key = f"main:{match_ordinal}"
-            note = lookup_reference_note(
-                reference_notes,
-                case_id=case_id,
-                req_key=req_key,
-                index=match_ordinal,
-            )
-            if note:
-                analysis = append_report_note(analysis, note)
+        analysis = strip_reference_sections(consensus_result.get("final_analysis") or "")
         status = normalize_status(str(consensus_result.get("final_coverage_status") or ""))
         stars = int(consensus_result.get("star_rating") or 0)
         agreement = str(consensus_result.get("agreement_level") or "")
@@ -491,19 +459,10 @@ def _build_consensus_rows(
     for match_ordinal, match_result in enumerate(match_results):
         if not isinstance(match_result, dict) or match_result.get("match_type") != "无匹配":
             continue
-        analysis = str(
+        analysis = strip_reference_sections(
             match_result.get("summary")
             or "匹配层未找到对应 EoICD 信号，建议人工确认。"
         )
-        if reference_notes:
-            req_key = f"main:{match_ordinal}"
-            note = lookup_reference_note(
-                reference_notes,
-                req_key=req_key,
-                index=match_ordinal,
-            )
-            if note:
-                analysis = append_report_note(analysis, note)
         rows.append(
             ReportRow(
                 case_id=f"NOMATCH-{len(rows) + 1:04d}",
@@ -524,6 +483,7 @@ def _write_workbook(
     *,
     include_consensus: bool,
     summary_writer,
+    reference_notes=None,
 ) -> None:
     raise_if_cancelled()
     wb = Workbook()
@@ -546,6 +506,7 @@ def _write_workbook(
     for sheet_name, sheet_rows in sheets:
         ws = wb.create_sheet(sheet_name)
         write_detail_sheet(ws, sheet_rows, include_consensus=include_consensus)
+    append_reference_sheet(wb, reference_notes)
 
     wb.properties.creator = "ICD工具原型"
     wb.properties.subject = "EoICD 与软件高层需求差异分析"
@@ -597,6 +558,7 @@ def generate_consistency_report(
             total_tokens=total_tokens,
             system_name=system_name,
         ),
+        reference_notes=reference_notes,
     )
 
 
@@ -641,4 +603,5 @@ def generate_consensus_report(
             total_tokens=total_tokens,
             system_name=system_name,
         ),
+        reference_notes=reference_notes,
     )

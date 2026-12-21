@@ -32,10 +32,8 @@ from app.v4.models import (
     AnalysisReportEntry,
     InconsistentAttribute,
 )
-from app.v4.reference_integration.report_view import (
-    append_report_note,
-    lookup_reference_note,
-)
+from app.v4.reference_integration.report_sheet import append_reference_sheet
+from app.v4.reference_integration.report_view import strip_reference_sections
 
 _FONT_NAME = "微软雅黑"
 _BASE_SIZE = 10
@@ -1081,21 +1079,13 @@ def generate_analysis_report(
 ) -> None:
     """Write the six-column inconsistency workbook."""
     entries = list(data.entries)
-    if reference_notes:
-        updated_entries = []
-        for entry_index, entry in enumerate(entries):
-            note = lookup_reference_note(
-                reference_notes,
-                case_id=entry.case_id,
-                hlr_id=entry.hlr_id,
-                index=entry_index,
-            )
-            if note:
-                analysis = append_report_note(entry.analysis, note)
-                if analysis != entry.analysis:
-                    entry = entry.model_copy(update={"analysis": analysis})
-            updated_entries.append(entry)
-        entries = updated_entries
+    cleaned_entries = []
+    for entry in entries:
+        analysis = strip_reference_sections(entry.analysis)
+        if analysis != entry.analysis:
+            entry = entry.model_copy(update={"analysis": analysis})
+        cleaned_entries.append(entry)
+    entries = cleaned_entries
 
     wb = Workbook()
     ws = wb.active
@@ -1266,6 +1256,7 @@ def generate_analysis_report(
     wb.properties.title = title
     wb.properties.subject = "EoICD 与软件高层需求不一致分析"
     wb.properties.creator = "ICD工具原型"
+    append_reference_sheet(wb, reference_notes)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(str(output_path))

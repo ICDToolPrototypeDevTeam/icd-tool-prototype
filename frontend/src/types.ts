@@ -1,12 +1,5 @@
 export type PageState = 'upload' | 'processing' | 'success' | 'error';
 
-/** 引用解析增强：单个附件的分析/模型/报告权限（默认全 false）。 */
-export interface AttachmentPermissions {
-  selected: boolean;
-  model_allowed: boolean;
-  report_allowed: boolean;
-}
-
 export interface FileItem {
   id: string;
   name: string;
@@ -15,8 +8,6 @@ export interface FileItem {
   file?: File;
   /** 该文件的密级（上传时手选）；空串 / 未设置 = 尚未选择 */
   securityLevel?: SecurityLevel | '';
-  /** 仅“参与引用解析增强”的附件使用；未设置等同全 false */
-  attachmentOptions?: AttachmentPermissions;
 }
 
 /** 单个上传文件的密级（随任务保存，用于历史 / 结果展示）。 */

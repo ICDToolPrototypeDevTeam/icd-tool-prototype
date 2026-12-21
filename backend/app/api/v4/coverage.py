@@ -43,6 +43,7 @@ from app.v4.parsers.hlr_schema import HLRSchemaValidationError
 from app.v4.parsers.zip_entry_normalize import ensure_standard_path
 from app.v4.profiles import get_registry, init_registry, _registry
 from app.v4.reference_integration.attachments import (
+    SUPPORTED_ATTACHMENT_EXTENSIONS,
     build_attachment_snapshots,
     build_main_snapshot,
     parse_attachment_options_form,
@@ -420,6 +421,17 @@ async def coverage_analysis(
             len(attachment_files),
             "attachment_files_security_levels",
         )
+        # 支撑材料仅支持文档/表格直接解析；PDF 等格式在上传阶段直接拒绝。
+        for af in attachment_files:
+            suffix = Path(af.filename or "").suffix.lower()
+            if suffix not in SUPPORTED_ATTACHMENT_EXTENSIONS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"attachment_files extension must be one of "
+                        f"{sorted(SUPPORTED_ATTACHMENT_EXTENSIONS)} (got {suffix!r})"
+                    ),
+                )
 
     if judge_providers:
         for p in judge_providers:

@@ -1506,6 +1506,7 @@ def run_reverse_pipeline(
             coverage=merged_stage.coverage,
             merged_notes=merged_stage.reference_notes_by_req,
             main_snapshot=main_snapshot,
+            bundle=getattr(reference_stage, "bundle", None),
         ) or None
         match_path = output_dir / "reverse_matches.json"
         match_path.write_text(

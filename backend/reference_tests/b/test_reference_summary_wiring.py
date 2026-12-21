@@ -327,6 +327,28 @@ class FrontendZeroCountSummaryTests(unittest.TestCase):
         types = (root / "frontend" / "src" / "types.ts").read_text(encoding="utf-8")
         self.assertIn("reference_summary?:", types)
 
+    def test_upload_page_auto_enables_reference_and_rejects_pdf(self):
+        """支撑材料默认全部参与引用解析，不再要求用户逐项勾选。"""
+        root = Path(__file__).resolve().parents[3]
+        page = (
+            root / "frontend" / "src" / "pages" / "CorrectnessPage.tsx"
+        ).read_text(encoding="utf-8")
+        upload = (
+            root / "frontend" / "src" / "components" / "CorrectnessFileUpload.tsx"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("referenceEnabled", page)
+        self.assertNotIn("启用引用解析增强", upload)
+        self.assertNotIn("参与引用分析", upload)
+        self.assertNotIn("允许发送模型", upload)
+        self.assertNotIn("允许在报告中展示", upload)
+        self.assertIn("reference_options", page)
+        self.assertRegex(page, r"enabled\s*:\s*true")
+        self.assertIn("selected: true", page)
+        self.assertIn("model_allowed: true", page)
+        self.assertIn("report_allowed: true", page)
+        self.assertIn("'.docx,.xlsx'", upload)
+        self.assertIn("lower.endsWith('.docx') || lower.endsWith('.xlsx')", upload)
+
 
 if __name__ == "__main__":
     unittest.main()

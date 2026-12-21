@@ -256,7 +256,7 @@ class ReferenceUploadApiTests(_RouteHarness):
         self.assertEqual(len(self.captured), 1)
         self.assertEqual(self.captured[0]["controller_profile"], "ams")
 
-    async def test_supported_attachment_normalized_sha_and_unsupported_pdf_passed_raw(self):
+    async def test_supported_attachment_normalized_sha_and_unsupported_pdf_rejected(self):
         # Prepare upload bytes in memory before calling the async route.
         xlsx_buf = io.BytesIO()
         with zipfile.ZipFile(xlsx_buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -269,45 +269,51 @@ class ReferenceUploadApiTests(_RouteHarness):
             coverage, "_detect_system_type", side_effect=AssertionError("skip preflight")
         ):
             await self._call(
-                attachment_files=[
-                    _upload("字典.xlsx", xlsx_bytes),
-                    _upload("说明.pdf", pdf_bytes),
-                ],
-                attachment_files_security_levels=["public", "public"],
+                attachment_files=[_upload("字典.xlsx", xlsx_bytes)],
+                attachment_files_security_levels=["public"],
                 reference_options=json.dumps({"enabled": True}),
                 attachment_files_options=json.dumps([
                     {"selected": True, "model_allowed": True, "report_allowed": True},
-                    {"selected": True, "model_allowed": False, "report_allowed": True},
                 ]),
                 controller_profile="ams",
             )
         kwargs = self.captured[0]
         job_dir: Path = kwargs["job_dir"]
         snaps = kwargs["attachment_files"]
-        first, second = snaps
+        first = snaps[0]
         self.assertEqual(first["normalization"], "normalized")
         self.assertTrue(first["supported"])
         normalized = job_dir / first["service_path"]
         self.assertTrue(normalized.is_file())
         self.assertIn("_normalized", first["service_path"])
         self.assertEqual(first["sha256"], _sha256(normalized))
-        self.assertEqual(first["sha256"], _sha256(normalized))
         self.assertNotEqual(first["sha256"], hashlib.sha256(xlsx_bytes).hexdigest())
         self.assertTrue((job_dir / first["path"]).is_file())
 
-        self.assertEqual(second["normalization"], "unsupported_format")
-        self.assertFalse(second["supported"])
-        self.assertEqual(second["service_path"], second["path"])
-        self.assertEqual(second["sha256"], hashlib.sha256(pdf_bytes).hexdigest())
-
-        from app.v4.reference_integration.attachments import approved_attachments_for_service
-        from app.v4.reference_integration.options import normalize_reference_options
-
-        approved = approved_attachments_for_service(
-            job_dir, snaps, normalize_reference_options({"enabled": True})
-        )
-        self.assertEqual(Path(approved[0]["path"]), normalized.resolve())
-        self.assertEqual(Path(approved[1]["path"]), (job_dir / second["path"]).resolve())
+        # PDF 等非 Word/Excel 附件在上传阶段直接拒绝，不创建新的任务目录。
+        self.captured.clear()
+        dirs_before = self._task_dirs()
+        for filename in ("说明.pdf", "旧格式.doc", "无扩展名"):
+            with self.subTest(filename=filename):
+                with mock.patch.object(
+                    coverage,
+                    "_detect_system_type",
+                    side_effect=AssertionError("skip preflight"),
+                ):
+                    with self.assertRaises(HTTPException) as ctx:
+                        await self._call(
+                            attachment_files=[_upload(filename, pdf_bytes)],
+                            attachment_files_security_levels=["public"],
+                            reference_options=json.dumps({"enabled": True}),
+                            attachment_files_options=json.dumps([
+                                {"selected": True, "model_allowed": True, "report_allowed": True},
+                            ]),
+                            controller_profile="ams",
+                        )
+                self.assertEqual(ctx.exception.status_code, 422)
+                self.assertIn("attachment_files extension", ctx.exception.detail)
+                self.assertEqual(self._task_dirs(), dirs_before)
+                self.captured.clear()
 
     async def test_enabled_false_with_explicit_permission_true_rejected(self):
         for key in ("selected", "model_allowed", "report_allowed"):

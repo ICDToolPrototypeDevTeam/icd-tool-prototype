@@ -263,11 +263,13 @@ def detect_references(
             quote=s[2],
         )
 
+    sheet_spans: list[tuple[int, int]] = []
     for m in _SHEET_RE.finditer(requirement_text):
         sheet_name = clean_sheet_hint(m.group(1) or m.group(2) or "")
         if not sheet_name or _CELL_TOKEN_RE.match(sheet_name):
             continue
         s = _sentence_for(sentences, m.start(), m.end())
+        sheet_spans.append((m.start(), m.end()))
         _add(
             found,
             kind="sheet_ref",
@@ -282,6 +284,7 @@ def detect_references(
         if not sheet_name:
             continue
         s = _sentence_for(sentences, m.start(), m.end())
+        sheet_spans.append((m.start(), m.end()))
         _add(
             found,
             kind="sheet_ref",
@@ -294,6 +297,8 @@ def detect_references(
 
     for m in _CELL_RE.finditer(requirement_text):
         if any(a <= m.start() and m.end() <= b for a, b in req_id_spans):
+            continue
+        if any(a <= m.start() and m.end() <= b for a, b in sheet_spans):
             continue
         coord = m.group(1)
         if m.group(2):

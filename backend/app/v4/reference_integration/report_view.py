@@ -9,6 +9,7 @@ never exposes document ids, and never copies restricted values or locators.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 NOTE_TITLE = "【引用核对提示】"
@@ -276,6 +277,278 @@ def _render_location(source: dict, display_name: str) -> str:
     return result
 
 
+def _reference_row_key(source: Any, locator_text: str) -> tuple:
+    """Stable key for grouping selected cells that belong to one referenced row."""
+    if not isinstance(source, dict):
+        return ("locator", locator_text)
+    doc_id = _clean(source.get("doc_id"))
+    sheet = _clean(source.get("sheet"))
+    cell_range = _clean(source.get("range") or source.get("cell"))
+    if sheet and cell_range:
+        match = re.match(r"([A-Za-z]{1,3})(\d+)", cell_range)
+        if match:
+            return ("excel", doc_id, sheet, int(match.group(2)))
+    block_id = _clean(source.get("block_id"))
+    row = _locator_int(source.get("row"), 1)
+    if block_id and row is not None:
+        return ("word", doc_id, block_id, row)
+    return ("locator", doc_id, locator_text)
+
+
+def _bundle_index(bundle: Any) -> dict:
+    """Index document blocks for resolving referenced table rows to full content."""
+    index: dict = {"by_block_id": {}, "sheets": {}, "blocks": []}
+    if not isinstance(bundle, dict):
+        return index
+    blocks = bundle.get("blocks")
+    if not isinstance(blocks, list):
+        return index
+    index["blocks"] = blocks
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        block_id = _clean(block.get("block_id"))
+        if block_id:
+            index["by_block_id"][block_id] = block
+        if block.get("kind") == "sheet_region":
+            key = (_clean(block.get("doc_id")), _clean(block.get("sheet")))
+            index["sheets"].setdefault(key, []).append(block)
+    return index
+
+
+def _column_letter(col_index: int) -> str:
+    value = col_index
+    out = ""
+    while value > 0:
+        value, rem = divmod(value - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _bundle_row_pairs(index: dict | None, source: Any) -> list[tuple[str, str, tuple]]:
+    """Return [(header_text, cell_value, column_key)] for the referenced row."""
+    if not index or not isinstance(source, dict):
+        return []
+    doc_id = _clean(source.get("doc_id"))
+    sheet = _clean(source.get("sheet"))
+    cell_range = _clean(source.get("range") or source.get("cell"))
+    if sheet and cell_range:
+        match = re.match(r"([A-Za-z]{1,3})(\d+)", cell_range)
+        if match:
+            row_num = int(match.group(2))
+            for block in index["sheets"].get((doc_id, sheet), []):
+                rows = block.get("rows")
+                if not isinstance(rows, list) or not rows:
+                    continue
+                row_start = int(block.get("row_start", 1) or 1)
+                rel = row_num - row_start
+                if rel < 0 or rel >= len(rows):
+                    continue
+                header_map: dict[int, str] = {}
+                letter_map: dict[int, str] = {}
+                for header in block.get("headers") or []:
+                    if not isinstance(header, dict) or header.get("col") is None:
+                        continue
+                    try:
+                        col_num = int(header["col"])
+                    except (TypeError, ValueError):
+                        continue
+                    header_map[col_num] = _clean(header.get("header_text"))
+                    letter = _clean(header.get("col_letter")) or _column_letter(col_num)
+                    letter_map[col_num] = letter.upper()
+                col_start = int(block.get("col_start", 1) or 1)
+                if not header_map:
+                    header_rows = block.get("header_rows") or []
+                    header_abs = row_start
+                    if header_rows and isinstance(header_rows[0], int):
+                        header_abs = header_rows[0]
+                    h_rel = header_abs - row_start
+                    if 0 <= h_rel < len(rows):
+                        for offset, text in enumerate(rows[h_rel] or []):
+                            header_map[col_start + offset] = _clean(text)
+                pairs: list[tuple[str, str, tuple]] = []
+                values = rows[rel] if isinstance(rows[rel], list) else []
+                for offset, raw in enumerate(values):
+                    value = _clean(raw)
+                    if not value:
+                        continue
+                    col_num = col_start + offset
+                    header = header_map.get(col_num, "")
+                    if not header:
+                        continue
+                    col_key = ("excel", letter_map.get(col_num) or _column_letter(col_num))
+                    pairs.append((header, value, col_key))
+                if pairs:
+                    return pairs
+            return []
+
+    block_id = _clean(source.get("block_id"))
+    row_num = _locator_int(source.get("row"), 1)
+    if block_id and row_num is not None:
+        block = index["by_block_id"].get(block_id)
+        if not isinstance(block, dict):
+            return []
+        rows = block.get("rows")
+        if not isinstance(rows, list) or row_num - 1 < 0 or row_num - 1 >= len(rows):
+            return []
+        header_row = _locator_int(source.get("header_row"), 1)
+        if header_row is None:
+            header_rows = block.get("header_rows") or []
+            if header_rows and isinstance(header_rows[-1], int):
+                header_row = header_rows[-1]
+        headers: list = []
+        if header_row and header_row != row_num and header_row - 1 < len(rows):
+            headers = rows[header_row - 1] if isinstance(rows[header_row - 1], list) else []
+        if not headers and rows:
+            headers = rows[0] if isinstance(rows[0], list) else []
+        values = rows[row_num - 1] if isinstance(rows[row_num - 1], list) else []
+        pairs = []
+        for offset, raw in enumerate(values):
+            value = _clean(raw)
+            header = _clean(headers[offset]) if offset < len(headers) else ""
+            if not value or not header:
+                continue
+            pairs.append((header, value, ("word", offset + 1)))
+        return pairs
+    return []
+
+
+def _record_reference_row(
+    groups: dict[tuple, dict],
+    source: Any,
+    locator_text: str,
+    *,
+    attribute: str = "",
+    raw_value: str = "",
+    unit: str = "",
+) -> None:
+    key = _reference_row_key(source, locator_text)
+    group = groups.get(key)
+    if group is None:
+        group = {
+            "order": len(groups),
+            "source": dict(source) if isinstance(source, dict) else {},
+            "locators": [],
+            "fields": [],
+        }
+        groups[key] = group
+    if locator_text and locator_text not in group["locators"]:
+        group["locators"].append(locator_text)
+    if attribute or raw_value or unit:
+        field = (
+            attribute,
+            raw_value,
+            unit,
+            dict(source) if isinstance(source, dict) else {},
+        )
+        if field not in group["fields"]:
+            group["fields"].append(field)
+
+
+def _unit_for_column(fields: list[tuple], col_key: tuple, value: str, header: str) -> str:
+    for attribute, raw_value, unit, locator in fields:
+        if not unit or raw_value != value:
+            continue
+        if col_key[0] == "word":
+            if locator.get("col") != col_key[1]:
+                continue
+        elif col_key[0] == "excel":
+            cell = _clean(locator.get("range") or locator.get("cell"))
+            match = re.match(r"([A-Za-z]{1,3})", cell)
+            if not match or match.group(1).upper() != col_key[1]:
+                continue
+        else:
+            continue
+        if unit.casefold() in header.casefold():
+            return ""
+        return unit
+    return ""
+
+
+def _build_reference_rows(
+    bundle: Any, row_groups: dict[tuple, dict]
+) -> list[dict[str, str]]:
+    index = _bundle_index(bundle) if isinstance(bundle, dict) else None
+    references: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for group in sorted(row_groups.values(), key=lambda item: item["order"]):
+        pairs = _bundle_row_pairs(index, group.get("source"))
+        content_lines: list[str] = []
+        if pairs:
+            for header, value, col_key in pairs:
+                suffix = _unit_for_column(group["fields"], col_key, value, header)
+                content_lines.append(
+                    f"{header}：{value}{(' ' + suffix) if suffix else ''}"
+                )
+        else:
+            for attribute, raw_value, unit, _locator in group["fields"]:
+                if not attribute and not raw_value:
+                    continue
+                piece = f"{attribute}={raw_value}" if attribute else raw_value
+                if unit:
+                    piece = f"{piece} {unit}"
+                content_lines.append(piece)
+        location = "\n".join(group["locators"])
+        content = "\n".join(content_lines)
+        if not location and not content:
+            continue
+        marker = (location, content)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        references.append({"location": location, "content": content})
+    return references
+
+
+def _gap_detail_from_parts(
+    merged: dict, ordered_gaps: list[dict], safe_coverage: dict
+) -> str:
+    raw_summary = merged.get("summary")
+    if isinstance(raw_summary, str) and raw_summary.strip():
+        lines = raw_summary.strip().splitlines()
+        if lines and lines[0].strip() == "【未核实项 / 引用核对缺口】":
+            lines = lines[1:]
+        return "\n".join(line.rstrip() for line in lines).strip()
+    parts: list[str] = []
+    for gap in ordered_gaps:
+        if not isinstance(gap, dict):
+            continue
+        code = _safe_code(gap.get("code"))
+        if not code or code in {"RESOLVED", "CONFIRMED_DIFFERENCE"}:
+            continue
+        text = _clean(gap.get("text")) or _gap_text(code)
+        parts.append(f"- {text}")
+    if isinstance(safe_coverage, dict) and safe_coverage.get("complete") is False:
+        expected = safe_coverage.get("expected_rows")
+        processed = safe_coverage.get("processed_rows")
+        parts.append(
+            "- 来源行核对不完整"
+            f"（预期 {expected if isinstance(expected, int) else '未知'} 行，"
+            f"已处理 {processed if isinstance(processed, int) else '未知'} 行）"
+        )
+    return "\n".join(parts)
+
+
+_REFERENCE_SECTION_RE = re.compile(
+    r"(?:^|\n{2,})【(?:未核实项\s*/\s*引用核对缺口|引用核对提示)】.*?"
+    r"(?=(?:\n{2,}【)|\Z)",
+    re.S,
+)
+
+
+def strip_reference_sections(text: Any) -> str:
+    """Remove B-generated reference sections from human-facing analysis text.
+
+    The structured equivalent is written to the dedicated ``引用核对`` sheet.
+    Other analysis text is preserved verbatim.
+    """
+    value = str(text if text is not None else "")
+    if not value:
+        return ""
+    cleaned = _REFERENCE_SECTION_RE.sub("", value)
+    return cleaned.strip()
+
+
 # ---------------------------------------------------------------------------
 # Notes construction
 # ---------------------------------------------------------------------------
@@ -393,6 +666,7 @@ def build_reference_notes(
     coverage: Any = None,
     merged_notes: dict[str, dict] | None = None,
     main_snapshot: Any = None,
+    bundle: Any = None,
 ) -> dict[str, dict]:
     """Build safe report notes keyed by original requirement ``req_key``.
 
@@ -400,7 +674,8 @@ def build_reference_notes(
     ``resolution`` is accepted for interface compatibility; all report content
     comes from the already-filtered unit contexts.  ``main_snapshot`` optionally
     supplies the original upload name used for the main document's display
-    name.
+    name; ``bundle`` optionally supplies the parsed blocks used to expand each
+    referenced row into concrete header/value content for the report sheet.
     """
     del resolution  # never read free resolution text here
     by_id, by_name, has_attachments = _permission_maps(attachments)
@@ -419,6 +694,7 @@ def build_reference_notes(
         contexts: list[dict] = []
         effect = False
         hlr_id = ""
+        hlr_content = ""
         for unit in group:
             has_effect = _get(unit, "has_effect", None)
             context = _get(unit, "reference_context", None)
@@ -428,6 +704,11 @@ def build_reference_notes(
                 effect = True
             if not hlr_id:
                 hlr_id = str(_get(unit, "hlr_id", "") or "")
+            if not hlr_content:
+                requirement = _get(unit, "requirement", None)
+                content_value = _get(requirement, "content", "") if requirement is not None else ""
+                if isinstance(content_value, str):
+                    hlr_content = content_value
             if context:
                 contexts.append(context)
         if not effect:
@@ -437,6 +718,7 @@ def build_reference_notes(
         constraint_seen: set[tuple] = set()
         locators: list[str] = []
         locator_seen: set[str] = set()
+        row_groups: dict[tuple, dict] = {}
         gaps: list[dict] = []
         gap_seen: set[tuple[str, str]] = set()
         ledger_for_req = _coverage_codes(coverage, req_key)
@@ -469,18 +751,29 @@ def build_reference_notes(
                     if key in constraint_seen:
                         continue
                     constraint_seen.add(key)
+                    attribute = _clean(entry.get("attribute"))
+                    raw_value = _clean(
+                        entry.get("raw_value")
+                        if entry.get("raw_value") is not None
+                        else entry.get("value")
+                    )
+                    unit = _clean(entry.get("unit"))
                     constraints.append({
                         "role": role_name,
-                        "attribute": _clean(entry.get("attribute")),
-                        "raw_value": _clean(
-                            entry.get("raw_value")
-                            if entry.get("raw_value") is not None
-                            else entry.get("value")
-                        ),
-                        "unit": _clean(entry.get("unit")),
+                        "attribute": attribute,
+                        "raw_value": raw_value,
+                        "unit": unit,
                         "text": piece,
                         "locator": locator,
                     })
+                    _record_reference_row(
+                        row_groups,
+                        source,
+                        locator,
+                        attribute=attribute,
+                        raw_value=raw_value,
+                        unit=unit,
+                    )
 
             # Extra explicit source locators (still permission-checked).
             sources = report.get("sources")
@@ -498,6 +791,7 @@ def build_reference_notes(
                     if locator and locator not in locator_seen:
                         locator_seen.add(locator)
                         locators.append(locator)
+                    _record_reference_row(row_groups, source, locator)
 
             # Explicit report gaps (already permission-filtered by units.py).
             raw_report_gaps = report.get("gaps")
@@ -576,16 +870,21 @@ def build_reference_notes(
         case_id = case_id if isinstance(case_id, str) else ""
         status = merged.get("status")
         status = status if isinstance(status, str) and status else ""
+        references = _build_reference_rows(bundle, row_groups)
+        gap_detail = _gap_detail_from_parts(merged, ordered_gaps, safe_coverage)
 
         notes[req_key] = {
             "req_key": req_key,
             "case_id": case_id,
             "hlr_id": hlr_id,
+            "hlr_content": hlr_content,
             "status": status,
             "critical_unresolved": bool(critical),
             "has_effect": True,
             "constraints": constraints,
             "source_locators": locators,
+            "references": references,
+            "gap_detail": gap_detail,
             "gaps": ordered_gaps,
             "gap_codes": gap_codes,
             "reasons": reasons,
