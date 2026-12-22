@@ -153,6 +153,11 @@ def _strict_role(header_text: Any, base_role: Any = "") -> str:
     return ""
 
 
+def strict_header_role(header_text: Any, base_role: Any = "") -> str:
+    """Public wrapper for the shared header role classifier."""
+    return _strict_role(header_text, base_role)
+
+
 # ---------------------------------------------------------------------------
 # Structure and safe row pre-filtering
 # ---------------------------------------------------------------------------

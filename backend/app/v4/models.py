@@ -88,6 +88,7 @@ class HLRRequirement(BaseModel):
     internal_key: str = Field(default="", exclude=True)
     match_content: str = Field(default="", exclude=True)
     reference_context: dict = Field(default_factory=dict, exclude=True)
+    reference_match_clues: list[str] = Field(default_factory=list, exclude=True)
 
 
 class HLRGlossaryEntry(BaseModel):

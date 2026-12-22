@@ -16,6 +16,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.v4.models import HLRRequirement, HLROutput
+from app.v4.reference_integration.inherited_clues import (
+    extract_inherited_match_clues,
+)
 from app.v4.reference_integration.keys import req_internal_key
 from app.v4.reference_integration.options import normalize_reference_options
 from app.v4.reference_integration.resolution import (
@@ -599,8 +602,8 @@ def _build_unit_context(
     group_filter_active: bool,
     perm_map: dict[str, dict],
     ledger: dict,
-) -> tuple[dict, list[dict]]:
-    """Return (context, model_confirmed_constraints)."""
+) -> tuple[dict, list[dict], list[str]]:
+    """Return (context, model_confirmed_constraints, inherited_match_clues)."""
     refs = [ref for ref in (result.get("refs") or []) if isinstance(ref, dict)]
     explicit_refs = [ref for ref in refs if "inherited_from" not in ref]
     inherited_refs = [ref for ref in refs if "inherited_from" in ref]
@@ -618,6 +621,7 @@ def _build_unit_context(
     report_sources: list[dict] = []
     model_gaps: list[dict] = []
     report_gaps: list[dict] = []
+    inherited_match_clues: list[str] = []
     critical = result.get("critical_unresolved") is True
 
     def add_source(source: dict) -> None:
@@ -863,6 +867,9 @@ def _build_unit_context(
             and reason_code in ("INHERITED_ROWS", "INHERITED_PARTIAL")
             and raw_rows
         ):
+            for clue in extract_inherited_match_clues(raw_rows):
+                if clue not in inherited_match_clues:
+                    inherited_match_clues.append(clue)
             inherited_subject = f"{source['subject']}（章节继承）"
             for row in raw_rows:
                 if not isinstance(row, dict):
@@ -1014,7 +1021,7 @@ def _build_unit_context(
         ),
     }
     clue_info = [{"match_clue": match_clue}] if match_clue else []
-    return context, clue_info
+    return context, clue_info, inherited_match_clues
 
 
 def _build_effect_unit(
@@ -1034,7 +1041,7 @@ def _build_effect_unit(
     )
     result_status = result.get("status")
     result_status = result_status if isinstance(result_status, str) and result_status else "none"
-    context, clue_info = _build_unit_context(
+    context, clue_info, inherited_match_clues = _build_unit_context(
         result=result,
         result_status=result_status,
         group=group,
@@ -1051,6 +1058,7 @@ def _build_effect_unit(
     requirement.internal_key = unit_key
     requirement.content = req.content
     requirement.reference_context = context
+    requirement.reference_match_clues = inherited_match_clues
 
     extras: list[str] = []
     constraints = _format_constraints(context["model"]["normative"])
@@ -1152,6 +1160,7 @@ def build_reference_units(
             requirement.content = req.content
             requirement.match_content = ""
             requirement.reference_context = {}
+            requirement.reference_match_clues = []
             units.append(
                 ReferenceUnit(
                     unit_key=unit_key,

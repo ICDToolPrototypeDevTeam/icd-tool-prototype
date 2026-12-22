@@ -199,7 +199,14 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
     cn_english_tokens: set[str] = set()
     analysis = analysis_text(hlr)
     content_text = analysis or ""
-    for kw in lbl.signal_keywords_set:
+    signal_keywords = set(lbl.signal_keywords_set)
+    raw_clues = getattr(hlr, "reference_match_clues", None) or ()
+    for clue in raw_clues:
+        if isinstance(clue, str):
+            normalized = clue.strip().lower()
+            if normalized:
+                signal_keywords.add(normalized)
+    for kw in signal_keywords:
         if _has_chinese(kw):
             for cn_word, en_tokens in CN_SIGNAL_KEYWORD_MAP.items():
                 if cn_word in kw:
@@ -242,7 +249,7 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
 
         bus_types=lbl.bus_types_set,
         devices=lbl.devices_set,
-        signal_keywords=lbl.signal_keywords_set,
+        signal_keywords=signal_keywords,
         attr_categories=lbl.attr_categories_set,
         direction_keywords=lbl.direction_keywords_set,
         cn_english_tokens=cn_english_tokens,
