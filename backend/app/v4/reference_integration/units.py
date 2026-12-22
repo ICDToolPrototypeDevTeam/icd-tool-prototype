@@ -418,14 +418,57 @@ def _append_unique(target: list, item: Any, key: tuple) -> None:
     target.append(item)
 
 
-def _add_model_constraint(target: list[dict], assertion: dict) -> None:
+def _add_model_constraint(
+    target: list[dict], assertion: dict, subject: str = ""
+) -> None:
     item = {
         "attribute": assertion["attribute"],
         "value": assertion["raw_value"],
         "unit": assertion["unit"],
     }
+    if subject:
+        item["subject"] = subject
     if item not in target:
         target.append(item)
+
+
+def _model_evidence_subject(evidence: dict, assertions: list[dict]) -> str:
+    """Group one referenced table row/file under a readable subject in prompts."""
+    row_key = str(evidence.get("row_key") or "").strip()
+    identity = evidence.get("identity")
+    if isinstance(identity, dict):
+        parts: list[str] = []
+        channel = str(identity.get("channel") or "").strip()
+        direction = str(identity.get("direction") or "").strip()
+        signal = str(identity.get("signal") or "").strip()
+        if channel:
+            parts.append(f"{channel}通道")
+        if direction:
+            parts.append(direction)
+        if signal:
+            parts.append(signal)
+        # A lone direction ("输入"/"输出") is not a row identity; fall through
+        # to a table-column identifier (e.g. 英文名称) or the row key.
+        if channel or signal:
+            return " ".join(parts)
+    preferred = (
+        "信号名",
+        "信号名称",
+        "英文名称",
+        "中文名称",
+        "名称",
+        "Name",
+        "name",
+        "SignalName",
+    )
+    for assertion in assertions:
+        attribute = str(assertion.get("attribute") or "").strip()
+        if attribute not in preferred:
+            continue
+        value = str(assertion.get("raw_value") or "").strip()
+        if value:
+            return f"{attribute}={value}（{row_key}）" if row_key else f"{attribute}={value}"
+    return row_key
 
 
 def _add_report_constraint(target: list[dict], assertion: dict, source: dict) -> None:
@@ -577,7 +620,13 @@ def _build_unit_context(
             report_sources.append(source)
 
     def process_evidence(evidence: dict, role: str, include_in_model: bool) -> None:
-        for assertion in _assertions_for_evidence(evidence):
+        assertions = _assertions_for_evidence(evidence)
+        subject = (
+            _model_evidence_subject(evidence, assertions)
+            if role == "explanatory"
+            else ""
+        )
+        for assertion in assertions:
             doc_id = _source_doc_id(evidence, assertion.get("locator"))
             perm = perm_map.get(doc_id) if doc_id else None
             if not isinstance(perm, dict):
@@ -587,7 +636,7 @@ def _build_unit_context(
             if role == "normative":
                 if include_in_model:
                     if model_allowed:
-                        _add_model_constraint(model_normative, assertion)
+                        _add_model_constraint(model_normative, assertion, subject)
                     else:
                         _add_gap(model_gaps, "MODEL_DISALLOWED", "normative")
                 if report_allowed:
@@ -598,7 +647,7 @@ def _build_unit_context(
                     _add_report_gap(report_gaps, "REPORT_DISALLOWED", "normative")
             elif role == "explanatory":
                 if model_allowed:
-                    _add_model_constraint(model_auxiliary, assertion)
+                    _add_model_constraint(model_auxiliary, assertion, subject)
                 else:
                     _add_gap(model_gaps, "MODEL_DISALLOWED", "explanatory")
                 if report_allowed:

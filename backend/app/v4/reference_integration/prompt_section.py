@@ -15,7 +15,10 @@ SECTION_TITLE = "## 引用证据约束与未决项"
 
 _FIXED_RULES = (
     "以下规则由引用解析结果提供，仅用于约束本次判定：",
-    "- 只有“已确认的强制约束”具有约束力；辅助说明仅作参考，不得据此单独判为已覆盖。",
+    "- 只有“已确认的强制约束”具有覆盖约束力；辅助说明不得单独作为“已覆盖”的依据。",
+    "- 辅助说明中的引用表/接口定义内容必须与 EoICD 匹配块逐项对照；发现属性、数值、单位、"
+    "位宽、位偏移、周期、格式、状态等与 EoICD 不一致时必须如实列为不一致并说明差异，"
+    "不得因属于辅助说明而忽略；无法对应或 EoICD 未定义的属性不得猜测为不一致。",
     "- 参考性引用不参与强制比较，仅用于理解背景。",
     "- 不得猜测未提供的属性或版本；不得选取对判定更有利的解释。",
     "- 存在强制约束未决缺口、来源核对不完整、行遗漏/重复或来源未获准用于模型判断时，"
@@ -85,14 +88,52 @@ def _format_constraint(entry: Any) -> str:
     return piece
 
 
+def _constraint_piece(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    attribute = _clean(entry.get("attribute"))
+    value = _clean(entry.get("value"))
+    unit = _clean(entry.get("unit"))
+    if not attribute and not value:
+        return ""
+    piece = f"{attribute}={value}" if attribute else value
+    if unit:
+        piece = f"{piece} {unit}"
+    return piece
+
+
 def _constraints(entries: Any) -> list[str]:
     result: list[str] = []
     if not isinstance(entries, list):
         return result
+    slots: list[tuple[str, list[str], set[str]]] = []
+    subject_slots: dict[str, tuple[str, list[str], set[str]]] = {}
+    plain_seen: set[str] = set()
     for entry in entries:
-        piece = _format_constraint(entry)
-        if piece and piece not in result:
-            result.append(piece)
+        if not isinstance(entry, dict):
+            continue
+        piece = _constraint_piece(entry)
+        if not piece:
+            continue
+        subject = _clean(entry.get("subject"))
+        if not subject:
+            if piece not in plain_seen:
+                plain_seen.add(piece)
+                slots.append(("", [piece], set()))
+            continue
+        slot = subject_slots.get(subject)
+        if slot is None:
+            slot = (subject, [], set())
+            subject_slots[subject] = slot
+            slots.append(slot)
+        if piece not in slot[2]:
+            slot[2].add(piece)
+            slot[1].append(piece)
+    for subject, pieces, _seen in slots:
+        if not pieces:
+            continue
+        joined = "；".join(pieces)
+        result.append(f"{subject}：{joined}" if subject else joined)
     return result
 
 
@@ -203,6 +244,7 @@ def render_reference_prompt_section(context: dict | None) -> str:
     parts.append("")
     parts.append("### 辅助说明（非强制）")
     if auxiliary:
+        parts.append("以下内容不得单独作为“已覆盖”依据，但必须与 EoICD 匹配块对照；发现不一致须如实报告。")
         parts.extend(f"- {item}" for item in auxiliary)
     else:
         parts.append("- 无")
