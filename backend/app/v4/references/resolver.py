@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from . import SCHEMA_VERSION
 from .detection import classify_role, clean_sheet_hint, detect_references
@@ -38,6 +38,11 @@ from .scope import (
     unknown_selected_attributes,
 )
 
+if TYPE_CHECKING:
+    from .section_inheritance import DeclarationTarget, ScopeBindings, SectionSlot
+
+_INHERITED_REASON = "继承自同章节前序非规范性引用：仅用于辅助核对，不参与判定。"
+
 
 @dataclass
 class _RefOutcome:
@@ -47,6 +52,14 @@ class _RefOutcome:
     expected_row_keys: list[str] = field(default_factory=list)
     target_block: dict | None = None
     det: DetectedReference | None = None
+    target_tables: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class _ExplicitPass:
+    result: ResultItem
+    own_detections: list[DetectedReference]
+    outcomes: list[_RefOutcome]
 
 
 class Resolver:
@@ -89,9 +102,69 @@ class Resolver:
                 "results": results,
                 "warnings": self._warnings,
             }
+        if not (self.options.enable_rule_detection and self.options.cross_document):
+            # Without rule detection or cross-document resolution the second
+            # pass has no eligible declarations; keep the first pass verbatim.
+            for idx, req in enumerate(reqs):
+                self.check_cancel()
+                result = self._explicit_pass(idx, req).result
+                results.append(result.to_dict())
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "results": results,
+                "warnings": self._warnings,
+            }
+
+        # Second pass: forward-only section-total reference inheritance.
+        # ``resolve_all`` is the only entrypoint that constructs bindings; the
+        # resolver stays dormant when rule detection or cross-doc is disabled.
+        from .section_inheritance import (
+            ScopeBindings,
+            build_section_slots,
+            collect_declaration_bindings,
+        )
+
+        slots = build_section_slots(reqs, self._anchors, self.bundle)
+        state = ScopeBindings("")
+        readable_doc_ids = {
+            str(doc.get("doc_id"))
+            for doc in (self.bundle.get("documents") or [])
+            if isinstance(doc, dict)
+            and doc.get("role") != "main"
+            and doc.get("status") in (None, "ok")
+            and doc.get("doc_id")
+        }
         for idx, req in enumerate(reqs):
             self.check_cancel()
-            result = self._resolve_requirement(idx, req)
+            explicit = self._explicit_pass(idx, req)
+            result = explicit.result
+            slot = slots[idx]
+            raw_content = self._requirement_raw_content(idx, req)
+            if slot.opens_scope:
+                # A new physical scope or sentence-initial scope opener clears
+                # the old bindings even when its declaration later fails.
+                state.reset(slot.scope_id)
+            if not explicit.own_detections and slot.inheritable:
+                self._append_inherited_refs(
+                    idx=idx,
+                    req=req,
+                    slot=slot,
+                    state=state,
+                    result=result,
+                    raw_content=raw_content,
+                )
+            if slot.inline_opener and slot.inheritable:
+                declarations = self._declaration_targets(explicit.outcomes)
+                if declarations:
+                    bindings = collect_declaration_bindings(
+                        slot=slot,
+                        text=raw_content,
+                        detections=explicit.own_detections,
+                        declarations=declarations,
+                        readable_doc_ids=readable_doc_ids,
+                    )
+                    for binding in bindings:
+                        state.add(binding)
             results.append(result.to_dict())
         return {
             "schema_version": SCHEMA_VERSION,
@@ -102,26 +175,34 @@ class Resolver:
     # ------------------------------------------------------------------
     # per requirement
     # ------------------------------------------------------------------
-    def _resolve_requirement(self, idx: int, req) -> ResultItem:
-        req_key = f"main:{idx}"
-        hlr_id = getattr(req, "requirement_id", "")
+    def _requirement_raw_content(self, idx: int, req) -> str:
         anchor = self._anchors[idx] if idx < len(self._anchors) else None
-        raw_content = (
+        return (
             str(anchor.get("raw_content"))
             if anchor and anchor.get("raw_content") is not None
             else str(getattr(req, "content", "") or "")
         )
+
+    def _explicit_pass(self, idx: int, req) -> _ExplicitPass:
+        req_key = f"main:{idx}"
+        hlr_id = getattr(req, "requirement_id", "")
+        anchor = self._anchors[idx] if idx < len(self._anchors) else None
+        raw_content = self._requirement_raw_content(idx, req)
         anchor_locator = dict(anchor.get("locator") or {}) if anchor else {}
         if not self.options.enable_rule_detection:
-            return assemble_result(
-                req_key=req_key,
-                hlr_id=hlr_id,
-                status="none",
-                critical_unresolved=False,
-                refs=[],
-                expected_row_keys=[],
-                evidence=[],
-                groups=[],
+            return _ExplicitPass(
+                result=assemble_result(
+                    req_key=req_key,
+                    hlr_id=hlr_id,
+                    status="none",
+                    critical_unresolved=False,
+                    refs=[],
+                    expected_row_keys=[],
+                    evidence=[],
+                    groups=[],
+                ),
+                own_detections=[],
+                outcomes=[],
             )
         detections = detect_references(
             raw_content,
@@ -130,16 +211,23 @@ class Resolver:
             context=self.index.documents,
         )
         detections.extend(self._anchor_link_detections(anchor_locator, raw_content))
+        # Snapshot before any option filtering / dedupe: any own detection
+        # suppresses inheritance for the whole requirement.
+        own_detections = list(detections)
         if not detections:
-            return assemble_result(
-                req_key=req_key,
-                hlr_id=hlr_id,
-                status="none",
-                critical_unresolved=False,
-                refs=[],
-                expected_row_keys=[],
-                evidence=[],
-                groups=[],
+            return _ExplicitPass(
+                result=assemble_result(
+                    req_key=req_key,
+                    hlr_id=hlr_id,
+                    status="none",
+                    critical_unresolved=False,
+                    refs=[],
+                    expected_row_keys=[],
+                    evidence=[],
+                    groups=[],
+                ),
+                own_detections=own_detections,
+                outcomes=[],
             )
 
         same_doc_kinds = {
@@ -161,15 +249,19 @@ class Resolver:
         if any(d.kind == "cell_range" for d in detections):
             detections = [d for d in detections if d.kind != "sheet_ref"]
         if not detections:
-            return assemble_result(
-                req_key=req_key,
-                hlr_id=hlr_id,
-                status="none",
-                critical_unresolved=False,
-                refs=[],
-                expected_row_keys=[],
-                evidence=[],
-                groups=[],
+            return _ExplicitPass(
+                result=assemble_result(
+                    req_key=req_key,
+                    hlr_id=hlr_id,
+                    status="none",
+                    critical_unresolved=False,
+                    refs=[],
+                    expected_row_keys=[],
+                    evidence=[],
+                    groups=[],
+                ),
+                own_detections=own_detections,
+                outcomes=[],
             )
 
         outcomes: list[_RefOutcome] = []
@@ -273,16 +365,149 @@ class Resolver:
 
         status, critical = self._aggregate_status(outcomes)
         refs = [o.ref for o in outcomes]
-        return assemble_result(
-            req_key=req_key,
-            hlr_id=hlr_id,
-            status=status,
-            critical_unresolved=critical,
-            refs=refs,
-            expected_row_keys=expected_keys,
-            evidence=all_evidence,
-            groups=groups,
+        return _ExplicitPass(
+            result=assemble_result(
+                req_key=req_key,
+                hlr_id=hlr_id,
+                status=status,
+                critical_unresolved=critical,
+                refs=refs,
+                expected_row_keys=expected_keys,
+                evidence=all_evidence,
+                groups=groups,
+            ),
+            own_detections=own_detections,
+            outcomes=outcomes,
         )
+
+    @staticmethod
+    def _declaration_targets(
+        outcomes: list[_RefOutcome],
+    ) -> list[DeclarationTarget]:
+        """Build declaration targets from concrete, uniquely located tables.
+
+        Only called when the method/section slot is a qualified opener; the
+        pure collector re-validates role, status, document readability, pairing
+        and same-identity conflicts.
+        """
+        from .section_inheritance import DeclarationTarget
+
+        targets: list[DeclarationTarget] = []
+        for outcome in outcomes:
+            det = outcome.det
+            if det is None:
+                continue
+            if det.kind in {"cell_range", "bookmark"}:
+                continue
+            if det.kind == "file_alias" and not str(
+                (det.target_hints or {}).get("table_title") or ""
+            ).strip():
+                # Document-level score without a stated table is not a
+                # declaration of one concrete table.
+                continue
+            if len(outcome.target_tables) != 1:
+                continue
+            block = outcome.target_tables[0]
+            if not isinstance(block, dict):
+                continue
+            if block.get("kind") not in {"table", "sheet_region"}:
+                continue
+            doc_id = str(block.get("doc_id") or "")
+            block_id = str(block.get("block_id") or "")
+            if not doc_id or not block_id:
+                continue
+            targets.append(
+                DeclarationTarget(
+                    ref_id=outcome.ref.ref_id,
+                    role=outcome.ref.role,
+                    status=outcome.ref.status,
+                    target_doc_id=doc_id,
+                    target_block_id=block_id,
+                    target_locator=dict(block.get("locator") or {}),
+                    concrete_table=True,
+                )
+            )
+        return targets
+
+    def _append_inherited_refs(
+        self,
+        *,
+        idx: int,
+        req,
+        slot: SectionSlot,
+        state: ScopeBindings,
+        result: ResultItem,
+        raw_content: str | None = None,
+    ) -> None:
+        """Append sidecar-only inherited refs; canonical fields stay untouched."""
+        from .inherited_scope import extract_inherited_evidence
+        from .section_inheritance import extract_subject_mentions
+
+        if raw_content is None:
+            raw_content = self._requirement_raw_content(idx, req)
+        # Computed once per child requirement, never from the parent quote or
+        # parent evidence.
+        attribute_scope = extract_attribute_scope(raw_content)
+        unmapped = detect_unmapped_attribute_terms(raw_content, attribute_scope)
+        seen_keys: set[tuple[str, str]] = set()
+        seen_targets: set[tuple[str, str, str]] = set()
+        number = 0
+        for mention in extract_subject_mentions(raw_content):
+            key = (mention.subject.core, mention.subject.direction)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            bindings = state.match(mention.subject)
+            if len(bindings) != 1:
+                continue
+            binding = bindings[0]
+            target_key = (
+                str(binding.source_ref_id),
+                str(binding.target_doc_id),
+                str(binding.target_block_id),
+            )
+            if target_key in seen_targets:
+                continue
+            # Only a concrete block already present in the locator index is a
+            # valid evidence source; a missing target emits no inherited item.
+            block = self.index.blocks_by_id.get(str(binding.target_block_id))
+            if not isinstance(block, dict) or not block:
+                continue
+            effective_subject = (
+                mention.subject
+                if mention.subject.direction
+                else binding.subject
+            )
+            evidence = extract_inherited_evidence(
+                block=block,
+                text=raw_content,
+                subject=effective_subject,
+                attribute_scope=attribute_scope,
+                unmapped_attributes=unmapped,
+            )
+            number += 1
+            result.refs.append(
+                RefResult(
+                    ref_id=f"RI{number}",
+                    quote=raw_content,
+                    role=binding.role,
+                    status="resolved",
+                    scope=list(attribute_scope),
+                    candidates=[dict(binding.target_locator)],
+                    reason=_INHERITED_REASON,
+                    evidence_ids=[],
+                    reason_code=evidence.reason_code,
+                    inherited_from={
+                        "source_req_key": binding.source_req_key,
+                        "source_hlr_id": binding.source_hlr_id,
+                        "source_ref_id": binding.source_ref_id,
+                        "subject": binding.subject_display,
+                        "direction": effective_subject.direction,
+                    },
+                    inherited_rows=list(evidence.rows),
+                )
+            )
+            seen_targets.add(target_key)
 
     def _anchor_link_detections(
         self, anchor_locator: dict, raw_content: str
@@ -498,7 +723,15 @@ class Resolver:
                     reason="非规范性引用目标已定位，仅作辅助/参考。",
                     reason_code="RESOLVED_NON_NORMATIVE",
                 )
-                return _RefOutcome(ref=ref, det=det, target_block=target.block), evidence_counter
+                return (
+                    _RefOutcome(
+                        ref=ref,
+                        det=det,
+                        target_block=target.block,
+                        target_tables=list(table_blocks),
+                    ),
+                    evidence_counter,
+                )
         if not table_blocks and target.block and target.block.get("kind") in ("paragraph", "heading"):
             return self._resolve_text_target(
                 det=det,
@@ -521,7 +754,15 @@ class Resolver:
                 reason_code="TARGET_NOT_TABULAR",
                 missing={"attributes": list(attribute_scope)},
             )
-            return _RefOutcome(ref=ref, det=det, target_block=target.block), evidence_counter
+            return (
+                _RefOutcome(
+                    ref=ref,
+                    det=det,
+                    target_block=target.block,
+                    target_tables=list(table_blocks),
+                ),
+                evidence_counter,
+            )
 
         evidence: list[EvidenceItem] = []
         expected_keys: list[str] = []
@@ -593,7 +834,15 @@ class Resolver:
                 reason_code="MISSING_TARGET_ROWS",
                 missing={"rows": True, "attributes": missing_attrs},
             )
-            return _RefOutcome(ref=ref, det=det, target_block=target.block), evidence_counter
+            return (
+                _RefOutcome(
+                    ref=ref,
+                    det=det,
+                    target_block=target.block,
+                    target_tables=list(table_blocks),
+                ),
+                evidence_counter,
+            )
 
         missing_attrs = list(dict.fromkeys(missing_attrs))
         status = "resolved"
@@ -647,6 +896,7 @@ class Resolver:
                 expected_row_keys=expected_keys,
                 target_block=target.block,
                 det=det,
+                target_tables=list(table_blocks),
             ),
             evidence_counter,
         )

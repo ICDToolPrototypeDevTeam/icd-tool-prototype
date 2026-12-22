@@ -15,6 +15,8 @@ from openpyxl.utils import get_column_letter
 from app.v4.reference_integration.report_view import (
     _clean,
     _gap_text,
+    _inherited_pointer_notice,
+    _inherited_reference_entries,
     _safe_code,
     iter_reference_notes,
 )
@@ -153,18 +155,34 @@ def _content_chunks(references: list) -> str:
 def build_reference_sheet_rows(reference_notes: Any) -> list[list[str]]:
     rows: list[list[str]] = []
     for _, note in iter_reference_notes(reference_notes):
+        raw_inherited = note.get("inherited")
+        inherited_entries = _inherited_reference_entries(raw_inherited)
         references = note.get("references")
         if not isinstance(references, list) or not references:
-            references = [{
-                "location": _fallback_locations(note),
-                "content": _fallback_content(note),
-            }]
+            if inherited_entries:
+                references = inherited_entries
+            else:
+                references = [{
+                    "location": _fallback_locations(note),
+                    "content": _fallback_content(note),
+                }]
         location = (
             _combine_locations_numbered(references)
             if len(references) > 1
             else _combine_locations(references)
         )
         content = _content_chunks(references)
+        if not location and not content and inherited_entries:
+            location = (
+                _combine_locations_numbered(inherited_entries)
+                if len(inherited_entries) > 1
+                else _combine_locations(inherited_entries)
+            )
+            content = _content_chunks(inherited_entries)
+        if not location and not content:
+            pointer_notice = _inherited_pointer_notice(raw_inherited)
+            if pointer_notice:
+                content = pointer_notice
         gap = _fallback_gap(note)
         if not location and not content and not gap:
             continue

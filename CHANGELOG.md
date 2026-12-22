@@ -2,6 +2,12 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-22
+
+### Added
+
+- **反向引用支持章节总引用继承**：当句首“本章节 / 本节 / 本章”需求将 `<对象【方向】>` 显式绑定到具体外部表时，同物理范围内后续没有任何自有检测或锚点链接的兄弟需求自动获得一条非规范性侧车继承引用，父需求显式结果不变；不新增配置开关，复用既有 `reference_options`。继承分支独立做严格行列证据抽取，仅采信唯一可信行与可信列（子需求显式属性列；无属性词时仅身份、名称、标识定义字段），不合并多行，不把实测数值误当设备或通道限定，无法确认时保守降级为表指针；输出 `INHERITED_ROWS` / `INHERITED_PARTIAL` / `INHERITED_POINTER_ONLY` 三种状态。继承 ref 固定 `role` 为 `explanatory` / `referential`、`status=resolved`、`evidence_ids=[]`，`inherited_from` / `inherited_rows` 为独立侧车字段，不进入规范证据、覆盖或阻断判定；模型仅将 `explanatory` 且 `model_allowed` 的已核实行或部分断言作为辅助对照，报告与 XLSX 使用“辅助说明（章节继承）/参考性引用（章节继承）”独立标签并展示部分核实或仅指针的非阻断说明；新增继承统计（继承需求数、行核实数、部分核实数、仅指针数），不改变既有显式引用汇总。`RESOLVE_VERSION` 升至 `"2"`，旧 resolution 缓存自动失效并重算（可复用 parse 缓存），`schema_version` / `PARSE_VERSION` / `PROMPT_VERSION` 保持 `"1"` — `backend/app/v4/references/{section_inheritance,inherited_scope,resolver,models,__init__}.py`、`backend/app/v4/reference_integration/{resolution,units,report_view,report_sheet}.py`。
+
 ## [Unreleased] - 2026-12-21
 
 ### Added

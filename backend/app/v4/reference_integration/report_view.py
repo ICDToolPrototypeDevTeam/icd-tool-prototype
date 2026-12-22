@@ -569,6 +569,483 @@ def _format_constraint_value(entry: dict) -> str:
     return piece
 
 
+_INHERITED_ROLE_LABELS = {
+    "explanatory": "辅助说明（章节继承）",
+    "referential": "参考性引用（章节继承）",
+}
+_INHERITED_LABELS = frozenset(_INHERITED_ROLE_LABELS.values())
+_INHERITED_STATUS = {
+    "INHERITED_ROWS": "行级核实",
+    "INHERITED_PARTIAL": "部分核实",
+    "INHERITED_POINTER_ONLY": "仅表指针",
+}
+_INHERITED_STATUS_LABELS = frozenset(_INHERITED_STATUS.values())
+_INHERITED_STATUS_TO_REASON = {
+    label: reason for reason, label in _INHERITED_STATUS.items()
+}
+_INHERITED_NOTICE = {
+    "INHERITED_ROWS": "已核实断言，非阻断",
+    "INHERITED_PARTIAL": "未完全核实：仅展示已核实的继承属性（非阻断）",
+    "INHERITED_POINTER_ONLY": "仅表指针：未核实到可信行值（非阻断）",
+}
+_INHERITED_TEXT_LIMITS = {
+    "source_req_key": 128,
+    "source_hlr_id": 128,
+    "source_ref_id": 64,
+    "subject": 200,
+    "attribute": 128,
+    "raw_value": 512,
+    "unit": 32,
+}
+_INHERITED_LOCATOR_STRING_LIMITS = {
+    "doc_id": 128,
+    "sheet": 128,
+    "range": 128,
+    "header": 128,
+    "cell": 64,
+    "section": 128,
+    "paragraph": 64,
+    "block_id": 128,
+}
+_INHERITED_LOCATOR_STRING_FIELDS = (
+    "sheet",
+    "range",
+    "header",
+    "cell",
+    "section",
+    "paragraph",
+    "block_id",
+)
+_INHERITED_LOCATOR_INT_MINIMUMS = (
+    ("table_index", 0),
+    ("row", 1),
+    ("col", 1),
+    ("header_row", 1),
+    ("header_col", 1),
+)
+_INHERITED_MAX_ROWS = 100
+_INHERITED_MAX_ASSERTIONS_PER_ROW = 64
+_INHERITED_MAX_ASSERTIONS = 200
+_INHERITANCE_COUNT_KEYS = (
+    "inherited_requirements",
+    "rows_verified_requirements",
+    "partial_requirements",
+    "pointer_only_requirements",
+)
+
+
+def _inherited_has_control(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _inherited_text(value: Any, limit: int) -> str | None:
+    if not isinstance(value, str) or len(value) > limit:
+        return None
+    if _inherited_has_control(value):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _inherited_unit(value: Any) -> str | None:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > _INHERITED_TEXT_LIMITS["unit"]:
+        return None
+    if _inherited_has_control(value):
+        return None
+    return value.strip()
+
+
+def _inherited_locator(raw: Any) -> dict | None:
+    """Rebuild a safe locator from fixed fields; never copy unknown keys."""
+    if not isinstance(raw, dict):
+        return None
+    doc_id = _inherited_text(
+        raw.get("doc_id"), _INHERITED_LOCATOR_STRING_LIMITS["doc_id"]
+    )
+    if doc_id is None:
+        return None
+    safe: dict = {"doc_id": doc_id}
+    for key in _INHERITED_LOCATOR_STRING_FIELDS:
+        value = _inherited_text(
+            raw.get(key), _INHERITED_LOCATOR_STRING_LIMITS.get(key, 128)
+        )
+        if value is not None:
+            safe[key] = value
+    for key, minimum in _INHERITED_LOCATOR_INT_MINIMUMS:
+        value = raw.get(key)
+        if type(value) is int and value >= minimum:
+            safe[key] = value
+    return safe
+
+
+def _inherited_location(locator: dict, display_name: str) -> str:
+    rendered = _clean(_render_location(locator, display_name))
+    if rendered:
+        return rendered
+    pieces: list[str] = []
+    for key, prefix in (
+        ("sheet", "工作表 "),
+        ("range", "区域 "),
+        ("cell", "单元格 "),
+        ("header", "表头 "),
+        ("section", "第"),
+        ("paragraph", "第"),
+        ("block_id", "块 "),
+    ):
+        value = _clean(locator.get(key))
+        if not value:
+            continue
+        if key == "section":
+            pieces.append(f"第{value}节")
+        elif key == "paragraph":
+            pieces.append(f"第{value}段")
+        else:
+            pieces.append(f"{prefix}{value}")
+    table_index = _locator_int(locator.get("table_index"), 0)
+    if table_index is not None:
+        pieces.insert(0, f"表{table_index}")
+    row = _locator_int(locator.get("row"), 1)
+    col = _locator_int(locator.get("col"), 1)
+    if row is not None and col is not None:
+        pieces.append(f"第{row}行第{col}列")
+    elif row is not None:
+        pieces.append(f"第{row}行")
+    elif col is not None:
+        pieces.append(f"第{col}列")
+    return "/".join(piece for piece in pieces if piece) or "未注明位置"
+
+
+def _inherited_report_assertion(
+    raw: Any,
+    *,
+    target_doc_id: str,
+    by_id: dict[str, dict],
+    by_name: dict[str, bool],
+    has_attachments: bool,
+    main_display_name: str,
+) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    attribute = _inherited_text(
+        raw.get("attribute"), _INHERITED_TEXT_LIMITS["attribute"]
+    )
+    raw_value = _inherited_text(
+        raw.get("raw_value"), _INHERITED_TEXT_LIMITS["raw_value"]
+    )
+    unit = _inherited_unit(raw.get("unit"))
+    if attribute is None or raw_value is None or unit is None:
+        return None
+    locator = _inherited_locator(raw.get("locator"))
+    if locator is None or locator.get("doc_id") != target_doc_id:
+        return None
+    allowed, display_name = _source_allowed(
+        locator, by_id, by_name, has_attachments, main_display_name
+    )
+    if not allowed:
+        return None
+    location = _inherited_location(locator, display_name)
+    text = _format_constraint_value(
+        {"attribute": attribute, "raw_value": raw_value, "unit": unit}
+    )
+    if not text:
+        return None
+    return {
+        "attribute": attribute,
+        "raw_value": raw_value,
+        "unit": unit,
+        "text": text,
+        "location": location,
+    }
+
+
+def _build_inherited_note_item(
+    raw: Any,
+    *,
+    by_id: dict[str, dict],
+    by_name: dict[str, bool],
+    has_attachments: bool,
+    main_display_name: str,
+) -> dict | None:
+    """Build one report inherited item from the cleaned unit context only.
+
+    Inherited rows/assertions are used as-is; this function never consults the
+    source bundle or re-expands a physical row.  Missing report permission drops
+    the item silently (no REPORT_DISALLOWED gap is ever created here).
+    """
+    if not isinstance(raw, dict):
+        return None
+    role = raw.get("role")
+    if not isinstance(role, str) or role not in _INHERITED_ROLE_LABELS:
+        return None
+    raw_reason = raw.get("reason_code")
+    if not isinstance(raw_reason, str) or raw_reason not in _INHERITED_STATUS:
+        return None
+    raw_source = raw.get("source")
+    if not isinstance(raw_source, dict):
+        return None
+    source_req_key = _inherited_text(
+        raw_source.get("source_req_key"), _INHERITED_TEXT_LIMITS["source_req_key"]
+    )
+    source_hlr_id = _inherited_text(
+        raw_source.get("source_hlr_id"), _INHERITED_TEXT_LIMITS["source_hlr_id"]
+    )
+    source_ref_id = _inherited_text(
+        raw_source.get("source_ref_id"), _INHERITED_TEXT_LIMITS["source_ref_id"]
+    )
+    subject = _inherited_text(
+        raw_source.get("subject"), _INHERITED_TEXT_LIMITS["subject"]
+    )
+    if (
+        source_req_key is None
+        or source_hlr_id is None
+        or source_ref_id is None
+        or subject is None
+    ):
+        return None
+    raw_direction = raw_source.get("direction")
+    if not isinstance(raw_direction, str) or _inherited_has_control(raw_direction):
+        return None
+    direction = raw_direction.strip()
+    if direction not in ("", "外入", "外出"):
+        return None
+    target_locator = _inherited_locator(raw.get("target_locator"))
+    if target_locator is None:
+        return None
+    allowed, target_display_name = _source_allowed(
+        target_locator, by_id, by_name, has_attachments, main_display_name
+    )
+    if not allowed:
+        return None
+    target_location = _inherited_location(target_locator, target_display_name)
+
+    assertions: list[dict] = []
+    dropped = False
+    if raw_reason != "INHERITED_POINTER_ONLY":
+        raw_rows = raw.get("rows")
+        if raw_rows is None:
+            raw_rows = []
+        if not isinstance(raw_rows, list):
+            raw_rows = []
+            dropped = True
+        total_assertions = 0
+        accepted_rows = 0
+        for raw_row in raw_rows:
+            if accepted_rows >= _INHERITED_MAX_ROWS:
+                dropped = True
+                break
+            if not isinstance(raw_row, dict):
+                dropped = True
+                continue
+            raw_assertions = raw_row.get("assertions")
+            if not isinstance(raw_assertions, list):
+                dropped = True
+                continue
+            row_assertions: list[dict] = []
+            for raw_assertion in raw_assertions:
+                if (
+                    len(row_assertions) >= _INHERITED_MAX_ASSERTIONS_PER_ROW
+                    or total_assertions >= _INHERITED_MAX_ASSERTIONS
+                ):
+                    dropped = True
+                    break
+                built = _inherited_report_assertion(
+                    raw_assertion,
+                    target_doc_id=target_locator["doc_id"],
+                    by_id=by_id,
+                    by_name=by_name,
+                    has_attachments=has_attachments,
+                    main_display_name=main_display_name,
+                )
+                if built is None:
+                    dropped = True
+                    continue
+                row_assertions.append(built)
+                total_assertions += 1
+            if not row_assertions:
+                dropped = True
+                continue
+            assertions.extend(row_assertions)
+            accepted_rows += 1
+    if raw_reason == "INHERITED_ROWS" and assertions:
+        effective_reason = "INHERITED_PARTIAL" if dropped else "INHERITED_ROWS"
+    elif raw_reason == "INHERITED_PARTIAL" and assertions:
+        effective_reason = "INHERITED_PARTIAL"
+    else:
+        effective_reason = "INHERITED_POINTER_ONLY"
+    if effective_reason == "INHERITED_POINTER_ONLY":
+        assertions = []
+    return {
+        "label": _INHERITED_ROLE_LABELS[role],
+        "status_label": _INHERITED_STATUS[effective_reason],
+        "reason_code": effective_reason,
+        "source_req_key": source_req_key,
+        "source_hlr_id": source_hlr_id,
+        "source_ref_id": source_ref_id,
+        "subject": subject,
+        "direction": direction,
+        "target_location": target_location,
+        "assertions": assertions,
+        "notice": _INHERITED_NOTICE[effective_reason],
+    }
+
+
+def _safe_inherited_display(value: Any) -> str:
+    text = _clean(value)
+    return "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+
+
+def _inherited_display_lines(item: Any) -> list[str]:
+    """Deterministic lines for note["references"] / formatted notes / sheet."""
+    if not isinstance(item, dict):
+        return []
+    lines: list[str] = []
+    label = _safe_inherited_display(item.get("label"))
+    if label in _INHERITED_LABELS:
+        lines.append(label)
+    reason = _safe_inherited_display(item.get("reason_code")).strip()
+    status_label = _safe_inherited_display(item.get("status_label"))
+    if reason in _INHERITED_STATUS:
+        status_label = _INHERITED_STATUS[reason]
+    elif status_label not in _INHERITED_STATUS_LABELS:
+        status_label = ""
+    notice = _safe_inherited_display(item.get("notice"))
+    if not notice and reason in _INHERITED_NOTICE:
+        notice = _INHERITED_NOTICE[reason]
+    elif not notice and status_label:
+        inferred = _INHERITED_STATUS_TO_REASON.get(status_label)
+        if inferred:
+            notice = _INHERITED_NOTICE[inferred]
+
+    source_req_key = _safe_inherited_display(item.get("source_req_key"))
+    source_hlr_id = _safe_inherited_display(item.get("source_hlr_id"))
+    source_ref_id = _safe_inherited_display(item.get("source_ref_id"))
+    if source_req_key or source_hlr_id or source_ref_id:
+        lines.append(
+            "来源父需求/父引用："
+            f"{source_req_key or '未注明'} / "
+            f"{source_hlr_id or '未注明'} / {source_ref_id or '未注明'}"
+        )
+    subject = _safe_inherited_display(item.get("subject"))
+    direction = _safe_inherited_display(item.get("direction"))
+    if subject or direction:
+        lines.append(
+            f"对象/方向：{subject or '未注明'} / {direction or '未注明'}"
+        )
+    target_location = _safe_inherited_display(item.get("target_location"))
+    if target_location:
+        lines.append(f"目标位置：{target_location}")
+    raw_assertions = item.get("assertions")
+    if isinstance(raw_assertions, list):
+        for assertion in raw_assertions:
+            if not isinstance(assertion, dict):
+                continue
+            text = _safe_inherited_display(assertion.get("text"))
+            if not text:
+                text = _safe_inherited_display(_format_constraint_value(assertion))
+            if not text:
+                continue
+            location = _safe_inherited_display(assertion.get("location"))
+            if location:
+                lines.append(f"已核实断言：{text}（位置：{location}）")
+            else:
+                lines.append(f"已核实断言：{text}")
+    if status_label:
+        status_line = f"核实状态：{status_label}"
+        if notice:
+            status_line = f"{status_line}；{notice}"
+        lines.append(status_line)
+    elif notice:
+        lines.append(notice)
+    return lines
+
+
+def _inherited_reference_entry(item: Any) -> dict | None:
+    lines = _inherited_display_lines(item)
+    if not lines:
+        return None
+    location = _safe_inherited_display(
+        item.get("target_location") if isinstance(item, dict) else ""
+    )
+    return {"location": location, "content": "\n".join(lines)}
+
+
+def _inherited_reference_entries(raw_inherited: Any) -> list[dict]:
+    entries: list[dict] = []
+    if not isinstance(raw_inherited, list):
+        return entries
+    for item in raw_inherited:
+        entry = _inherited_reference_entry(item)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def _inherited_pointer_notice(raw_inherited: Any) -> str:
+    notices: list[str] = []
+    if not isinstance(raw_inherited, list):
+        return ""
+    for item in raw_inherited:
+        if not isinstance(item, dict):
+            continue
+        reason = _safe_inherited_display(item.get("reason_code")).strip()
+        status_label = _safe_inherited_display(item.get("status_label"))
+        notice = _safe_inherited_display(item.get("notice"))
+        if reason in _INHERITED_STATUS:
+            status_label = _INHERITED_STATUS[reason]
+        pointer = reason == "INHERITED_POINTER_ONLY" or status_label == "仅表指针"
+        if not pointer:
+            continue
+        if not notice:
+            inferred = (
+                reason
+                if reason in _INHERITED_STATUS
+                else _INHERITED_STATUS_TO_REASON.get(status_label, "")
+            )
+            if inferred == "INHERITED_POINTER_ONLY":
+                notice = _INHERITED_NOTICE[inferred]
+        if notice and notice not in notices:
+            notices.append(notice)
+    return "\n".join(notices)
+
+
+def _derive_inheritance_counts_from_notes(note_items: list[tuple[str, dict]]) -> dict[str, int]:
+    inherited: set[str] = set()
+    rows_verified: set[str] = set()
+    partial: set[str] = set()
+    pointer_only: set[str] = set()
+    for note_key, note in note_items:
+        raw_inherited = note.get("inherited")
+        if not isinstance(raw_inherited, list):
+            continue
+        reasons: set[str] = set()
+        for item in raw_inherited:
+            if not isinstance(item, dict):
+                continue
+            if "role" in item:
+                role = item.get("role")
+                if not isinstance(role, str) or role not in _INHERITED_ROLE_LABELS:
+                    continue
+            reason = item.get("reason_code")
+            if not isinstance(reason, str) or reason not in _INHERITED_STATUS:
+                continue
+            inherited.add(note_key)
+            reasons.add(reason)
+        if "INHERITED_ROWS" in reasons:
+            rows_verified.add(note_key)
+        if "INHERITED_PARTIAL" in reasons:
+            partial.add(note_key)
+        if reasons and reasons == {"INHERITED_POINTER_ONLY"}:
+            pointer_only.add(note_key)
+    return {
+        "inherited_requirements": len(inherited),
+        "rows_verified_requirements": len(rows_verified),
+        "partial_requirements": len(partial),
+        "pointer_only_requirements": len(pointer_only),
+    }
+
+
 def _safe_coverage(raw: Any) -> dict:
     if not isinstance(raw, dict):
         return {}
@@ -723,9 +1200,25 @@ def build_reference_notes(
         gap_seen: set[tuple[str, str]] = set()
         ledger_for_req = _coverage_codes(coverage, req_key)
         context_ledgers: list[dict] = []
+        inherited_items: list[dict] = []
+        inherited_declared = False
 
         for context in contexts:
             report = context.get("report") if isinstance(context.get("report"), dict) else {}
+            if "inherited" in report:
+                inherited_declared = True
+                raw_inherited = report.get("inherited")
+                if isinstance(raw_inherited, list):
+                    for raw_item in raw_inherited:
+                        inherited_item = _build_inherited_note_item(
+                            raw_item,
+                            by_id=by_id,
+                            by_name=by_name,
+                            has_attachments=has_attachments,
+                            main_display_name=main_display_name,
+                        )
+                        if inherited_item is not None:
+                            inherited_items.append(inherited_item)
             for role_name in ("normative", "auxiliary", "referential"):
                 entries = report.get(role_name)
                 if not isinstance(entries, list):
@@ -871,9 +1364,13 @@ def build_reference_notes(
         status = merged.get("status")
         status = status if isinstance(status, str) and status else ""
         references = _build_reference_rows(bundle, row_groups)
+        for inherited_item in inherited_items:
+            entry = _inherited_reference_entry(inherited_item)
+            if entry is not None:
+                references.append(entry)
         gap_detail = _gap_detail_from_parts(merged, ordered_gaps, safe_coverage)
 
-        notes[req_key] = {
+        note = {
             "req_key": req_key,
             "case_id": case_id,
             "hlr_id": hlr_id,
@@ -893,6 +1390,11 @@ def build_reference_notes(
             "resolved": not has_gap,
             "redacted": redacted,
         }
+        if inherited_items:
+            note["inherited"] = inherited_items
+        elif inherited_declared:
+            note["inherited"] = []
+        notes[req_key] = note
     return notes
 
 
@@ -931,6 +1433,13 @@ def format_report_note(note: Any) -> str:
                 parts.append(f"- {label}：{text}（来源：{locator}）")
             else:
                 parts.append(f"- {label}：{text}")
+
+    inherited = note.get("inherited")
+    if isinstance(inherited, list):
+        for inherited_item in inherited:
+            for line in _inherited_display_lines(inherited_item):
+                if line:
+                    parts.append(f"- {line}")
 
     gaps = note.get("gaps")
     if isinstance(gaps, list):
@@ -1117,7 +1626,27 @@ def build_safe_reference_summary(
     all_verified = summary.get("all_verified")
     if not isinstance(all_verified, bool):
         all_verified = gap_count == 0
-    return {
+
+    raw_inheritance = None
+    if isinstance(statistics, dict):
+        if isinstance(statistics.get("inheritance"), dict):
+            raw_inheritance = statistics["inheritance"]
+        elif isinstance(summary.get("inheritance"), dict):
+            raw_inheritance = summary["inheritance"]
+    inheritance_counts: dict[str, int] | None = None
+    if isinstance(raw_inheritance, dict):
+        candidate = {
+            key: _safe_int(raw_inheritance.get(key, 0))
+            for key in _INHERITANCE_COUNT_KEYS
+        }
+        if candidate["inherited_requirements"] > 0:
+            inheritance_counts = candidate
+    else:
+        derived_counts = _derive_inheritance_counts_from_notes(note_items)
+        if derived_counts["inherited_requirements"] > 0:
+            inheritance_counts = derived_counts
+
+    result = {
         "enabled": True,
         "affected_count": _safe_int(affected),
         "resolved_count": _safe_int(resolved),
@@ -1126,3 +1655,6 @@ def build_safe_reference_summary(
         "gap_reason_counts": reason_counts,
         "all_verified": all_verified,
     }
+    if inheritance_counts is not None:
+        result["inheritance"] = inheritance_counts
+    return result

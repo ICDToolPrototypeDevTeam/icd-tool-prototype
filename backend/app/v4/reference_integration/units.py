@@ -20,7 +20,10 @@ from app.v4.reference_integration.keys import req_internal_key
 from app.v4.reference_integration.options import normalize_reference_options
 from app.v4.reference_integration.resolution import (
     ReferenceAdapterError,
+    _SIDECAR_IDENTITY_FIELDS,
     _safe_locator_fields,
+    _safe_ref,
+    _safe_sidecar_locator,
     _validate_resolution_alignment,
     compute_row_ledger,
     expected_row_scope,
@@ -599,6 +602,8 @@ def _build_unit_context(
 ) -> tuple[dict, list[dict]]:
     """Return (context, model_confirmed_constraints)."""
     refs = [ref for ref in (result.get("refs") or []) if isinstance(ref, dict)]
+    explicit_refs = [ref for ref in refs if "inherited_from" not in ref]
+    inherited_refs = [ref for ref in refs if "inherited_from" in ref]
     selected_evidence_ids = {
         ev.get("evidence_id")
         for ev in evidence_pool
@@ -671,8 +676,8 @@ def _build_unit_context(
         _add_report_gap(report_gaps, code, "normative")
         critical = True
 
-    all_refs = refs
-    for ref in refs:
+    all_refs = explicit_refs
+    for ref in explicit_refs:
         role = _ref_role(ref)
         status = _ref_status(ref)
         ref_id = ref.get("ref_id") if isinstance(ref.get("ref_id"), str) else ""
@@ -802,6 +807,166 @@ def _build_unit_context(
         _add_gap(model_gaps, "UNRESOLVED", "normative")
         _add_report_gap(report_gaps, "UNRESOLVED", "normative")
 
+    # Inherited sidecar refs are a separate, non-blocking information channel:
+    # they never enter process_evidence(), coverage, critical flags or gaps.
+    # Only explanatory verified rows/partial rows may add model auxiliary
+    # constraints, and only report-permitted targets produce report items.
+    report_inherited: list[dict] = []
+    for ref in inherited_refs:
+        role = ref.get("role")
+        reason_code = ref.get("reason_code")
+        if role not in ("explanatory", "referential"):
+            continue
+        if reason_code not in (
+            "INHERITED_ROWS",
+            "INHERITED_PARTIAL",
+            "INHERITED_POINTER_ONLY",
+        ):
+            continue
+        source_raw = ref.get("inherited_from")
+        if not isinstance(source_raw, dict):
+            continue
+        source: dict[str, str] = {}
+        source_valid = True
+        for key in (
+            "source_req_key",
+            "source_hlr_id",
+            "source_ref_id",
+            "subject",
+            "direction",
+        ):
+            value = source_raw.get(key)
+            if not isinstance(value, str) or not value:
+                source_valid = False
+                break
+            source[key] = value
+        if not source_valid:
+            continue
+        raw_candidates = ref.get("candidates")
+        if not isinstance(raw_candidates, list) or not raw_candidates:
+            continue
+        target_locator = _safe_sidecar_locator(raw_candidates[0])
+        if target_locator is None:
+            continue
+        doc_id = target_locator["doc_id"]
+        perm = perm_map.get(doc_id)
+        if not isinstance(perm, dict):
+            perm = {"name": "", "model_allowed": False, "report_allowed": False}
+        model_allowed = perm.get("model_allowed") is True
+        report_allowed = perm.get("report_allowed") is True
+        raw_rows = ref.get("inherited_rows")
+        if not isinstance(raw_rows, list):
+            raw_rows = []
+        if (
+            role == "explanatory"
+            and model_allowed
+            and reason_code in ("INHERITED_ROWS", "INHERITED_PARTIAL")
+            and raw_rows
+        ):
+            inherited_subject = f"{source['subject']}（章节继承）"
+            for row in raw_rows:
+                if not isinstance(row, dict):
+                    continue
+                assertions = row.get("assertions")
+                if not isinstance(assertions, list):
+                    continue
+                for assertion in assertions:
+                    if not isinstance(assertion, dict):
+                        continue
+                    attribute = assertion.get("attribute")
+                    raw_value = assertion.get("raw_value")
+                    unit = assertion.get("unit")
+                    if (
+                        not isinstance(attribute, str)
+                        or not attribute
+                        or not isinstance(raw_value, str)
+                        or not raw_value
+                        or not isinstance(unit, str)
+                    ):
+                        continue
+                    _add_model_constraint(
+                        model_auxiliary,
+                        {
+                            "attribute": attribute,
+                            "raw_value": raw_value,
+                            "unit": unit,
+                        },
+                        inherited_subject,
+                    )
+        if not report_allowed:
+            continue
+        safe_rows: list[dict] = []
+        if reason_code != "INHERITED_POINTER_ONLY":
+            for row in raw_rows:
+                if not isinstance(row, dict):
+                    continue
+                row_key = row.get("row_key")
+                if not isinstance(row_key, str) or not row_key:
+                    continue
+                identity: dict = {}
+                raw_identity = row.get("identity")
+                if isinstance(raw_identity, dict):
+                    for key in _SIDECAR_IDENTITY_FIELDS:
+                        value = raw_identity.get(key)
+                        if isinstance(value, str) and value:
+                            identity[key] = value
+                safe_assertions: list[dict] = []
+                assertions = row.get("assertions")
+                if not isinstance(assertions, list):
+                    continue
+                for assertion in assertions:
+                    if not isinstance(assertion, dict):
+                        continue
+                    attribute = assertion.get("attribute")
+                    raw_value = assertion.get("raw_value")
+                    unit = assertion.get("unit")
+                    if (
+                        not isinstance(attribute, str)
+                        or not attribute
+                        or not isinstance(raw_value, str)
+                        or not raw_value
+                        or not isinstance(unit, str)
+                    ):
+                        continue
+                    locator = _safe_sidecar_locator(assertion.get("locator"))
+                    if locator is None:
+                        continue
+                    safe_assertions.append(
+                        {
+                            "attribute": attribute,
+                            "raw_value": raw_value,
+                            "unit": unit,
+                            "locator": locator,
+                        }
+                    )
+                if not safe_assertions:
+                    continue
+                safe_rows.append(
+                    {
+                        "row_key": row_key,
+                        "identity": identity,
+                        "assertions": safe_assertions,
+                    }
+                )
+        report_inherited.append(
+            {
+                "role": role,
+                "reason_code": reason_code,
+                "source": {
+                    key: source[key]
+                    for key in (
+                        "source_req_key",
+                        "source_hlr_id",
+                        "source_ref_id",
+                        "subject",
+                        "direction",
+                    )
+                },
+                "target_locator": target_locator,
+                "rows": safe_rows,
+            }
+        )
+
     # match_text is a matching clue only: include only when every referenced
     # source document is model-permitted.  It is never stored in the context.
     match_clue = ""
@@ -811,7 +976,7 @@ def _build_unit_context(
             referenced_docs: set[str] = set()
             for evidence in evidence_pool:
                 referenced_docs.update(_evidence_doc_ids(evidence))
-            for ref in refs:
+            for ref in explicit_refs:
                 referenced_docs.update(_ref_candidate_doc_ids(ref))
             if referenced_docs and all(
                 isinstance(perm_map.get(doc_id), dict)
@@ -820,6 +985,15 @@ def _build_unit_context(
             ):
                 match_clue = raw_match_text.strip()
 
+    report_context: dict = {
+        "normative": report_normative,
+        "auxiliary": report_auxiliary,
+        "referential": report_referential,
+        "sources": report_sources,
+        "gaps": report_gaps,
+    }
+    if inherited_refs:
+        report_context["inherited"] = report_inherited
     context = {
         "req_key": req_key,
         "unit_key": unit_key,
@@ -831,13 +1005,7 @@ def _build_unit_context(
             "auxiliary": model_auxiliary,
             "gaps": model_gaps,
         },
-        "report": {
-            "normative": report_normative,
-            "auxiliary": report_auxiliary,
-            "referential": report_referential,
-            "sources": report_sources,
-            "gaps": report_gaps,
-        },
+        "report": report_context,
         "coverage": ledger,
         "gap_codes": sorted(
             {g["code"] for g in model_gaps}
@@ -936,7 +1104,19 @@ def build_reference_units(
     opts = normalize_reference_options(options or {})
     del opts, limits  # validated; P0 has no sharding/row trimming
     reqs = baseline_hlr_out.requirements
-    results = resolution.get("results") or []
+    raw_results = resolution.get("results") or []
+    # Work only on a whitelist-cleaned copy of ``refs``; never mutate the
+    # pipeline's raw resolution and never let unknown sidecar keys through.
+    results: list[dict] = []
+    for raw_result in raw_results:
+        raw_refs = raw_result.get("refs")
+        cleaned_refs: list[dict] = []
+        if isinstance(raw_refs, (list, tuple)):
+            for raw_ref in raw_refs:
+                safe_ref = _safe_ref(raw_ref)
+                if safe_ref is not None:
+                    cleaned_refs.append(safe_ref)
+        results.append({**raw_result, "refs": cleaned_refs})
     requirements = baseline_hlr_out.requirements
     perm_map = _build_permission_map(attachments, permissions, bundle, main_snapshot)
     effects = [_result_has_effect(result) for result in results]

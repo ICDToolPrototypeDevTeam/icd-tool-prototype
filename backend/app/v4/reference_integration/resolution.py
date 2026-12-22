@@ -397,9 +397,284 @@ def _safe_locator_fields(locator: Any) -> dict:
     return safe
 
 
+_SIDECAR_TEXT_LIMITS: dict[str, int] = {
+    "source_req_key": 128,
+    "source_hlr_id": 128,
+    "source_ref_id": 64,
+    "subject": 200,
+    "attribute": 128,
+    "raw_value": 512,
+    "unit": 32,
+    "row_key": 256,
+    "identity_value": 128,
+}
+_INHERITED_ROLES = frozenset({"explanatory", "referential"})
+_INHERITED_REASONS = frozenset(
+    {"INHERITED_ROWS", "INHERITED_PARTIAL", "INHERITED_POINTER_ONLY"}
+)
+_SIDECAR_IDENTITY_FIELDS = (
+    "signal",
+    "channel",
+    "direction",
+    "device",
+    "parameter",
+    "label",
+)
+_SIDECAR_LOCATOR_STRING_LIMITS = {
+    "doc_id": 128,
+    "sheet": 128,
+    "range": 128,
+    "header": 128,
+    "cell": 64,
+    "section": 128,
+    "paragraph": 64,
+    "block_id": 128,
+}
+_MAX_INHERITED_ROWS = 100
+_MAX_INHERITED_ASSERTIONS_PER_ROW = 64
+_MAX_INHERITED_ASSERTIONS = 200
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _safe_sidecar_text(value: Any, limit: int) -> str | None:
+    if not isinstance(value, str) or len(value) > limit:
+        return None
+    if _has_control_chars(value):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _safe_sidecar_locator(locator: Any) -> dict | None:
+    if not isinstance(locator, dict):
+        return None
+    doc_id = _safe_sidecar_text(
+        locator.get("doc_id"), _SIDECAR_LOCATOR_STRING_LIMITS["doc_id"]
+    )
+    if doc_id is None:
+        return None
+    safe: dict = {"doc_id": doc_id}
+    for key in _SAFE_LOCATOR_STRING_FIELDS:
+        value = _safe_sidecar_text(
+            locator.get(key), _SIDECAR_LOCATOR_STRING_LIMITS.get(key, 128)
+        )
+        if value is not None:
+            safe[key] = value
+    for key, minimum in _SAFE_LOCATOR_INT_MINIMUMS:
+        value = locator.get(key)
+        if type(value) is int and value >= minimum:
+            safe[key] = value
+    return safe
+
+
+def _is_inherited_ref(ref: Any) -> bool:
+    if not isinstance(ref, dict):
+        return False
+    if "inherited_from" in ref or "inherited_rows" in ref:
+        return True
+    reason_code = ref.get("reason_code")
+    return isinstance(reason_code, str) and reason_code.startswith("INHERITED_")
+
+
+def _safe_inherited_from(raw: Any) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    source_req_key = _safe_sidecar_text(
+        raw.get("source_req_key"), _SIDECAR_TEXT_LIMITS["source_req_key"]
+    )
+    source_hlr_id = _safe_sidecar_text(
+        raw.get("source_hlr_id"), _SIDECAR_TEXT_LIMITS["source_hlr_id"]
+    )
+    source_ref_id = _safe_sidecar_text(
+        raw.get("source_ref_id"), _SIDECAR_TEXT_LIMITS["source_ref_id"]
+    )
+    subject = _safe_sidecar_text(raw.get("subject"), _SIDECAR_TEXT_LIMITS["subject"])
+    if (
+        source_req_key is None
+        or source_hlr_id is None
+        or source_ref_id is None
+        or subject is None
+    ):
+        return None
+    direction_raw = raw.get("direction")
+    if not isinstance(direction_raw, str):
+        return None
+    direction = direction_raw.strip()
+    if direction not in ("", "外入", "外出"):
+        direction = ""
+    return {
+        "source_req_key": source_req_key,
+        "source_hlr_id": source_hlr_id,
+        "source_ref_id": source_ref_id,
+        "subject": subject,
+        "direction": direction,
+    }
+
+
+def _safe_inherited_candidates(raw: Any) -> list[dict]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    candidates: list[dict] = []
+    for candidate in raw:
+        safe = _safe_sidecar_locator(candidate)
+        if safe is not None:
+            candidates.append(safe)
+    return candidates
+
+
+def _safe_inherited_identity(raw: Any) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    identity: dict = {}
+    for key in _SIDECAR_IDENTITY_FIELDS:
+        value = _safe_sidecar_text(
+            raw.get(key), _SIDECAR_TEXT_LIMITS["identity_value"]
+        )
+        if value is not None:
+            identity[key] = value
+    return identity
+
+
+def _safe_inherited_assertion(raw: Any, target_doc_id: str) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    attribute = _safe_sidecar_text(raw.get("attribute"), _SIDECAR_TEXT_LIMITS["attribute"])
+    raw_value = _safe_sidecar_text(raw.get("raw_value"), _SIDECAR_TEXT_LIMITS["raw_value"])
+    if attribute is None or raw_value is None:
+        return None
+    raw_unit = raw.get("unit")
+    if raw_unit is None:
+        unit = ""
+    else:
+        if not isinstance(raw_unit, str) or len(raw_unit) > _SIDECAR_TEXT_LIMITS["unit"]:
+            return None
+        if _has_control_chars(raw_unit):
+            return None
+        unit = raw_unit.strip()
+    locator = _safe_sidecar_locator(raw.get("locator"))
+    if locator is None or locator.get("doc_id") != target_doc_id:
+        return None
+    return {
+        "attribute": attribute,
+        "raw_value": raw_value,
+        "unit": unit,
+        "locator": locator,
+    }
+
+
+def _safe_inherited_rows(raw_rows: Any, target_doc_id: str) -> tuple[list[dict], bool]:
+    if not isinstance(raw_rows, (list, tuple)):
+        return [], False
+    rows: list[dict] = []
+    dropped = False
+    total_assertions = 0
+    for raw_row in raw_rows:
+        if len(rows) >= _MAX_INHERITED_ROWS:
+            dropped = True
+            break
+        if not isinstance(raw_row, dict):
+            dropped = True
+            continue
+        row_key = _safe_sidecar_text(raw_row.get("row_key"), _SIDECAR_TEXT_LIMITS["row_key"])
+        if row_key is None:
+            dropped = True
+            continue
+        raw_assertions = raw_row.get("assertions")
+        if not isinstance(raw_assertions, (list, tuple)):
+            dropped = True
+            continue
+        row_assertions: list[dict] = []
+        for raw_assertion in raw_assertions:
+            if (
+                len(row_assertions) >= _MAX_INHERITED_ASSERTIONS_PER_ROW
+                or total_assertions >= _MAX_INHERITED_ASSERTIONS
+            ):
+                dropped = True
+                break
+            assertion = _safe_inherited_assertion(raw_assertion, target_doc_id)
+            if assertion is None:
+                dropped = True
+                continue
+            row_assertions.append(assertion)
+            total_assertions += 1
+        if not row_assertions:
+            dropped = True
+            continue
+        rows.append(
+            {
+                "row_key": row_key,
+                "identity": _safe_inherited_identity(raw_row.get("identity")),
+                "assertions": row_assertions,
+            }
+        )
+    return rows, dropped
+
+
+def _safe_inherited_scope(raw_scope: Any) -> list[str]:
+    if not isinstance(raw_scope, (list, tuple)):
+        return []
+    scope: list[str] = []
+    for item in raw_scope:
+        safe = _safe_sidecar_text(item, 128)
+        if safe is not None:
+            scope.append(safe)
+    return scope
+
+
+def _safe_inherited_ref(ref: dict) -> dict | None:
+    role = ref.get("role")
+    if not isinstance(role, str) or role not in _INHERITED_ROLES:
+        return None
+    if ref.get("status") != "resolved":
+        return None
+    ref_id = _safe_sidecar_text(ref.get("ref_id"), _SIDECAR_TEXT_LIMITS["source_ref_id"])
+    if ref_id is None:
+        return None
+    inherited_from = _safe_inherited_from(ref.get("inherited_from"))
+    if inherited_from is None:
+        return None
+    candidates = _safe_inherited_candidates(ref.get("candidates"))
+    if not candidates:
+        return None
+    target_doc_id = candidates[0]["doc_id"]
+    reason_raw = ref.get("reason_code")
+    reason = reason_raw.strip() if isinstance(reason_raw, str) else ""
+    rows, dropped = _safe_inherited_rows(ref.get("inherited_rows"), target_doc_id)
+    if reason == "INHERITED_POINTER_ONLY":
+        effective_reason = "INHERITED_POINTER_ONLY"
+        rows = []
+    elif reason == "INHERITED_ROWS":
+        if not rows:
+            effective_reason = "INHERITED_POINTER_ONLY"
+        elif dropped:
+            effective_reason = "INHERITED_PARTIAL"
+        else:
+            effective_reason = "INHERITED_ROWS"
+    else:
+        effective_reason = "INHERITED_PARTIAL" if rows else "INHERITED_POINTER_ONLY"
+    out: dict = {
+        "ref_id": ref_id,
+        "role": role,
+        "status": "resolved",
+        "scope": _safe_inherited_scope(ref.get("scope")),
+        "candidates": candidates,
+        "reason_code": effective_reason,
+        "evidence_ids": [],
+        "inherited_from": inherited_from,
+    }
+    if rows:
+        out["inherited_rows"] = rows
+    return out
+
+
 def _safe_ref(ref: Any) -> dict | None:
     if not isinstance(ref, dict):
         return None
+    if _is_inherited_ref(ref):
+        return _safe_inherited_ref(ref)
     out: dict = {}
     for key in ("ref_id", "role", "status", "scope", "reason_code", "missing", "evidence_ids"):
         if key in ref:
@@ -419,6 +694,54 @@ def _safe_ref(ref: Any) -> dict | None:
     if warnings:
         out["warnings"] = warnings
     return out
+
+
+def _explicit_refs(result: Any) -> list[Any]:
+    """Project a result onto explicit refs only (no inherited sidecar)."""
+    if not isinstance(result, dict):
+        return []
+    raw_refs = result.get("refs")
+    if not isinstance(raw_refs, list):
+        return []
+    return [ref for ref in raw_refs if not _is_inherited_ref(ref)]
+
+
+def _build_inheritance_statistics(resolution: dict | None) -> dict[str, int]:
+    inherited: set[str] = set()
+    rows_verified: set[str] = set()
+    partial: set[str] = set()
+    pointer_only: set[str] = set()
+    results = resolution.get("results") if isinstance(resolution, dict) else None
+    if isinstance(results, list):
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            req_key = result.get("req_key")
+            if not isinstance(req_key, str) or not req_key:
+                continue
+            reasons: set[str] = set()
+            raw_refs = result.get("refs")
+            if isinstance(raw_refs, list):
+                for raw_ref in raw_refs:
+                    safe = _safe_ref(raw_ref)
+                    if not isinstance(safe, dict) or "inherited_from" not in safe:
+                        continue
+                    inherited.add(req_key)
+                    reason = safe.get("reason_code")
+                    if reason in _INHERITED_REASONS:
+                        reasons.add(reason)
+            if "INHERITED_ROWS" in reasons:
+                rows_verified.add(req_key)
+            if "INHERITED_PARTIAL" in reasons:
+                partial.add(req_key)
+            if reasons and reasons == {"INHERITED_POINTER_ONLY"}:
+                pointer_only.add(req_key)
+    return {
+        "inherited_requirements": len(inherited),
+        "rows_verified_requirements": len(rows_verified),
+        "partial_requirements": len(partial),
+        "pointer_only_requirements": len(pointer_only),
+    }
 
 
 def _duplicate_row_count(value: Any) -> int:
@@ -511,7 +834,11 @@ def _build_evidence_view(resolution: dict | None) -> dict:
             result_warnings = _safe_warnings(result.get("warnings"))
             if result_warnings:
                 by_req_key[req_key]["warnings"] = result_warnings
-    return {"by_req_key": by_req_key, "coverage": coverage}
+    view: dict = {"by_req_key": by_req_key, "coverage": coverage}
+    inheritance_stats = _build_inheritance_statistics(resolution)
+    if inheritance_stats["inherited_requirements"] > 0:
+        view["inheritance"] = inheritance_stats
+    return view
 
 
 def _result_gap_codes(result: dict) -> set[str]:
@@ -680,7 +1007,8 @@ def _build_statistics(
         status = result.get("status")
         if isinstance(status, str):
             status_counts[status] = status_counts.get(status, 0) + 1
-        refs = result.get("refs") if isinstance(result.get("refs"), list) else []
+        explicit_result = {**result, "refs": _explicit_refs(result)}
+        refs = explicit_result.get("refs") if isinstance(explicit_result.get("refs"), list) else []
         critical = result.get("critical_unresolved") is True
         if critical:
             critical_count += 1
@@ -688,14 +1016,14 @@ def _build_statistics(
         if not is_affected:
             continue
         affected += 1
-        ledger = compute_row_ledger(result)
-        permission_codes = _result_permission_codes(result, permissions_map)
+        ledger = compute_row_ledger(explicit_result)
+        permission_codes = _result_permission_codes(explicit_result, permissions_map)
         coverage_gap = ledger.get("complete") is not True or bool(ledger.get("gap_codes"))
-        is_gap = _result_is_gap(result) or bool(permission_codes) or coverage_gap
+        is_gap = _result_is_gap(explicit_result) or bool(permission_codes) or coverage_gap
         if is_gap:
             gap_count += 1
             codes = (
-                set(_result_gap_codes(result))
+                set(_result_gap_codes(explicit_result))
                 | set(ledger.get("gap_codes") or [])
                 | permission_codes
             )
@@ -747,7 +1075,7 @@ def _build_statistics(
     error_codes = []
     if isinstance(failure, dict) and isinstance(failure.get("code"), str):
         error_codes.append(failure["code"])
-    return {
+    statistics = {
         "parse": {
             "requirements": len(baseline_hlr_out.requirements),
             "documents": 1 + len(selected),
@@ -779,6 +1107,10 @@ def _build_statistics(
         },
         "options_digest": reference_options_digest(options),
     }
+    inheritance_stats = _build_inheritance_statistics(resolution)
+    if inheritance_stats["inherited_requirements"] > 0:
+        statistics["inheritance"] = inheritance_stats
+    return statistics
 
 
 def _call_resolve(

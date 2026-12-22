@@ -523,6 +523,43 @@ class ReferenceArtifactsResumeTests(unittest.TestCase):
         self.assertEqual(len(self.service.parse_calls), 1)
         self.assertEqual(len(self.service.resolve_calls), 3)
 
+    def test_resolve_v2_invalidates_old_resolution_only_and_old_program_never_mixes(self) -> None:
+        self.service.RESOLVE_VERSION = "2"
+        first = self._run()
+        self.assertFalse(first.reused_parse)
+        self.assertFalse(first.reused_resolution)
+        self.assertEqual(len(self.service.parse_calls), 1)
+        self.assertEqual(len(self.service.resolve_calls), 1)
+
+        # Simulate an old program's resolution cache written with version 1.
+        # Parse may be reused, but the old resolution must never be mixed in.
+        self.service.RESOLVE_VERSION = "1"
+        old = self._run()
+        self.assertTrue(old.reused_parse)
+        self.assertFalse(old.reused_resolution)
+        self.assertEqual(old.parse_fingerprint, first.parse_fingerprint)
+        self.assertNotEqual(old.resolution_fingerprint, first.resolution_fingerprint)
+        self.assertEqual(len(self.service.parse_calls), 1)
+        self.assertEqual(len(self.service.resolve_calls), 2)
+
+        # Returning to version 2 invalidates the version-1 resolution again.
+        self.service.RESOLVE_VERSION = "2"
+        restored = self._run()
+        self.assertTrue(restored.reused_parse)
+        self.assertFalse(restored.reused_resolution)
+        self.assertEqual(restored.parse_fingerprint, first.parse_fingerprint)
+        self.assertNotEqual(restored.resolution_fingerprint, old.resolution_fingerprint)
+        self.assertEqual(len(self.service.parse_calls), 1)
+        self.assertEqual(len(self.service.resolve_calls), 3)
+
+        # A new run produced by the same current version can reuse all artifacts.
+        same = self._run()
+        self.assertTrue(same.reused_parse)
+        self.assertTrue(same.reused_resolution)
+        self.assertEqual(same.resolution_fingerprint, restored.resolution_fingerprint)
+        self.assertEqual(len(self.service.parse_calls), 1)
+        self.assertEqual(len(self.service.resolve_calls), 3)
+
     def test_resolve_cancel_commits_retry_checkpoint_and_propagates(self) -> None:
         self.service.cancel_resolve = True
         with self.assertRaises(JobCancelled):

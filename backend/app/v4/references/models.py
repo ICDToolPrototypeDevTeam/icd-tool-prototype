@@ -104,6 +104,8 @@ class RefResult:
     evidence_ids: list[str] = field(default_factory=list)
     reason_code: str = ""
     missing: dict[str, Any] | None = None
+    inherited_from: dict[str, Any] | None = None
+    inherited_rows: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -120,6 +122,10 @@ class RefResult:
             out["reason_code"] = self.reason_code
         if self.missing:
             out["missing"] = self.missing
+        if self.inherited_from is not None:
+            out["inherited_from"] = dict(self.inherited_from)
+        if self.inherited_rows:
+            out["inherited_rows"] = [dict(row) for row in self.inherited_rows]
         return out
 
 

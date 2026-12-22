@@ -51,6 +51,85 @@
 
 ## 3. 开发记录
 
+### 2026-12-22 反向引用支持章节总引用继承
+
+#### 任务目标
+
+识别“章节开头一条总引用声明绑定对象与外部具体表，后续同章节需求不再重复声明引用”的写法：为物理范围内、没有任何自有检测或锚点链接的兄弟需求生成非规范性侧车继承引用，严格抽取行级/属性证据并按三态降级，同时保持父显式引用、规范证据、覆盖判定和既有业务汇总不变。
+
+#### 完成内容
+
+1. 继承规则与声明配对：新增 `section_inheritance.py`，识别句首中文范围词“本章节 / 本节 / 本章”，按对象—引用触发词—文件—表在局部 span 内配对，支持“其中”对象列表收窄候选，排除文档编号与书名号文件别名误识别；子需求存在任一自有检测或锚点链接（不论角色、目标或成功失败）即整条跳过继承。
+2. 严格证据抽取：新增 `inherited_scope.py`，仅对 `table` / `sheet_region` 做结构校验、标记行过滤、方向/设备/通道限定、唯一身份行校验、属性/定义列选择与空值/公式/错误值剔除，返回 `INHERITED_ROWS` / `INHERITED_PARTIAL` / `INHERITED_POINTER_ONLY`。多行命中不合并；无属性词仅允许身份、名称、标识定义列（含真实表“英文名称 / 中文名称”表头）；纯数字设备/通道值不参与自由文本限定，避免把周期等实测数值误当通道/设备并产出错误行断言。
+3. Resolver 与版本：`resolver.py` 第一遍显式解析保持不变，第二遍仅在父非规范性引用绑定成功且子需求无自有检测时追加继承侧车 ref（`RI*`、`role` 仅 `explanatory` / `referential`、`status=resolved`、`evidence_ids=[]`、`inherited_from` / `inherited_rows`）；`models.py` 仅在继承分支序列化侧车字段。`RESOLVE_VERSION` 由 `"1"` 升至 `"2"`，旧 resolution 缓存失效重算，schema/parse/prompt 版本不变。
+4. B 侧集成：`resolution.py` 白名单清洗侧车字段并生成继承统计；`units.py` 仅将 `explanatory` + `model_allowed` + 已核实行/部分断言的继承证据加入模型参考辅助信息，指针与 `referential` 不进入模型；`report_view.py` / `report_sheet.py` 使用“辅助说明（章节继承）/参考性引用（章节继承）”独立标签、展示已核实值及部分/指针非阻断说明，不改变规范覆盖/阻断判定和既有显式汇总。
+5. 测试与审查修复：补充真实触发词 span 配对、“其中”收窄、通用中英文名称列角色、纯数字限定符回归测试；独立审查发现的“数值周期误命中数字通道”问题已按根因修复并先写失败测试再验证通过。
+
+#### 新增/修改文件
+
+1. 新增生产文件：`backend/app/v4/references/section_inheritance.py`、`backend/app/v4/references/inherited_scope.py`。
+2. 修改生产文件：`backend/app/v4/references/{__init__,models,resolver}.py`、`backend/app/v4/reference_integration/{resolution,units,report_view,report_sheet}.py`。
+3. 测试（位于本地忽略的 `backend/reference_tests/`，不随 Git 跟踪）：新增 `test_inherited_evidence.py`、`test_resolver_inheritance.py`、`test_inheritance_report.py`；修改 `test_section_inheritance.py`、`b/test_store_resume.py`。
+4. 文档：`CHANGELOG.md`、`docs/development/development-log.md`。`docs/architecture/current-architecture.md` 未维护 references/reference_integration 子模块清单，按计划不修改；`docs/project/scope.md`、`docs/architecture/api.md` 的输入边界与 API 契约未变化，不修改。
+
+#### 验证方式
+
+1. 生产模块编译：`cd backend && PYTHONIOENCODING=utf-8 python -W error -m py_compile app/v4/references/section_inheritance.py app/v4/references/inherited_scope.py app/v4/references/resolver.py app/v4/references/models.py app/v4/references/__init__.py app/v4/reference_integration/resolution.py app/v4/reference_integration/units.py app/v4/reference_integration/report_view.py app/v4/reference_integration/report_sheet.py`。
+2. 全量参考测试：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest discover -s reference_tests -p "test_*.py" -q`。
+3. B 侧摘要/聚合/单元接线：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest reference_tests.b.test_reference_summary_wiring reference_tests.b.test_aggregate_gate reference_tests.b.test_units_keys -v`。
+4. 版本回退与缓存隔离：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest reference_tests.b.test_store_resume -q`。
+5. 确定性样本回放：复制原任务输入到全新临时 job 目录，调用 `run_reference_stage` 重跑；旧任务只读取作对照，不写入、不复用其 resolution 缓存。
+
+#### 验证结果
+
+1. 编译通过（退出码 0，无输出）。
+2. 全量参考测试通过：`Ran 196 tests in 3.124s`，`OK`（含约 90 项继承/证据/报告聚焦测试；日志中的失败/取消 traceback 为既有异常路径测试预期输出）。
+3. B 侧接线测试通过：`Ran 33 tests in 0.154s`，`OK`。
+4. 版本回退与缓存测试通过：`Ran 13 tests in 0.949s`，`OK`。
+5. **ISSPU 确定性回放**（原 job `7e2171ce-6650-40cc-9850-cc3ad8541219` 仅对照；最终临时副本 `C:/Users/Migine/AppData/Local/Temp/icd-final-isspu-nlvgxrv0/job`，无 LLM 调用）：
+   - 父/显式投影与旧结果逐条一致：去除新增继承侧车 ref 后，16/16 条 result 全部相等（含父显式 ref、scope、evidence、groups、expected、status/critical）；继承子需求规范聚合不变。
+   - 10 条目标需求均获得侧车继承 ref；统计 `inherited_requirements=10`、`rows_verified_requirements=6`、`partial_requirements=0`、`pointer_only_requirements=4`。
+   - `INHERITED_ROWS` 6 条：`main:2/3/4/5` ← `main:1` `TMP消息【外入】` → `att-0:T0`（分别命中 `TMP主驾TCAS显示控制`、`TMP主驾TCAS模式控制`、`TMP右侧信标编码`、`TMP选择控制` 的英文/中文名称定义列）；`main:12/13` ← `main:11` `AOT_Distributed_Message消息【外入】` → `att-0:T4`（命中 `ICAO_ADDRESS_2` / `AOT国际民航组织地址2`）。断言均仅含表头名称定义列，未写入周期、字节、类型等内容列。
+   - `INHERITED_POINTER_ONLY` 4 条：`main:8/9/10` ← `main:7` `FCS_Output_ADA20消息【外入】` → `att-0:T3`（子需求多个信号名称命中多行/列，不合并多行，保守给表指针，未出现其他对象绑定）；`main:15` ← `main:14` `MA58消息【外出】` → `att-0:T5`（唯一数据行但对象/表题映射未严格确认，保留指针，未强行断言 `Period=200 ms`）。
+6. **FGMC 确定性回放**（原 job `dad40751-f510-4efb-891c-978de082bd2a` 仅对照；最终临时副本 `C:/Users/Migine/AppData/Local/Temp/icd-final-fgmc-sonf3zxl/job`）：7/7 条 result 与旧结果完全相等，7 条规范显式引用不变，新增继承 0，无 `inheritance` 统计项。
+7. **AMS / HSCU / RPDU 本地样本确定性回放**（均使用全新临时副本、仅启用规则检测、不调用 LLM；这些历史任务原无 reference 缓存，故记录的是当前确定性阶段结果而非旧 reference 对照）：
+   - AMS `环控需求2-含表.docx`（profile `ams`）：5 条需求，状态 `none=1`、`missing=4`（`MISSING_TARGET_CONTENT`，无附件），新增继承 0。
+   - HSCU `HSCU软件高层需求-裁剪.docx`（profile `hscu`）：10 条需求均 `none`，无声明，新增继承 0。
+   - RPDU `RPDU软高需求_注入故障v1.0.xlsx`（profile `rpdu`，扁平 Excel）：11 条需求，状态 `none=5`、`missing=6`（`MISSING_TARGET_CONTENT`，无附件），新增继承 0。
+8. **自动化验证阶段尚未覆盖真实 LLM 全链路**：上述离线测试与回放未调用真实 LLM；真实 LLM 任务只读校验结果及发现的问题见下节。
+9. **真实任务只读校验（2026-12-22 补充，任务 `backend/output/v4/e4f11612-0d41-489d-8dbd-92d0c34d4c0d`）**：
+   - 任务 `status=completed`、`use_mock_llm=false`，三个 provider 均有实际 token 消耗；产物 `RESOLVE_VERSION="2"`，`inheritance={inherited_requirements:10, rows_verified_requirements:6, partial_requirements:0, pointer_only_requirements:4}`，确认本次改动已生效。
+   - 6 条 `INHERITED_ROWS` 的继承字段进入 `reference_evidence.json`、多模型/单模型 XLSX“引用核对”页及模型参考上下文；4 条 `INHERITED_POINTER_ONLY` 仅展示表指针，不进入模型 `auxiliary`。原始完整 prompt 未落盘；保存的 `hlr_labels.json`、裁判分析文本与当前代码只读重建结果相互印证。
+   - 最终判定分布：`不一致=3`、`已覆盖=5`、`待确认=2`、`无匹配=6`（共 16 条需求，10 条进入裁判）。机制生效不等于判定可采信：`main:3`、`main:5` 候选错配，5 条继承需求（`main:8/9/10/12/13`）存在明显 EoICD 候选却无匹配，REV-0003 共识状态与文字结论矛盾，REV-0010 裁判依据含 prompt 未提供字段，故本轮判定质量验收未通过，需处理待决策问题后重验。
+
+#### 待决策问题（2026-12-22 真实任务只读校验发现，均未修复）
+
+1. **D1（P0）继承 auxiliary 是否允许进入匹配输入**：`reference_integration/units.py` 的 `_build_effect_unit` 会把 `reference_context["model"]["auxiliary"]` 写入 `requirement.match_content` 的 `[引用说明]`，继承 ROWS 因此进入 labeler 输入而非仅进入裁判。实际 `main:3` 的继承英文名 `L013_TCAS_Mode_Control_SDI_1` 已写入 `hlr_labels.json` 的 `enriched_text`，`labels=["L013"]`，匹配到 `L013_TCAS_Display_Control`，未命中 EoICD 实际存在的 `L016_TCAS_Mode_Control_SDI_1/2`，裁判又引用该继承英文名佐证不一致。隔离实验尚未执行，不能断言其为唯一诱因，但已有实际污染风险。
+   - 方案 A（推荐）：继承 `explanatory` 辅助信息只进入裁判 prompt 与报告，不写入 `match_content`、不参与 labeler/匹配输入。
+   - 方案 B：保持现有路径，允许继承说明影响匹配输入；需明确接受该耦合及对判定结果的影响。
+2. **D2（P1）匹配层错配与漏召回是否另立 Issue**：`main:3` 应命中 `L016_TCAS_Mode_Control` 却命中 `L013_TCAS_Display_Control`；`main:5` 继承给出精确块名 `L277_ISS_Selection_Control`（Subscriber A429 实际存在），却匹配到 `L277_SURVEILLANCE_FUNCTION_STATUS` 的状态块；`main:8/9/10` 的 `HF_FCM_1/2/3` `FCS_Output_ADA20` 与 `main:12/13` 的 `AOT_Distributed_Message`/`ICAO_ADDRESS_2` 在 EoICD 中有明确候选却判无匹配。`main:15` 仅 POINTER_ONLY，不注入继承内容，其 2★ 不一致裁判以 prompt 未提供的周期字段作推断（DeepSeek 重审亦指出信息不足）。
+   - 方案 A（推荐）：匹配层错配/漏召回及裁判证据约束单独建 Issue 修复，不与本次继承机制混改；现有判定结果不直接作为验收依据。
+   - 方案 B：纳入本分支一并修复，需同步扩充范围与回归用例。
+3. **D3（P1）裁判共识状态与文字结论矛盾是否单独修复**：REV-0003 / `main:3` 中 MiniMax 结构化状态为 `covered` 但分析文字结论为 `inconsistent`；共识 `final_coverage_status=needs_review`，`final_analysis` 却写“故 final_coverage_status = inconsistent”，多模型 XLSX“待确认”页亦同时展示待确认判定与 inconsistent 结论文本。需先与基线版本比对确认是否历史缺陷。
+   - 方案 A（推荐）：先复核基线，再单独建 Issue 修复状态解析/共识叙述一致性。
+   - 方案 B：确认由本分支引起或用户要求随本分支处理时，在本分支最小修复并补回归。
+4. **D4（P2）中间投影与未覆盖路径**：`reverse_report.json` 前 10 条已判案例的 `hlr_id`、`hlr_content`、`matched_profiles_summary` 等字段为空，交付的 Excel（多模型、单模型、不一致问题清单）中需求编号、原文、判定、分析完整；是否历史问题需基线比对。本次任务 `resumed=false` 且全部为单 group，未触发 `evidence_view.inheritance` 恢复与多 context 合并保留 `report["inherited"]` 两条路径，不能视为已验证。
+   - 方案 A（推荐）：与基线比对后单独立项处理中间投影字段，并在恢复/多 context 自动化测试中固化两条既有范围外问题。
+   - 方案 B：暂不处理，仅在后续真实任务验收前补恢复与多 context 回归。
+
+#### 遗留问题
+
+1. 继承仅识别句首中文范围词（“本章节 / 本节 / 本章”），无版面锚点时不猜测范围；证据不足一律保守降级为指针，真实样本中部分目标仍为 `INHERITED_POINTER_ONLY` 属预期风险。
+2. 真实 LLM 端到端已完成一轮只读校验（见验证结果第 9 条），机制与报告展示生效，但受 D1～D3 影响本轮判定质量验收未通过；需用户确认决策点后修复并重跑真实任务。
+3. 既有范围外问题待决策：`store.write_reference_artifacts` 持久化的 `evidence_view` 仅保存 `by_req_key` / `coverage`，恢复时可能缺少 `evidence_view.inheritance`（顶层 `statistics.inheritance` 仍存在）；`aggregate._merge_reference_context` 合并多个 context 重建 report 时未保留 `report["inherited"]`（单 context 保留，当前最终 notes 不消费合并后 report）。本次未扩大范围修改，真实任务亦未触发这两条路径。
+4. 新增/扩展的继承测试文件位于 `.gitignore` 覆盖的 `backend/reference_tests/`，当前仅为本地验证资产；是否纳入版本管理需用户决定。
+
+#### 下一步建议
+
+1. 先确认 D1～D4 的修复范围与归属；D1 推荐优先收敛继承 auxiliary 注入边界，避免 explanatory 内容影响匹配上游。
+2. 对 D2/D3 做基线复核并单独立项；修复后重跑真实任务，重点复验 `main:3` 命中 `L016`、`main:5` 命中 `L277_ISS_Selection_Control`、5 条漏匹配进入正常候选流程、REV-0003 状态与文案一致及 REV-0010 裁判证据来源。
+3. 对两个既有范围外发现分别确认是否另开 Issue 修复（持久化 `inheritance` 视图、保留合并 context 的继承报告）；确认测试文件是否纳入 Git 后，再按项目流程提交并创建 PR。
+
 ### 2026-12-21 正确性分析上传页系统类型自动识别
 
 #### 任务目标
