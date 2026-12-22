@@ -22,6 +22,27 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", "", (text or "")).casefold()
 
 
+_TABLE_TITLE_PREFIX_RE = re.compile(r"^表\s*\d+(?:[-.．]\d+)*\s*")
+_TABLE_TITLE_SUFFIXES = ("接口定义表", "结构表", "参数表", "定义表", "表")
+
+
+def normalize_table_title(value: Any) -> str:
+    """Normalize a table caption/title for deterministic caption matching."""
+    text = str(value or "")
+    text = re.sub(r"[《》<>＜＞]", "", text).strip()
+    text = _TABLE_TITLE_PREFIX_RE.sub("", text).strip()
+    return re.sub(r"\s+", "", text).casefold()
+
+
+def canonical_table_title(value: Any) -> str:
+    """Strip generic table-type suffixes for caption/title equivalence."""
+    text = normalize_table_title(value)
+    for suffix in _TABLE_TITLE_SUFFIXES:
+        if text.endswith(suffix) and len(text) > len(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
 def _entry_fields(entry: Any) -> tuple[str, str, str]:
     if isinstance(entry, dict):
         return (
@@ -153,6 +174,45 @@ class LocatorIndex:
                         text=str(b.get("text") or ""),
                     )
                 )
+        return out
+
+    def find_table_title(
+        self, title: str, doc_ids: list[str] | None = None
+    ) -> list[TargetCandidate]:
+        """Find Word table blocks whose caption matches a named table title."""
+        query_full = normalize_table_title(title)
+        query_canon = canonical_table_title(title)
+        if not query_full:
+            return []
+        if doc_ids is None:
+            doc_ids = [
+                str(doc.get("doc_id"))
+                for doc in self.documents
+                if doc.get("status") in (None, "ok")
+            ]
+        out: list[TargetCandidate] = []
+        for doc_id in doc_ids:
+            for block in self.tables_by_doc.get(doc_id, []):
+                if str(block.get("block_id") or "") in self.requirement_block_ids:
+                    continue
+                caption = str(block.get("caption") or "")
+                cap_full = normalize_table_title(caption)
+                cap_canon = canonical_table_title(caption)
+                if not cap_full:
+                    continue
+                if cap_full == query_full or (
+                    query_canon and cap_canon and query_canon == cap_canon
+                ):
+                    out.append(
+                        TargetCandidate(
+                            doc_id=doc_id,
+                            kind="table",
+                            locator=dict(block.get("locator") or {}),
+                            blocks=[block],
+                            block=block,
+                            text=str(block.get("text") or ""),
+                        )
+                    )
         return out
 
     def _section_blocks(self, doc_id: str, heading_match) -> list[TargetCandidate]:

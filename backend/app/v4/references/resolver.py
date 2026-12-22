@@ -190,14 +190,16 @@ class Resolver:
 
         self._apply_structure_text_conflict(outcomes)
 
-        # Evidence/groups/expected keys come only from confirmed normative refs;
-        # dedupe by physical row_key and rebuild groups globally per requirement.
+        # Evidence/groups/expected keys come from confirmed normative refs and
+        # from explanatory refs that target a concrete table (auxiliary evidence;
+        # result-level status/critical still only aggregate normative refs).
+        # Dedupe by physical row_key and rebuild groups globally per requirement.
         all_evidence: list[EvidenceItem] = []
         kept_by_row: dict[str, EvidenceItem] = {}
         row_to_evidence_id: dict[str, str] = {}
         expected_keys: list[str] = []
         for outcome in outcomes:
-            if outcome.ref.role != "normative":
+            if outcome.ref.role not in ("normative", "explanatory"):
                 continue
             if outcome.ref.status not in ("resolved", "partial"):
                 continue
@@ -474,19 +476,6 @@ class Resolver:
             return _RefOutcome(ref=ref, det=det), evidence_counter
 
         target = target_candidates[0]
-        if not normative:
-            ref = RefResult(
-                ref_id=det.ref_id,
-                quote=det.quote,
-                role=role,
-                status="resolved",
-                scope=list(attribute_scope),
-                candidates=[self._candidate_locator(target)],
-                reason="非规范性引用目标已定位，仅作辅助/参考。",
-                reason_code="RESOLVED_NON_NORMATIVE",
-            )
-            return _RefOutcome(ref=ref, det=det, target_block=target.block), evidence_counter
-
         # Locate table blocks in the target.
         table_blocks = self._target_table_blocks(target)
         if det.kind == "cell_range" and target.extra.get("cell_range"):
@@ -494,6 +483,22 @@ class Resolver:
                 clip_sheet_region(b, target.extra["cell_range"])
                 for b in table_blocks
             ]
+        if not normative:
+            # Explanatory table references carry auxiliary evidence for the
+            # report/matching context; non-table explanatory refs (paragraphs,
+            # headings, document-level refs) keep the previous locate-only shape.
+            if role != "explanatory" or not table_blocks:
+                ref = RefResult(
+                    ref_id=det.ref_id,
+                    quote=det.quote,
+                    role=role,
+                    status="resolved",
+                    scope=list(attribute_scope),
+                    candidates=[self._candidate_locator(target)],
+                    reason="非规范性引用目标已定位，仅作辅助/参考。",
+                    reason_code="RESOLVED_NON_NORMATIVE",
+                )
+                return _RefOutcome(ref=ref, det=det, target_block=target.block), evidence_counter
         if not table_blocks and target.block and target.block.get("kind") in ("paragraph", "heading"):
             return self._resolve_text_target(
                 det=det,
@@ -547,7 +552,6 @@ class Resolver:
             for row in selection.rows:
                 if row.row_key in expected_keys:
                     continue
-                expected_keys.append(row.row_key)
                 assertions = build_row_assertions(block, row, columns, doc_id)
                 unknown_here = unknown_selected_attributes(block, row, columns, doc_id)
                 for attr in unknown_here:
@@ -555,6 +559,7 @@ class Resolver:
                         unknown_attrs.append(attr)
                 if not assertions:
                     continue
+                expected_keys.append(row.row_key)
                 evidence_counter += 1
                 eid = f"E{evidence_counter}"
                 identity = row.identity or build_identity(block, row, entities)
@@ -815,6 +820,22 @@ class Resolver:
                 "MISSING_TARGET_CONTENT",
                 [],
             )
+        if kind == "table_title":
+            title = str(hints.get("table_title") or "")
+            main_cands = self.index.find_table_title(title, ["main"])
+            if main_cands:
+                return main_cands, "MISSING_TARGET_CONTENT", []
+            attachment_ids = [
+                str(doc.get("doc_id"))
+                for doc in self.index.documents
+                if doc.get("role") != "main"
+                and doc.get("status") in (None, "ok")
+            ]
+            return (
+                self.index.find_table_title(title, attachment_ids),
+                "MISSING_TARGET_CONTENT",
+                [],
+            )
         if kind == "file_alias":
             return self._locate_file_alias(det, raw_content, entities, attribute_scope)
         if kind == "sheet_ref":
@@ -896,11 +917,37 @@ class Resolver:
             )
         doc = docs[0]
         doc_id = str(doc.get("doc_id"))
+        table_title = str(hints.get("table_title") or "").strip()
+        if table_title:
+            table_candidates = self.index.find_table_title(table_title, [doc_id])
+            if not table_candidates:
+                return [], "MISSING_TARGET_CONTENT", []
+            for candidate in table_candidates:
+                candidate.extra["doc"] = doc
+            return table_candidates, "MISSING_TARGET_CONTENT", []
         blocks = self._best_blocks_in_doc(
             doc_id, raw_content, entities, attribute_scope, det
         )
         if not blocks:
             return [], "MISSING_TARGET_CONTENT", []
+        if len(blocks) > 1 and det.role != "normative":
+            # Whole-document explanatory reference without a table/section hint:
+            # the document itself is the resolved target, not N ambiguous blocks.
+            return (
+                [
+                    TargetCandidate(
+                        doc_id=doc_id,
+                        kind="document",
+                        locator={
+                            "doc_id": doc_id,
+                            "name": str(doc.get("name") or ""),
+                        },
+                        extra={"doc": doc},
+                    )
+                ],
+                "MISSING_TARGET_CONTENT",
+                [],
+            )
         return (
             [
                 TargetCandidate(

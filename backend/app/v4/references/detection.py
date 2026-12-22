@@ -27,6 +27,11 @@ _CELL_RE = re.compile(
     r"(?<![A-Za-z0-9_.])([A-Z]{1,3}\d+)(?::([A-Z]{1,3}\d+))?(?![A-Za-z0-9_.])"
 )
 _DOC_TITLE_RE = re.compile(r"《([^》]{1,100})》")
+_TABLE_TITLE_BOOK_RE = re.compile(r"表\s*《([^》]{1,100})》")
+_TABLE_TITLE_BARE_RE = re.compile(
+    r"表\s*(?!\d)([A-Za-z0-9_一-鿿][A-Za-z0-9_一-鿿]{0,60}?(?:接口定义表|结构表|参数表|定义表))"
+)
+_ANGLE_TOKEN_RE = re.compile(r"<[^>\n]{1,160}>|＜[^＞\n]{1,160}＞")
 _FILE_EXT_RE = re.compile(
     r"([A-Za-z0-9_\-一-鿿][A-Za-z0-9_\-一-鿿.]*\.(?:docx|xlsx))", re.I
 )
@@ -171,6 +176,51 @@ def detect_references(
     if vm:
         version_hint = vm.group(1)
 
+    # Named table titles: `表《TMP接口定义表》` / `表FCS_...接口定义表`.
+    # They are table targets, never document aliases; the hint is attached to a
+    # document-title reference in the same sentence, or emitted standalone.
+    book_spans = [(m.start(), m.end()) for m in _DOC_TITLE_RE.finditer(requirement_text)]
+    table_entries: list[dict] = []
+    for m in _TABLE_TITLE_BOOK_RE.finditer(requirement_text):
+        title = m.group(1).strip()
+        if not title:
+            continue
+        s = _sentence_for(sentences, m.start(), m.end())
+        table_entries.append(
+            {"title": title, "start": m.start(), "end": m.end(), "sentence": s, "attached": False}
+        )
+    for m in _TABLE_TITLE_BARE_RE.finditer(requirement_text):
+        if any(a <= m.start() and m.end() <= b for a, b in book_spans):
+            continue
+        if any(e["start"] <= m.start() < e["end"] or e["start"] <= m.end() <= e["end"] for e in table_entries):
+            continue
+        title = m.group(1).strip()
+        if not title:
+            continue
+        s = _sentence_for(sentences, m.start(), m.end())
+        table_entries.append(
+            {"title": title, "start": m.start(), "end": m.end(), "sentence": s, "attached": False}
+        )
+    table_title_spans = [(e["start"], e["end"]) for e in table_entries]
+
+    def _table_titles_in_sentence(sentence: tuple[int, int, str]) -> list[str]:
+        titles: list[str] = []
+        for entry in table_entries:
+            if entry["sentence"][0] == sentence[0] and entry["title"] not in titles:
+                titles.append(entry["title"])
+        return titles
+
+    def _mark_table_attached(sentence: tuple[int, int, str], title: str) -> None:
+        for entry in table_entries:
+            if entry["sentence"][0] == sentence[0] and entry["title"] == title:
+                entry["attached"] = True
+
+    def _attach_table_hint(hints: dict[str, Any], sentence: tuple[int, int, str]) -> None:
+        titles = _table_titles_in_sentence(sentence)
+        if len(titles) == 1:
+            hints["table_title"] = titles[0]
+            _mark_table_attached(sentence, titles[0])
+
     req_id_spans: list[tuple[int, int]] = []
     for m in _REQ_ID_RE.finditer(requirement_text):
         token = m.group(1)
@@ -295,10 +345,17 @@ def detect_references(
             quote=s[2],
         )
 
+    bracket_spans = (
+        [(m.start(), m.end()) for m in _ANGLE_TOKEN_RE.finditer(requirement_text)]
+        + book_spans
+        + table_title_spans
+    )
     for m in _CELL_RE.finditer(requirement_text):
         if any(a <= m.start() and m.end() <= b for a, b in req_id_spans):
             continue
         if any(a <= m.start() and m.end() <= b for a, b in sheet_spans):
+            continue
+        if any(a <= m.start() and m.end() <= b for a, b in bracket_spans):
             continue
         coord = m.group(1)
         if m.group(2):
@@ -315,10 +372,13 @@ def detect_references(
         )
 
     for m in _DOC_TITLE_RE.finditer(requirement_text):
+        if any(a <= m.start() and m.end() <= b for a, b in table_title_spans):
+            continue
         s = _sentence_for(sentences, m.start(), m.end())
         hints = {"doc_hint": m.group(1).strip()}
         if version_hint:
             hints["version"] = version_hint
+        _attach_table_hint(hints, s)
         _add(
             found,
             kind="file_alias",
@@ -335,6 +395,7 @@ def detect_references(
         hints = {"doc_hint": doc_hint}
         if version_hint:
             hints["version"] = version_hint
+        _attach_table_hint(hints, s)
         _add(
             found,
             kind="file_alias",
@@ -371,6 +432,7 @@ def detect_references(
             hints = {"doc_hint": hint, "abbreviation": abbr}
             if version_hint:
                 hints["version"] = version_hint
+            _attach_table_hint(hints, s)
             _add(
                 found,
                 kind="file_alias",
@@ -398,6 +460,16 @@ def detect_references(
                 hints = {"doc_hint": hint_text}
                 if version_hint:
                     hints["version"] = version_hint
+                # The document title / file extension may already have emitted
+                # the same alias in this sentence; do not duplicate it.
+                if any(
+                    f["kind"] == "file_alias"
+                    and str(f["hints"].get("doc_hint", "")).casefold()
+                    == hint_text.casefold()
+                    for f in found
+                ):
+                    break
+                _attach_table_hint(hints, s)
                 _add(
                     found,
                     kind="file_alias",
@@ -408,6 +480,20 @@ def detect_references(
                     quote=s[2],
                 )
                 break
+
+    for entry in table_entries:
+        if entry["attached"]:
+            continue
+        s = entry["sentence"]
+        _add(
+            found,
+            kind="table_title",
+            start=entry["start"],
+            end=entry["end"],
+            role=classify_role(s[2], entry["start"], entry["end"]),
+            hints={"table_title": entry["title"]},
+            quote=s[2],
+        )
 
     found.sort(key=lambda f: (f["start"], f["end"], f["kind"]))
     out: list[DetectedReference] = []

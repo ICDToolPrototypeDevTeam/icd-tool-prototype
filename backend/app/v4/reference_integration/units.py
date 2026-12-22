@@ -839,6 +839,9 @@ def _build_effect_unit(
     constraints = _format_constraints(context["model"]["normative"])
     if constraints:
         extras.append(f"[已确认引用约束] {constraints}")
+    auxiliary = _format_constraints(context["model"]["auxiliary"])
+    if auxiliary:
+        extras.append(f"[引用说明] {auxiliary}")
     match_clue = clue_info[0]["match_clue"] if clue_info else ""
     if match_clue:
         extras.append(f"[匹配线索] {match_clue}")
