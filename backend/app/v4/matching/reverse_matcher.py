@@ -25,16 +25,23 @@ from app.v4.config import CN_SIGNAL_KEYWORD_MAP, FRAME_SIGNAL_KEYWORDS
 from app.v4.matching.hlr_classifier import (
     classify_hlr,
     extract_labels,
+    extract_explicit_labels,
     extract_bit_fields,
     extract_sdi,
     extract_sdi_values,
     extract_direction,
+)
+from app.v4.matching.identity_evidence import (
+    IdentityRules,
+    LabelIdentityIndex,
+    has_exact_identity,
 )
 from app.v4.matching.internal_bus import (
     is_internal_bus_requirement,
     is_internal_match_evidence,
 )
 from app.v4.matching.internal_channel import is_internal_channel_requirement
+from app.v4.matching.message_scope import MessageScopeIndex
 from app.v4.matching.signal_profiler import build_profiles, build_blocks, SignalProfile, ICDBlock
 from app.v4.models import (
     HLRCoverageResult,
@@ -191,6 +198,15 @@ class HLRMatchProfile:
     attr_categories: set[str] = field(default_factory=set)
     direction_keywords: set[str] = field(default_factory=set)
     cn_english_tokens: set[str] = field(default_factory=set)
+    # D2 evidence inputs. ``original_text`` is the untouched requirement text
+    # (never the enriched ``match_content``); ``reference_clues`` carries only
+    # the D1 structured reference-inheritance clues.
+    original_text: str = ""
+    reference_clues: tuple[str, ...] = ()
+    # Original-case labeler device spellings for case-sensitive identifier
+    # anchors (e.g. camelCase). ``devices`` keeps its existing lower-case
+    # semantics for scoring.
+    raw_devices: tuple[str, ...] = ()
 
 
 def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
@@ -201,6 +217,7 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
     content_text = analysis or ""
     signal_keywords = set(lbl.signal_keywords_set)
     raw_clues = getattr(hlr, "reference_match_clues", None) or ()
+    reference_clues = tuple(clue for clue in raw_clues if isinstance(clue, str))
     for clue in raw_clues:
         if isinstance(clue, str):
             normalized = clue.strip().lower()
@@ -253,6 +270,9 @@ def build_hlr_profile(hlr: HLRRequirement, lbl: HLRLabel) -> HLRMatchProfile:
         attr_categories=lbl.attr_categories_set,
         direction_keywords=lbl.direction_keywords_set,
         cn_english_tokens=cn_english_tokens,
+        original_text=display_text(hlr),
+        reference_clues=reference_clues,
+        raw_devices=tuple(dict.fromkeys(d for d in lbl.devices if d)),
     )
 
 
@@ -1108,6 +1128,85 @@ def _index_blocks(blocks: list[ICDBlock]) -> dict[str, ICDBlock]:
     return {b.block_key: b for b in blocks}
 
 
+def _is_high_confidence_match(
+    hlr_prof: HLRMatchProfile,
+    top_block: ICDBlock,
+    top_total: int,
+    top_dims: dict[str, int],
+    identity_rules: IdentityRules,
+    enhancements: MatcherEnhancementConfig,
+) -> bool:
+    """Decide whether the top-ranked block qualifies as ``已匹配``.
+
+    Preserves the existing rule unchanged: high total, positive
+    ``signal_name`` and at least ``_MIN_ACTIVE_DIMS`` active numeric
+    dimensions. Only when D2's exemption flag is enabled may a single active
+    dimension qualify, and then only if the top block's full normalized
+    identity exactly matches the HLR's original text, structured reference
+    clues or signal keywords.
+    """
+    top_signal_name = top_dims.get("signal_name", 0)
+    if not (top_total >= _HIGH_SCORE_THRESHOLD and top_signal_name > 0):
+        return False
+    active_dims = sum(
+        1
+        for v in top_dims.values()
+        # Diagnostic tags such as ``direction_conflict`` may be strings;
+        # booleans are not scoring contributions either.
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+    )
+    if active_dims >= _MIN_ACTIVE_DIMS:
+        return True
+    if not enhancements.enable_single_dim_exact_identity_exemption:
+        return False
+    if active_dims < 1:
+        return False
+    evidence_texts = (
+        hlr_prof.original_text,
+        *hlr_prof.reference_clues,
+        *hlr_prof.signal_keywords,
+    )
+    return has_exact_identity(
+        top_block,
+        evidence_texts,
+        hlr_prof.labels,
+        identity_rules,
+    )
+
+
+def _select_empty_bus_scope_candidates(
+    hlr_prof: HLRMatchProfile,
+    scope_index: MessageScopeIndex,
+    identity_rules: IdentityRules,
+    enhancements: MatcherEnhancementConfig,
+) -> list[ICDBlock] | None:
+    """Select the unique anchored message-scope group for empty-bus A429隐式."""
+    if hlr_prof.signal_category != "A429隐式":
+        return None
+    if hlr_prof.bus_types:
+        return None
+    if not enhancements.enable_message_scope_fallback:
+        return None
+    device_anchors = (
+        hlr_prof.raw_devices
+        if hlr_prof.raw_devices
+        else tuple(sorted(hlr_prof.devices))
+    )
+    selection = scope_index.resolve(
+        evidence_texts=(
+            hlr_prof.original_text,
+            *hlr_prof.reference_clues,
+            *hlr_prof.signal_keywords,
+        ),
+        devices=device_anchors,
+        rules=identity_rules,
+        min_member_matches=enhancements.message_scope_min_member_matches,
+    )
+    if selection is None:
+        return None
+    return list(selection.blocks)
+
+
 # ── Main entry point ────────────────────────────────────────────────
 
 
@@ -1125,10 +1224,12 @@ def match_reverse(
     4. Output match results with dimension-level evidence
 
     ``profile`` (Issue #74) is the active controller profile. Its
-    ``profile.matcher`` carries four opt-in scoring flags (RPDU enables
-    them all; AMS/FGMC/HSCU keep all False by default → byte-identical to
-    pre-#74 behaviour). ``profile=None`` falls back to ``MatcherEnhancementConfig()``
-    with all flags off.
+    ``profile.matcher`` carries the legacy opt-in scoring flags (RPDU
+    enables them; profiles omitting them keep legacy scoring) plus the D2
+    evidence-priority flags, which default to enabled and can be disabled
+    per profile. ``profile=None`` falls back to
+    ``MatcherEnhancementConfig()``: legacy opt-in scoring flags stay off
+    while D2 evidence-priority flags stay on.
     """
     enhancements = profile.matcher if profile is not None else MatcherEnhancementConfig()
 
@@ -1136,6 +1237,9 @@ def match_reverse(
     eoicd_profiles = build_profiles(eoicd_kept)
     blocks = build_blocks(eoicd_profiles)
     block_index = _index_blocks(blocks)
+    identity_rules = IdentityRules.from_matcher(enhancements)
+    label_identity_index = LabelIdentityIndex.from_blocks(blocks, identity_rules)
+    scope_index = MessageScopeIndex.from_blocks(blocks, identity_rules)
 
     results: list[HLRCoverageResult] = []
     matched_block_keys: set[str] = set()
@@ -1205,6 +1309,25 @@ def match_reverse(
         scored: list[tuple[int, dict[str, int], ICDBlock]] = []
         match_type = ""
 
+        # ── Label evidence priority (D2 Rule 1) ──
+        # A standalone Label in the ORIGINAL text always locks the route.
+        # Otherwise structured D1 clues carrying the current Label prefix may
+        # correct the route, but only when their full identity belongs to
+        # exactly one other canonical Label with a unique actual token.
+        if (
+            cat == "A429显式"
+            and hlr_prof.labels
+            and enhancements.enable_label_conflict_reroute
+        ):
+            explicit = extract_explicit_labels(hlr_prof.original_text)
+            decision = label_identity_index.resolve(
+                current_labels=hlr_prof.labels,
+                explicit_labels=explicit,
+                clues=hlr_prof.reference_clues,
+            )
+            if decision.rerouted:
+                hlr_prof.labels = list(decision.labels)
+
         # ── Route to matching path ──
         path = ""
         if cat == "A429显式" and hlr_prof.labels:
@@ -1214,7 +1337,13 @@ def match_reverse(
             scored = _match_path_semantic(hlr_prof, block_index, enhancements=enhancements)
             path = "语义匹配"
         elif cat == "A429隐式":
-            scored = _match_path_semantic(hlr_prof, block_index, enhancements=enhancements)
+            scoped = _select_empty_bus_scope_candidates(
+                hlr_prof, scope_index, identity_rules, enhancements
+            )
+            if scoped is not None:
+                scored = _score_and_rank_blocks(hlr_prof, scoped, enhancements=enhancements)
+            else:
+                scored = _match_path_semantic(hlr_prof, block_index, enhancements=enhancements)
             path = "语义匹配"
         else:
             path = ""
@@ -1226,17 +1355,17 @@ def match_reverse(
         #   Path ②③ (模拟量/离散量): No Label constraint → 无匹配 (garbage)
         #   Path ④ (A429隐式): Bus filter constrains → downgrade to 待确定
         if scored:
-            top_total, top_dims, _ = scored[0]
+            top_total, top_dims, top_block = scored[0]
             top_signal_name = top_dims.get("signal_name", 0)
-            active_dims = sum(
-                1 for v in top_dims.values()
-                # Issue #74: ``direction_conflict`` is a string tag (RPDU only).
-                # Skip non-numeric values so the count is strictly the 6 scoring
-                # dimensions with non-zero contribution.
-                if isinstance(v, (int, float)) and v > 0
-            )
 
-            if top_total >= _HIGH_SCORE_THRESHOLD and active_dims >= _MIN_ACTIVE_DIMS and top_signal_name > 0:
+            if _is_high_confidence_match(
+                hlr_prof,
+                top_block,
+                top_total,
+                top_dims,
+                identity_rules,
+                enhancements,
+            ):
                 match_type = "已匹配"
             elif cat in ("模拟量", "离散量") and top_signal_name == 0:
                 match_type = "无匹配"

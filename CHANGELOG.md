@@ -8,6 +8,10 @@
 
 - **反向引用支持章节总引用继承**：当句首“本章节 / 本节 / 本章”需求将 `<对象【方向】>` 显式绑定到具体外部表时，同物理范围内后续没有任何自有检测或锚点链接的兄弟需求自动获得一条非规范性侧车继承引用，父需求显式结果不变；不新增配置开关，复用既有 `reference_options`。继承分支独立做严格行列证据抽取，仅采信唯一可信行与可信列（子需求显式属性列；无属性词时仅身份、名称、标识定义字段），不合并多行，不把实测数值误当设备或通道限定，无法确认时保守降级为表指针；输出 `INHERITED_ROWS` / `INHERITED_PARTIAL` / `INHERITED_POINTER_ONLY` 三种状态。继承 ref 固定 `role` 为 `explanatory` / `referential`、`status=resolved`、`evidence_ids=[]`，`inherited_from` / `inherited_rows` 为独立侧车字段，不进入规范证据、覆盖或阻断判定；模型仅将 `explanatory` 且 `model_allowed` 的已核实行或部分断言作为辅助对照，报告与 XLSX 使用“辅助说明（章节继承）/参考性引用（章节继承）”独立标签并展示部分核实或仅指针的非阻断说明；新增继承统计（继承需求数、行核实数、部分核实数、仅指针数），不改变既有显式引用汇总。`RESOLVE_VERSION` 升至 `"2"`，旧 resolution 缓存自动失效并重算（可复用 parse 缓存），`schema_version` / `PARSE_VERSION` / `PROMPT_VERSION` 保持 `"1"` — `backend/app/v4/references/{section_inheritance,inherited_scope,resolver,models,__init__}.py`、`backend/app/v4/reference_integration/{resolution,units,report_view,report_sheet}.py`。
 
+### Fixed
+
+- **反向匹配错配与漏召回修复（D2）**：在反向匹配层新增三条默认启用、可由 profile `matcher` 配置单独关闭的通用规则，不调整既有评分权重、阈值或公式，也不新增 API 或审计字段。① Label 路由溯源纠偏：HLR 原文存在独立显式 Label 时始终锁定当前路由；仅当原文没有显式 Label、D1 结构化继承引用线索携带当前 Label 前缀的完整规范化身份且当前 Label 下无命中时，才在另一唯一 Label 存在唯一实际 Label 标记的情况下纠正路由。② 单活跃维度精确完整身份豁免：高置信判定保留原高总分、`signal_name>0` 与多活跃维度门槛；仅当候选只有一个活跃评分维度且与原文、结构化线索或信号关键词存在完整规范化身份精确匹配时，才按高置信（`已匹配`）处理。③ 空总线 `A429隐式` 消息作用域回落：当原文或结构化线索包含 EoICD 原始路径中的唯一消息作用域身份，并由设备边界锚点在排除根节点后的原始路径中唯一定位候选组时，仅对该组复用既有评分、硬门控与定向排序；无唯一组或证据不足时保持原语义匹配路径，且不按协议/字段名称筛选候选。新增 profile 可选配置 `enable_label_conflict_reroute`、`enable_single_dim_exact_identity_exemption`、`enable_message_scope_fallback`（默认均为 `true`）、`identity_min_tokens`（默认 `2`）、`identity_stop_tokens`（默认空）、`message_scope_min_member_matches`（默认 `1`） — `backend/app/v4/matching/{hlr_classifier,identity_evidence,message_scope,reverse_matcher}.py`、`backend/app/v4/profiles/base.py`、`backend/app/v4/matching/tests/`。
+
 ## [Unreleased] - 2026-12-21
 
 ### Added

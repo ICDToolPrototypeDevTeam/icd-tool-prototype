@@ -3931,3 +3931,194 @@ Excel 修复后文件内容仍可打开。
 
 1. 需要用户在 Excel 中重新打开新生成文件确认不再触发修复。
 2. 旧文件（修复前生成）仍会触发修复，需重新生成/重新下载。
+
+### BUG-20261222-001：继承来源 Label 被当作路由依据导致 A429显式 错配
+
+#### 状态
+
+verified
+
+#### 发现日期
+
+2026-12-22
+
+#### 关联 Issue / PR
+
+- 无独立 Issue；D2 讨论项，当前分支 `feat/issue-xxx-ref-inherited-by-chapter`
+
+#### 问题现象
+
+真实任务 `backend/output/v4/e4f11612-0d41-489d-8dbd-92d0c34d4c0d` 中，`main:3`（`JD_FS_0004_HL_2059`）的章节继承行英文名为 `L013_TCAS_Mode_Control_SDI_1`，EoICD 实际目标为 `L016/L016_TCAS_Mode_Control_SDI_1` / `L016_TCAS_Mode_Control_SDI_2`；反向匹配却将 `hlr_labels` 定为 `['L013']` 并匹配 4 个 `L013/*` 块（其中 `L013_TCAS_Display_Control_SDI_1/2` 各 40 分），真正 `L016` 目标在评分前被排除。
+
+#### 复现方式
+
+1. 加载任务保存的 HLR、labeler 标签、引用解析结果与原始 EoICD，以基线提交的 `match_reverse` 做确定性回放；
+2. 检查 `main:3|g:e3b0c44298fc|s:0`：`hlr_labels=['L013']`，`matched_profile_keys` 全为 `L013/*`；
+3. 或运行 D2 匹配测试套件中 Rule 1 合成用例（继承线索完整身份在原 Label 下无命中、在唯一另一 Label 下命中则纠偏；原文显式 Label、歧义、无命中或开关关闭则保持）。
+
+#### 影响范围
+
+`A429显式` 需求在原文无独立显式 Label、且 D1 结构化继承线索携带与 EoICD 不一致的 Label 前缀时可能错配；原文存在独立显式 Label 的场景保持原路由。
+
+#### 原因分析
+
+继承说明进入 `analysis_text` 后，labeler 与 `extract_labels` 将继承来源前缀 `L013` 当成路由 Label，`build_hlr_profile` 强制分类为 `A429显式`；`_match_path1_label` 仅按当前 `L013/` 前缀硬筛候选，未区分原文显式 Label 与继承线索，也没有跨 Label 的完整身份校验与纠偏入口。
+
+#### 修复方案
+
+1. `hlr_classifier.extract_explicit_labels` 沿用平台 `L<num>` 语法并校验 ASCII 标识符边界，只在 HLR 原始正文中提取独立显式 Label（不把 `L900_Field` 这类复合标识符当作显式 Label）。
+2. `identity_evidence.LabelIdentityIndex` 以共享归一化和语义 token 索引带 Label 块的完整身份及其实际 Label token；审阅修复补充从 `block.profiles[*].profile_key` 保留 `build_blocks` 去前缀前的完整叶身份，使带 Label/端口/总线前缀的引用名同样可纠偏。
+3. `reverse_matcher.match_reverse` 仅在 `A429显式`、当前有 Label 且 `enable_label_conflict_reroute` 启用时调用 `resolve`：原文有显式 Label 直接锁定；线索必须携带当前 Label 前缀、完整身份在当前规范 Label 无命中、仅在唯一其它规范 Label 命中且该 Label 实际 token 唯一，才更新路由；否则保持原行为。评分、阈值、公式与证据字段未改。
+
+#### 修改文件
+
+1. `backend/app/v4/matching/hlr_classifier.py`
+2. `backend/app/v4/matching/identity_evidence.py`（新增）
+3. `backend/app/v4/matching/reverse_matcher.py`
+4. `backend/app/v4/profiles/base.py`
+5. `backend/app/v4/matching/tests/`（新增 synthetic 测试）
+
+#### 验证方式
+
+1. `cd backend && PYTHONPATH=. PYTHONIOENCODING=utf-8 python -m unittest discover -s app/v4/matching/tests -t . -v > C:/tmp/d2_all_tests_final.txt 2>&1`；
+2. 确定性真实任务回放：`python C:/tmp/d2_regression_probe.py snapshot C:/tmp/d2_after.json` 后与 `C:/tmp/d2_baseline.json` diff；
+3. 关闭开关快照：`python C:/tmp/d2_regression_probe.py snapshot C:/tmp/d2_disabled.json --disable-d2` 后与基线 diff。
+
+#### 验证结果
+
+1. 全部 82 项匹配测试通过（`OK`，`EXIT=0`）；最终审阅发现的完整前缀身份缺口先以回归测试复现红灯（5 项失败），修复后目标 56 项与全量 82 项通过。
+2. `JD_FS_0004_HL_2059`：`hlr_labels` `L013 → L016`；匹配 key 变为 `L016/L016_TCAS_Mode_Control_SDI_1`、`L016/L016_TCAS_Mode_Control_SDI_2`、`L016/Altitude_Reporting`，不再含 `L013`；两个 SDI 块各 40 分（`signal_name=30 + data_type=10`），`match_type` 保持 `已匹配`。
+3. 三个新开关全部关闭后与基线逐 job diff 为 `TOTAL_CHANGED_HLRS=0`；审阅修复前后启用快照逐 job diff 为 `TOTAL_CHANGED_HLRS=0`。
+4. 仅验证匹配层确定性回放，未重跑真实 LLM 全链路。
+
+#### 遗留问题
+
+1. 用户已接受残余风险：原文无显式 Label 且引用完整名称本身确只映射到另一唯一 Label 时允许改路由。
+2. 改动未提交。
+
+### BUG-20261222-002：单活跃维度完整身份精确命中仍被判为待确定
+
+#### 状态
+
+verified
+
+#### 发现日期
+
+2026-12-22
+
+#### 关联 Issue / PR
+
+- 无独立 Issue；D2 讨论项，当前分支 `feat/issue-xxx-ref-inherited-by-chapter`
+
+#### 问题现象
+
+真实任务 `main:5`（`JD_FS_0004_HL_2064`）在 D1 继承线索进入后，top 已是 `L277/L277_ISS_Selection_Control`，总分 30，但 `match_type` 仍为 `待确定`，未达到 `已匹配`。
+
+#### 复现方式
+
+1. 使用任务保存的输入做确定性反向匹配回放；
+2. 检查 `JD_FS_0004_HL_2064`：`hlr_labels=['L277']`，top `L277/L277_ISS_Selection_Control` 总分 30，`dimensions={"signal_name":30, ...其余为0}`，`match_type=待确定`。
+
+#### 影响范围
+
+总分达到高置信门槛（25）、`signal_name>0` 且 top 块完整身份与需求证据精确一致，但只有一个活跃评分维度的 `A429显式` 需求被降级为 `待确定`。
+
+#### 原因分析
+
+原高置信判定统一要求 `active_dims >= _MIN_ACTIVE_DIMS(2)`；对完整身份精确命中的高置信单维候选未做条件豁免，导致目标虽已排首位仍无法按高置信处理。
+
+#### 修复方案
+
+1. `reverse_matcher._is_high_confidence_match` 保留原 `top_total >= 25`、`signal_name > 0`、`active_dims >= 2` 判定。
+2. 仅在 `enable_single_dim_exact_identity_exemption` 启用、`active_dims >= 1` 且 `identity_evidence.has_exact_identity` 判定 top 块完整规范化身份与 `(original_text, *reference_clues, *signal_keywords)` 精确匹配时，才允许单活跃维度按高置信处理。审阅修复补充 `block_identity_bodies` 读取 `block.profiles[*].profile_key`，确保带 Label/端口/总线前缀的原文完整身份可命中去前缀后的 block。
+3. 未修改 `_HIGH_SCORE_THRESHOLD`、`_MIN_ACTIVE_DIMS`、`_MIN_SCORE_THRESHOLD`、评分权重或公式；排序与候选集合不变。
+
+#### 修改文件
+
+1. `backend/app/v4/matching/identity_evidence.py`（新增）
+2. `backend/app/v4/matching/reverse_matcher.py`
+3. `backend/app/v4/profiles/base.py`
+4. `backend/app/v4/matching/tests/`（新增 synthetic 测试）
+
+#### 验证方式
+
+1. 同 BUG-20261222-001 的匹配测试套件；
+2. 同确定性真实任务基线/实施后/关闭开关 diff。
+
+#### 验证结果
+
+1. 全部 82 项匹配测试通过；Rule 2 合成用例覆盖开启/关闭、单维精确身份（含带前缀完整原文身份）、无精确身份、双活跃维度保持原判定、非数值维度不计入等场景；完整前缀身份缺口回归先红灯后转绿。
+2. `JD_FS_0004_HL_2064`：top 与 14 个匹配 key、排序、分值均未变，`match_type` 由 `待确定 → 已匹配`。
+3. 关闭开关后与基线 diff 为 0；审阅修复前后启用快照 diff 为 0。
+4. 仅验证匹配层确定性回放，未重跑真实 LLM 全链路。
+
+#### 遗留问题
+
+1. 改动未提交。
+
+### BUG-20261222-003：空总线 A429隐式 被强制总线门控阻断导致漏召回
+
+#### 状态
+
+verified
+
+#### 发现日期
+
+2026-12-22
+
+#### 关联 Issue / PR
+
+- 无独立 Issue；D2 讨论项，当前分支 `feat/issue-xxx-ref-inherited-by-chapter`
+
+#### 问题现象
+
+真实任务 `main:8/9/10`（`JD_FS_0004_HL_57` / `HL_1473` / `HL_1474`）与 `main:12/13`（`JD_FS_0004_HL_1728` / `HL_100`）的 `bus_types=[]`、`labels=[]`、分类 `A429隐式`，均判 `无匹配`；但原正文分别写有 `FCS_Output_ADA20`（确为 EoICD 中的 A664 MessageName）与 `AOT_Distributed_Message`，EoICD 中存在对应的 FCM_1/2/3 与 AOT_1/3 信号组。
+
+#### 复现方式
+
+1. 使用任务保存的输入做确定性反向匹配回放；
+2. 检查上述 5 条 HLR：修复前 `match_path=语义匹配`、`matched_profile_keys=[]`、`top_scores=[]`、`match_type=无匹配`；
+3. 只向 `bus_types` 注入 `{"a664"}` 做反事实可看到候选被放开但跨 FCM/AOT 实例混排，说明仅解除 bus gate 不足以确定唯一范围。
+
+#### 影响范围
+
+`A429隐式` 且 profile/需求未给出总线类型的反向匹配；既有非空 bus、`A429显式`、模拟量/离散量路径不受影响。
+
+#### 原因分析
+
+1. `_match_path_semantic` 对 `A429隐式` 强制 `bus_overlap`，空 bus 直接跳过全部候选。
+2. `signal_profiler.build_profiles` / `build_blocks` 只保留 Label/family 归并后的块，消息作用域路径未进入 `block_key` / `signal_family`；但原始 `SignalProfile.entries.signal_name` 仍包含 root.scope.leaf 完整路径，旧逻辑未利用。
+3. 无范围约束时直接评分会混入无关设备和其它消息实例。
+
+#### 修复方案
+
+1. 新增纯模块 `message_scope.py`：`extract_path_metadata` 只读原始 `entries.signal_name` / `layer_path_types` 重建 root / scope / leaf；`MessageScopeIndex.from_blocks` 按归一化作用域身份索引来源叶语义 token。
+2. `resolve` 要求证据中存在精确归一化作用域身份、至少一个有效设备锚点（多 token 或单 token 长度 ≥4）；按含锚点的非根路径末级作用域分组，以叶 token 包含关系计成员命中，按 `(成员命中数, 命中锚点数)` 取唯一最高组；无、歧义或平票返回 `None`。不写死任何协议、消息或字段名称。
+3. `reverse_matcher._select_empty_bus_scope_candidates` 仅在 `A429隐式`、空 bus、`enable_message_scope_fallback` 启用时调用；设备锚点优先取 `HLRMatchProfile.raw_devices` 保留的原始大小写拼写，避免 `devices_set` 小写化后无法按 CamelCase 切出设备锚点 token，原 `devices` 小写集合继续仅用于评分；命中唯一组则将该组全部块交给既有 `_score_and_rank_blocks`（沿用原阈值、门控、排序、定向软排序），否则走原 `_match_path_semantic`；`path` 与证据 schema 不变。未修改 `extract_direction`。
+4. `profiles/base.py` 新增 `enable_message_scope_fallback=True`、`message_scope_min_member_matches=1` 等配置。
+
+#### 修改文件
+
+1. `backend/app/v4/matching/message_scope.py`（新增）
+2. `backend/app/v4/matching/identity_evidence.py`（新增）
+3. `backend/app/v4/matching/reverse_matcher.py`
+4. `backend/app/v4/profiles/base.py`
+5. `backend/app/v4/matching/tests/`（新增 synthetic 测试）
+
+#### 验证方式
+
+1. 同 BUG-20261222-001 的匹配测试套件（含 selector 单测与 `match_reverse` 集成用例）；
+2. 同确定性真实任务基线/实施后/关闭开关 diff。
+
+#### 验证结果
+
+1. 82 项匹配测试通过；合成用例覆盖唯一接收组含非业务兄弟块、发送端 root 重复组不选中、无作用域身份/无有效设备锚点/无锚点命中组/平票返回 `None`、空/非空 bus、开关关闭行为，以及原始大小写 CamelCase 设备名经真实 `HLRLabel` 构建后仍能唯一定位候选组（先红灯后转绿）。
+2. `JD_FS_0004_HL_57` / `HL_1473` / `HL_1474` 由 `无匹配 → 已匹配`，分别命中 `HFS_I_RX_FCM_1/2/3_Voted_ADS_Data` 组内 10 个 key，无跨实例混入；4 个块 32 分（`signal_name=30 + device_bus=2`），6 个块 26 分（`signal_name=24 + device_bus=2`）；`Application_CRC_ADS_Data_*` / `Freshness_Counter_ADS_Data_*` 未被名称过滤，按既有评分进入结果。
+3. `JD_FS_0004_HL_1728` / `HL_100` 由 `无匹配 → 已匹配`，各命中对应 `HFS_I_Rx_AOT_1_MSG` / `HFS_I_Rx_AOT_3_MSG` 组内 8 个 key，两实例不串；`ICAO_ADDRESS` 32 分，7 个 `Aircraft_Tail_Number_Char_*` 各 26 分。
+4. 无消息作用域证据的 `main:0` 保持 `无匹配`；关闭开关后基线 diff 为 0；其它 5 个既有适配系统零差异；审阅修复前后启用快照 diff 为 0。
+5. 仅验证匹配层确定性回放，未重跑真实 LLM 全链路。
+
+#### 遗留问题
+
+1. 全局 `extract_direction` 在正文同时出现接收/发送时返回空的问题仍按用户要求另开 Issue，不在本次修改。
+2. 改动未提交。

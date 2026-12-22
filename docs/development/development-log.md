@@ -130,6 +130,87 @@
 2. 对 D2/D3 做基线复核并单独立项；修复后重跑真实任务，重点复验 `main:3` 命中 `L016`、`main:5` 命中 `L277_ISS_Selection_Control`、5 条漏匹配进入正常候选流程、REV-0003 状态与文案一致及 REV-0010 裁判证据来源。
 3. 对两个既有范围外发现分别确认是否另开 Issue 修复（持久化 `inheritance` 视图、保留合并 context 的继承报告）；确认测试文件是否纳入 Git 后，再按项目流程提交并创建 PR。
 
+### 2026-12-22 反向匹配错配与漏召回修复（D2）
+
+#### 任务目标
+
+修复章节总引用继承真实任务只读校验暴露的三类反向匹配问题：继承来源 Label 与 EoICD 不一致时 `A429显式` 路由错配、高分单活跃维度精确身份目标被判为待确定、`A429隐式` 空总线被强制总线门控阻断而漏召回。按已确认的三条规则实现，保持既有评分权重、阈值、公式、证据 schema、API 与审计字段不变，不写死系统、信号、消息或 Label 名称。
+
+#### 原因分析
+
+1. **Label 路由错配（`main:3` HL_2059）**：继承英文名 `L013_TCAS_Mode_Control_SDI_1` 进入 `analysis_text` 后，labeler 与 `extract_labels` 得到 `L013`，`build_hlr_profile` 据此强制走 `A429显式`；`_match_path1_label` 仅按当前 `L013/` 前缀粗筛，真正目标 `L016/L016_TCAS_Mode_Control_SDI_1/2` 在评分前被硬排除，而当前 Label 下 `L013_TCAS_Display_Control_SDI_1/2` 得 40 分造成错配。根因是继承来源前缀被当成路由依据，未区分原文显式 Label 与结构化继承线索，也未做跨 Label 完整身份校验。
+2. **单活跃维度精确身份被降级（`main:5` HL_2064）**：目标 `L277/L277_ISS_Selection_Control` 已在 D1 线索进入后升至候选首位且总分 30，但只有 `signal_name=30` 一个活跃维度，既有 `active_dims >= _MIN_ACTIVE_DIMS(2)` 逻辑仍将整条需求判为 `待确定`；根因是完整身份精确命中时仍一刀切要求两个活跃维度。
+3. **空总线隐式路径漏召回（`main:8/9/10/12/13`）**：保存的 `bus_types=[]`、`labels=[]`，分类为 `A429隐式`；`_match_path_semantic` 强制要求 `bus_overlap`，空总线跳过全部候选直接 `无匹配`。原正文中的 `FCS_Output_ADA20` / `AOT_Distributed_Message` 是 EoICD 中真实存在的 A664 MessageName，但 profile block 归并只保留 Label/family 后丢失了消息作用域路径，原 `SignalProfile.entries.signal_name` 中的完整路径未被利用；仅解除 bus gate 又会引入跨设备/跨消息噪声并需要唯一范围准入。
+
+#### 完成内容
+
+1. **共享身份证据模块**：新增纯模块 `identity_evidence.py`，提供通用标识符归一化、保留数字边界的标识符 token、复用既有 `_tokenize_name` 的语义 token、完整块身份提取、结构化线索完整身份提取及精确身份判定；`block_identity_bodies` 除 block 归并后的 family/key 外，同时从 `block.profiles[*].profile_key` 保留带 Label/端口/总线原始前缀的完整叶身份，避免 `build_blocks` 去前缀后丢失完整引用身份；仅支持 profile 可选 `identity_stop_tokens`，不放任何业务/协议默认停用词或名称特判。
+2. **规则 1 — Label 证据溯源纠偏**：`hlr_classifier.py` 新增 `extract_explicit_labels`，沿用既有 `L<num>` 解析并校验 ASCII 标识符边界，只在 HLR 原始正文中识别独立显式 Label；`identity_evidence.py` 新增 `LabelIdentityIndex`，将完整规范化块身份映射到实际 Label token。`reverse_matcher.py` 仅在 `A429显式`、当前有 Label 且开关启用时，依据 `display_text(hlr)` 原文与 D1 结构化 `reference_match_clues` 判定：原文有独立显式 Label 直接锁定；线索必须带当前 Label 前缀、完整身份在当前 Label 下无命中、在唯一另一规范 Label 下命中且该 Label 的实际 token 唯一，才纠正路由；歧义或无命中保持原行为。
+3. **规则 2 — 高置信条件式精确身份豁免**：`reverse_matcher.py` 抽出 `_is_high_confidence_match`，保留原 `top_total >= 25`、`signal_name > 0`、`active_dims >= 2` 判定；仅在开关启用、`active_dims >= 1` 且 top 块完整规范化身份与 `(original_text, *reference_clues, *signal_keywords)` 精确匹配时允许单活跃维度按高置信处理。未改 `_HIGH_SCORE_THRESHOLD`、`_MIN_ACTIVE_DIMS`、`_MIN_SCORE_THRESHOLD`、评分权重或公式。
+4. **规则 3 — 空总线隐式消息作用域回落**：新增纯模块 `message_scope.py`，只读取原始 `SignalProfile.entries.signal_name` / `layer_path_types` 重建 root / scope / leaf 路径，不修改 block_key/family。`MessageScopeIndex` 以归一化作用域身份索引来源叶语义 token；`resolve` 要求证据中存在精确归一化作用域身份、至少一个有效设备锚点（多 token，或单 token 长度不短于 4），将含锚点的非根路径按末级作用域分组，以叶 token 包含关系计算成员命中数，并按 `(成员命中数, 命中锚点数)` 取唯一最高组。`reverse_matcher.py` 新增 `_select_empty_bus_scope_candidates`，仅对 `A429隐式`、空 bus 且开关启用的需求调用；设备锚点优先使用 `HLRMatchProfile.raw_devices` 保留的原始大小写拼写，避免 `HLRLabel.devices_set` 小写化后无法切分 CamelCase 设备名，原有 `devices` 小写集合仍仅用于评分；选中组直接交由既有 `_score_and_rank_blocks`、硬门控、排序与定向软排序处理，否则走原 `_match_path_semantic`。不按 CRC、Freshness 等协议字段名过滤，不修改全局 `extract_direction`。
+5. **配置开关**：`profiles/base.py` 的 `MatcherEnhancementConfig` 新增 `enable_label_conflict_reroute`、`enable_single_dim_exact_identity_exemption`、`enable_message_scope_fallback`（默认 `True`）、`identity_min_tokens`（默认 `2`，正整数校验）、`identity_stop_tokens`（默认空，支持字符串或字符串列表，统一 trim/lower）、`message_scope_min_member_matches`（默认 `1`，正整数校验）；非法配置抛出 `ProfileLoadError`。
+6. **自动化测试**：新增受版本控制的 `backend/app/v4/matching/tests/`（3 个测试文件，共 82 项：`test_identity_evidence.py` 24 项、`test_message_scope.py` 26 项、`test_reverse_matching_d2.py` 32 项），全部使用合成系统/消息/设备/字段名，覆盖标记与停用词、编号边界、大小写/前缀、唯一路由、歧义回退、开关关闭、单维精确身份豁免、路径重建与锚点、组唯一性与平票、空/非空 bus、原语义路径等价性及集成 tiering。按 TDD 先观察 Rule 3 selector 缺失的预期红灯，再实现转绿。
+7. **清理**：删除未使用的私有辅助函数 `_is_specific`（无行为变化），复跑全部测试与检查均通过。
+8. **最终审阅修复**：独立审阅指出两个 Important 集成缺口并补齐 5 条回归测试（先确认红灯 5 failures，再修复转绿）：① `build_blocks` 会剥离原始叶身份中的 Label/端口/总线前缀，`block_identity_bodies` 增补读取 `profile_key`，保证完整前缀身份可参与规则 1 路由与规则 2 精确身份判定；② `devices_set` 小写化会破坏 CamelCase 设备锚点 token 切分，规则 3 改用保留原始大小写的 `raw_devices`，评分仍沿用原 `devices`。同时更新 `profiles/base.py` 与 `reverse_matcher.py` 中关于 D2 开关默认值的过期 docstring。1 条 Minor（显式 Label 边界字符与复合标识符分隔符不完全一致）按保守语义延后记录，见遗留问题。
+
+#### 修改文件
+
+1. `backend/app/v4/matching/hlr_classifier.py`
+2. `backend/app/v4/matching/reverse_matcher.py`
+3. `backend/app/v4/profiles/base.py`
+4. `CHANGELOG.md`
+5. `docs/development/development-log.md`
+6. `docs/development/debug-log.md`
+
+#### 新增文件
+
+1. `backend/app/v4/matching/identity_evidence.py`
+2. `backend/app/v4/matching/message_scope.py`
+3. `backend/app/v4/matching/tests/__init__.py`
+4. `backend/app/v4/matching/tests/test_identity_evidence.py`（24 项）
+5. `backend/app/v4/matching/tests/test_message_scope.py`（26 项）
+6. `backend/app/v4/matching/tests/test_reverse_matching_d2.py`（32 项）
+
+#### 验证方式
+
+1. 新增匹配测试：`cd backend && PYTHONPATH=. PYTHONIOENCODING=utf-8 python -m unittest discover -s app/v4/matching/tests -t . -v > C:/tmp/d2_all_tests_fix1.txt 2>&1; echo EXIT:$?`
+2. 既有正向自测入口：`cd backend && PYTHONPATH=. PYTHONIOENCODING=utf-8 python forward/tests/run_all.py > C:/tmp/d2_forward_tests_fix1.txt 2>&1; echo EXIT:$?`
+3. 编译检查：`cd backend && PYTHONIOENCODING=utf-8 python -m compileall -q app/v4/matching app/v4/profiles/base.py`
+4. 差异格式检查：`git diff --check`
+5. 真实任务保存输入的确定性匹配层回放（本地临时脚本，不进仓库、不调用 LLM）：`python C:/tmp/d2_regression_probe.py snapshot C:/tmp/d2_after_fix.json`，再 `diff C:/tmp/d2_baseline.json C:/tmp/d2_after_fix.json`；同时以 `--disable-d2` 将三个新 flag 全置关闭生成 `C:/tmp/d2_disabled_fix.json` 并与基线 diff；并将审阅修复前启用快照 `C:/tmp/d2_after_final.json` 与 `C:/tmp/d2_after_fix.json` 对比，确认修复未改变真实任务启用结果。
+
+#### 验证结果
+
+1. 匹配测试通过：`Ran 82 tests`，`OK`，`EXIT=0`（24 + 26 + 32 项；审阅修复回归先执行目标文件得到 5 项预期失败，修复后目标 56 项与全量 82 项均通过）。
+2. 正向自测通过：`EXIT=0`，结尾输出 `[OK] 所有自测通过（aggregate / ai_maps / arbitrator / io_reduction / memory_reduction / runner_review_route / thinking_toggle / summary / report / excel）`；日志中 `[Popen 启动失败] ... FileNotFoundError` 为 `run_single_judge` 异常路径自测的预期输出。
+3. `compileall` 退出码 0；`git diff --check` 无输出、退出码 0。
+4. **确定性真实任务回放结果**（基线 `C:/tmp/d2_baseline.json` vs 审阅修复后 `C:/tmp/d2_after_fix.json`；基于各任务已保存的 HLR/labeler 标签、引用解析结果及原始 EoICD 输入重跑反向匹配，不重跑 labeler/裁判、不调用 LLM）：
+   - **其它 5 个既有适配系统零差异**：FGMC（9 条）、AMS（32 条）、AMSint（7 条）、HSCU（10 条）、RPDU（11 条）逐 HLR `hlr_labels` / `match_type` / `matched_profile_keys` / `top_scores` / `match_path` / `summary` 变更数均为 `0`。FSECU 无真实完成 job，未做回归也不宣称已回归。
+   - **ISS 共 16 条，仅以下 7 条按预期变化，其余 9 条零差异**（`TOTAL_CHANGED_HLRS=7`）：
+     1. `JD_FS_0004_HL_2059`（`main:3`）：`hlr_labels` `L013 → L016`；匹配 key 由 4 个 `L013/*` 变为 `L016/L016_TCAS_Mode_Control_SDI_1`、`L016/L016_TCAS_Mode_Control_SDI_2`、`L016/Altitude_Reporting`，不再包含任何 `L013` 候选；两个 SDI 块总分 40（`signal_name=30 + data_type=10`），`Altitude_Reporting` 20，`match_type` 保持 `已匹配`。
+     2. `JD_FS_0004_HL_2064`（`main:5`）：`hlr_labels` 仍为 `L277`，14 个匹配 key、排序与 `top_scores` 均未变；top 为 `L277/L277_ISS_Selection_Control` 总分 30（仅 `signal_name=30` 一个活跃维度），`match_type` 由 `待确定 → 已匹配`。
+     3. `JD_FS_0004_HL_57` / `JD_FS_0004_HL_1473` / `JD_FS_0004_HL_1474`（`main:8/9/10`）：`A429隐式` 由 `无匹配 → 已匹配`，各命中对应 `HFS_I_RX_FCM_1/2/3_Voted_ADS_Data` 组内 10 个 key，无跨 FCM 组混入；其中 4 个块总分 32（`signal_name=30 + device_bus=2`），其余 6 个 26（`signal_name=24 + device_bus=2`）；`Application_CRC_ADS_Data_*` 与 `Freshness_Counter_ADS_Data_*` 未被名称过滤，按既有评分进入结果。
+     4. `JD_FS_0004_HL_1728`（`main:12`）：`A429隐式` 由 `无匹配 → 已匹配`，命中 `HFS_I_Rx_AOT_1_MSG` 组 8 个 key（`AOT_1_ICAO_ADDRESS` 32 分，`AOT_1_Aircraft_Tail_Number_Char_1..7` 各 26 分），未混入 AOT_3。
+     5. `JD_FS_0004_HL_100`（`main:13`）：同为 8 个 key，全部属于 `HFS_I_Rx_AOT_3_MSG`（`AOT_3_ICAO_ADDRESS` 32 分、`AOT_3_Aircraft_Tail_Number_Char_1..7` 各 26 分），未混入 AOT_1。
+     6. 无消息作用域证据的 `main:0`（`JD_FS_0004_HL_50`）保持 `无匹配`；ISS 实施后分布为 `无匹配=1`、`已匹配=15`。
+   - **关闭开关后基线全等**：三个新 flag 全置 `False` 的快照 `C:/tmp/d2_disabled_fix.json` 与 `C:/tmp/d2_baseline.json` 逐 job diff 全部 `changed_hlrs=0`（`TOTAL_CHANGED_HLRS=0`），确认新规则可关闭且关闭后无行为漂移。
+   - **审阅修复前后启用结果一致**：`C:/tmp/d2_after_final.json`（审阅修复前启用）vs `C:/tmp/d2_after_fix.json` 逐 job diff 全部 `changed_hlrs=0`（`TOTAL_CHANGED_HLRS=0`）。
+5. **验证边界**：本轮未调用真实 LLM，未重跑真实任务全链路（labeler/裁判/报告生成）；真实样本结果为匹配层确定性回放。D3 共识状态/文案矛盾、D4 持久化与聚合测试仍不在本轮范围且未修复。
+
+#### 遗留问题
+
+1. 尚未重跑真实任务全链路（含真实 labeler 与裁判）验收最终判定质量；匹配层已按预期修复，但 D3 的共识状态与文本矛盾仍会影响最终报告可采信度。
+2. 范围外后续事项保持未动：全局 `extract_direction` 在正文同时出现接收/发送时返回空；支持任意 Label 前缀语法的统一配置；D3 其它反向匹配缺口；D4 3 条预期红灯测试；新增审计/API 字段。
+3. 已确认的残余风险：原文没有独立显式 Label 且结构化线索中的完整引用名称确实只映射到另一唯一 Label 时允许纠偏；若该完整名称本身引用错误，仍可能改路由。用户已接受该风险，显式 Label 场景由原文锁定不受影响。
+4. 本轮改动均未暂存、未提交。
+5. 审阅次要项延后：`extract_explicit_labels` 的独立 Label 边界仅按 ASCII `[A-Za-z0-9_]` 判断，而 `_IDENTIFIER_RE` 将 `-./` 也视作复合标识符分隔符；`L900-Pump_Valve_Control`、`L900.Pump...`、`L900/Pump...` 目前会被视为存在显式 Label 从而保持原路由（偏保守：可能少纠偏，不会额外误纠偏），与计划边界定义一致，后续如需统一再单独调整。
+
+#### 下一步建议
+
+1. 用户审阅本轮 D2 diff 后，在当前分支作为独立 commit 手工提交（建议信息：`fix：修复反向匹配Label路由、单维精确身份与空总线范围回落(D2)`）。
+2. 需要最终业务验收时再重跑真实任务全链路，重点复核 HL_2059 命中 L016、HL_2064 已匹配、HL_57/1473/1474/1728/100 进入正常候选，以及 D3 报告的共识状态。
+3. D3、D4 及上述范围外事项按用户计划另行开 Issue 处理。
+
 ### 2026-12-21 正确性分析上传页系统类型自动识别
 
 #### 任务目标

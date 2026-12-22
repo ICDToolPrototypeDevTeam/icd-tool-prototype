@@ -166,6 +166,33 @@ def extract_labels(text: str) -> list[str]:
     return out
 
 
+def extract_explicit_labels(text: str) -> list[str]:
+    """Extract standalone L<num> tokens from original requirement text.
+
+    Reuses the existing platform label grammar (``_LABEL_RE``) and only adds
+    token-boundary checks; compound identifiers such as ``L900_Field`` are
+    not treated as standalone Label assertions.
+    """
+    source = text or ""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _ident_char(ch: str) -> bool:
+        return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
+
+    for m in _LABEL_RE.finditer(source):
+        start, end = m.span()
+        if start > 0 and _ident_char(source[start - 1]):
+            continue
+        if end < len(source) and _ident_char(source[end]):
+            continue
+        lab = f"L{m.group(1)}"
+        if lab not in seen:
+            seen.add(lab)
+            out.append(lab)
+    return out
+
+
 def _is_range_endpoint(text: str, start: int) -> bool:
     """True when the bit matched at ``start`` is a range's closing endpoint
     (``bit13至bit28``), not an independent single-bit assertion.
