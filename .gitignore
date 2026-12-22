@@ -49,6 +49,7 @@ backend/app/output/*
 
 backend/tests/
 backend/reference_tests/
+backend/profile_detection_tests/
 
 # Superpowers / local process memory
 
