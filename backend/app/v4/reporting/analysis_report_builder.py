@@ -152,6 +152,7 @@ def _coerce_attributes(raw_attributes: object) -> list[InconsistentAttribute]:
                 attribute=str(raw.get("attribute") or ""),
                 detail=str(raw.get("detail") or ""),
                 providers=_string_list(raw.get("providers")),
+                origin=str(raw.get("origin") or ""),
             )
         )
     return result

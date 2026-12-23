@@ -597,6 +597,7 @@ def attributes_from_raw(raw_attributes: Iterable[dict]) -> list[InconsistentAttr
                     for provider in (raw.get("providers") or [])
                     if provider is not None
                 ],
+                origin=str(raw.get("origin") or ""),
             )
         )
     return result
@@ -797,7 +798,11 @@ def write_detail_sheet(
         write_cell(ws, excel_row, 5, report_row.icd_display, fill=fill)
         if include_consensus:
             attr_text = " | ".join(
-                attr.attribute
+                (
+                    f"{attr.attribute}（来源：引用技术内容：{attr.origin}）"
+                    if attr.origin
+                    else attr.attribute
+                )
                 for attr in report_row.inconsistent_attributes
                 if attr.attribute
             ) or "—"

@@ -209,6 +209,15 @@ def generate_consensus_reverse_report(
             )
             if note:
                 analysis = append_report_note(analysis, note)
+        match_evidence = {
+            "agreement_level": c.agreement_level,
+            "star_rating": c.star_rating,
+            "model_results": c.model_results,
+        }
+        if c.reference_conflicts:
+            match_evidence["reference_conflicts"] = [
+                conflict.model_dump() for conflict in c.reference_conflicts
+            ]
         converted.append(ReverseJudgmentResult(
             case_id=c.case_id,
             coverage_status=c.final_coverage_status,
@@ -216,11 +225,7 @@ def generate_consensus_reverse_report(
             analysis=analysis,
             confidence=c.confidence,
             # Preserve consensus metadata in match_evidence
-            match_evidence={
-                "agreement_level": c.agreement_level,
-                "star_rating": c.star_rating,
-                "model_results": c.model_results,
-            },
+            match_evidence=match_evidence,
         ))
 
     # ── No-match HLRs from match output ──

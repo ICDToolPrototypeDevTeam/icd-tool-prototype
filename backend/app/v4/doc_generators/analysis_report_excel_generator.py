@@ -974,6 +974,10 @@ def _inconsistency_points_cell(entry: AnalysisReportEntry) -> CellRichText | str
             builder.newline()
             builder.add("依据：", color=_GRAY)
             builder.add_highlighted(attr.detail, detail_patterns)
+        if attr.origin:
+            builder.newline()
+            builder.add("来源：", color=_GRAY)
+            builder.add(f"引用技术内容（{attr.origin}）", color=_GRAY)
     return builder.value()
 
 
@@ -1068,6 +1072,21 @@ def _add_note(ws, row: int, text: str) -> int:
         max(18.0, _estimated_lines(text, sum(_COLUMN_WIDTHS)) * 14.0 + 4),
     )
     return row + 1
+
+
+def _analysis_scope_note(has_reference: bool) -> str:
+    """Comparison-scope note shown at the bottom of the inconsistency sheet."""
+    if has_reference:
+        return (
+            "注：红色加粗文字为需求与 EoICD 的不一致点；"
+            "本表比对 SWHLR 正文及引用文件技术内容中已核实的技术声明，"
+            "未核实或未提及的属性不作为已证实不一致依据。"
+        )
+    return (
+        "注：红色加粗文字为需求与 EoICD 的不一致点；"
+        "本表仅比对需求明确写出的技术声明，"
+        "未提及的属性不作为不一致依据。"
+    )
 
 
 def generate_analysis_report(
@@ -1215,8 +1234,7 @@ def generate_analysis_report(
     note_row = _add_note(
         ws,
         note_row,
-        "注：红色加粗文字为需求与 EoICD 的不一致点；本表仅比对需求明确写出的技术声明，"
-        "未提及的属性不作为不一致依据。",
+        _analysis_scope_note(bool(reference_notes)),
     )
     note_row = _add_note(
         ws,

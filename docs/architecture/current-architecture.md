@@ -123,7 +123,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `v4/hlr_schema_store.py` | 自定义 HLR 表格样式的持久化与引用解析：`OUTPUT_DIR/hlr_schemas.json` 原子读写、CRUD、名称唯一校验、`template_id` / `schema_id` / 内联配置三种引用的解析与快照序列化 |
 | `v4/matching/` | HLR 标注、条目过滤、信号画像、Block 聚合、HLR 分类、反向匹配、追溯预筛选；`glossary_index.py` 为每条 case 选取命中的文档术语（只供裁判/复查 prompt，不参与匹配评分）；`internal_channel.py` 为 AMS 内部通道需求前置判断（命中按无匹配 + 内部接口标注，不进入 Block 评分与裁判）；`internal_bus.py` 为全控制器共享的内部串行总线前置判断（RS422/RS232/RS485/SCI/UART/串口等，命中同样按无匹配 + 内部接口标注，可用 `matcher.enable_internal_bus_detection=false` 关闭） |
 | `v4/references/` | 引用解析增强 A 侧：引用选项与服务入口、附件/主文件提取、引用检测、证据构建、定位索引与溯源、章节继承与解析；`section_inheritance.py` 识别章节总引用绑定，`inherited_scope.py` 保留旧严格继承抽取（匹配基线），`table_kernel.py` / `inherited_demands.py` / `inherited_evidence.py` 提供单表多行、通用技术列、合并单元格/占位/重复物理行治理、显式未命中缺口与诊断的扩展继承证据；`RESOLVE_VERSION="3"` |
-| `v4/reference_integration/` | 引用解析增强 B 侧：解析结果白名单投影与缓存、运行时单元与匹配/裁判投影隔离、引用提示段与 `inherited_judge.py` 独立只读继承裁判通道（`context["judge"]["inherited"]`）、非规范辅助报告展示、聚合与统计、附件及存储适配；继承仍为非规范侧车，不写回父级证据或规范覆盖/阻断，不改匹配输入与结果 |
+| `v4/reference_integration/` | 引用解析增强 B 侧：解析结果白名单投影与缓存、运行时单元与匹配/裁判投影隔离、引用提示段、显式/继承双通道裁判段（`reference_judge.py` 投射显式引用到 `context["judge"]["explicit"]`，`inherited_judge.py` 保留 `context["judge"]["inherited"]`）、引用侧技术断言渲染、共识引用冲突解析与确定性门控（`reference_verdict.py`）、非规范辅助展示与受限报告脱敏、聚合与统计、附件及存储适配；`units.py` 对模型可见但报告禁显的继承引用若实际生成裁判条目仅追加安全 `REPORT_DISALLOWED` 报告缺口；引用技术内容作为需求侧断言不写回父级证据或规范覆盖/阻断，`inconsistent_attributes` 可携带可选 `origin` 来源，不改匹配输入与结果 |
 | `v4/comparison/` | 多模型裁判、Review Agent 共识、一星复查、报告生成 |
 | `v4/degradation/` | Provider 健康跟踪（NETWORK / TIMEOUT / 软错误分类计数、半开恢复、指数退避）、Case 预算（`budget.py` 的 per-case wait / hard deadline）、熔断、星级降级；`concurrency.py` 仅保留降级专用的进程级 executor / 信号量与 `_submit_with_gate` 背压闸门 |
 | `v4/doc_generators/` | xlsx 报告生成（反向：条目化 / 单模型 / 多模型 / 不一致分析） |
@@ -294,15 +294,20 @@ Step 3.6 文档术语索引（不新增 LLM 调用）
 Step 4 多智能体裁判（含降级保护）
    DeepSeek / MiniMax / Qwen 并行判定 → multi_judge_results.json
    初判 prompt 追加 case 命中的「文档术语与缩略语」段（非 EoICD 依据）
-   启用引用解析增强时追加引用表证据段；章节继承扩展证据经独立只读通道
-   context["judge"]["inherited"] 提供逐行技术字段、未命中缺口与诊断（不进入匹配输入）
+   启用引用解析增强时追加引用表证据段；父级显式 explanatory 引用与章节继承引用的
+   已核实技术内容经仅裁判可见的 judge.explicit / judge.inherited 通道投射为需求侧
+   技术断言，提供逐行技术字段、未命中缺口与诊断（不进入匹配输入，不写回父级证据/覆盖）
    涉及 SSM 的 case 追加 A429 SSM 先验知识（prompts/a429_ssm.md）
-   模块: v4/comparison/{multi_judge,semantic_judge}.py + v4/reference_integration/{prompt_section,inherited_judge}.py + v4/degradation/*
+   模块: v4/comparison/{multi_judge,semantic_judge}.py + v4/reference_integration/{prompt_section,reference_judge,inherited_judge}.py + v4/degradation/*
     ↓
 Step 5 Review Agent 共识
    综合复核 + 星级评分 → consensus_results.json（含一星复查 + 部分共识重跑）
    低星复查 prompt 复用同一段 case 命中术语与 SSM 先验知识
-   模块: v4/comparison/{review_agent,re_review}.py + v4/degradation/context.py
+   引用冲突确定性门控（缓存命中/未命中一致）：仅当上下文含合格引用技术断言、存在有效
+   reference_conflicts 且冲突所列 provider 中有真实存活者（规范状态 covered/inconsistent/
+   needs_review 及既有别名）时，强制 final_coverage_status="inconsistent" 并并入带 origin
+   来源的 inconsistent_attributes；被拒原始冲突清空不透传，无引用融合策略不变
+   模块: v4/comparison/{review_agent,re_review}.py + v4/reference_integration/reference_verdict.py + v4/degradation/context.py
     ↓
 Step 6 报告生成
    6 份 xlsx：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 1 份不一致问题清单
@@ -311,8 +316,10 @@ Step 6 报告生成
    待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红
    不一致问题清单只收 inconsistent 条目，固定六列（需求编号 / 原文 / ICD信息 / 差异类型 / 不一致点 / 分析），
    不一致点红色加粗；每条一次 DeepSeek 润色（并发 3，失败回退规则文字）
+   引用技术内容矛盾展示来源；确定性 Excel 仅在属性携带非空 origin 时显示引用技术内容
+   来源，旧无来源渲染不变；引用核对保留来源、已核实内容、缺口与权限脱敏
    模块: v4/doc_generators/* + v4/comparison/report_generator.py
-         + v4/reporting/analysis_report_builder.py
+         + v4/reporting/analysis_report_builder.py + v4/reference_integration/{aggregate,report_view}.py
     ↓
 更新任务状态和输出文件路径
 ```
@@ -416,7 +423,7 @@ backend/app/forward/        适配层（编排与翻译，零业务算法）：
 9. 前端 API 调用应集中放在 `frontend/src/api/`；
 10. 前端组件不应直接处理后端复杂业务逻辑；
 11. 正向完整性分析逻辑必须留在 `backend/forward/` 原样代码树内（唯一事实源）；工程侧只允许 `app/forward/` 适配层做编排与翻译，**适配层不得 import 任何 `app.v4.*` 业务模块**（唯一例外：零业务算法的纯 I/O 工具 `v4/parsers/zip_entry_normalize`，按 BUG-20261010-001 复用，不得扩大）；正向不 import 反向、反向不 import 正向，正反向分离、除前端共用外无交叉共用（Issue #119）；
-12. 引用解析增强 A 侧解析与证据逻辑放在 `v4/references/`，B 侧投影、上下文、裁判段、报告展示与聚合放在 `v4/reference_integration/`；继承保持非规范侧车，新增扩展证据仅进入独立只读裁判通道与既有辅助展示，不得改变 `match_content`、`reference_match_clues`、`model.auxiliary` 或现有匹配输入与结果。
+12. 引用解析增强 A 侧解析与证据逻辑放在 `v4/references/`，B 侧投影、上下文、裁判段、共识引用冲突门控、报告展示与聚合放在 `v4/reference_integration/`；继承保持非规范侧车，不写回父级证据或规范覆盖/阻断；显式与继承引用的已核实技术内容经仅裁判可见通道作为需求侧技术断言参与一致性核查，已证实引用矛盾由共识确定性门控强制 `inconsistent` 并并入带可选 `origin` 来源的不一致属性与报告（受限报告按既有策略脱敏），不得改变 `match_content`、`reference_match_clues`、`model.auxiliary` 或现有匹配输入与结果。
 
 不得将文件解析、匹配、裁判、共识和报告输出混写在单个大文件中。
 
@@ -544,7 +551,7 @@ backend/app/
     │       └── config.yaml
     ├── matching/           # 反向匹配、信号画像、HLR 分类、entry filter、case 术语索引
     ├── references/         # 引用解析增强 A 侧：提取/检测/证据/章节继承与单表多行、技术列扩展证据
-    ├── reference_integration/ # 引用解析增强 B 侧：白名单投影、上下文单元、独立只读继承裁判段、报告展示与聚合
+    ├── reference_integration/ # 引用解析增强 B 侧：白名单投影、上下文单元、显式/继承裁判段、引用冲突门控、报告展示与聚合
     ├── comparison/         # multi_judge + review_agent + 报告生成
     ├── doc_generators/     # xlsx 报告生成（反向）
     ├── prompts/            # reverse_judge / consensus / re_review .md

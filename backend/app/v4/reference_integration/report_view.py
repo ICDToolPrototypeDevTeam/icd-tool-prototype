@@ -42,10 +42,10 @@ _GAP_TEXT = {
 
 _ROLE_TEXT = {
     "normative": "已确认规范性约束",
-    "auxiliary": "辅助说明",
+    "auxiliary": "引用文件技术内容",
     "referential": "参考性引用",
     "coverage": "来源核对",
-    "explanatory": "辅助说明",
+    "explanatory": "引用文件技术内容",
 }
 
 _ROLE_ORDER = ("normative", "coverage", "explanatory", "referential")
@@ -101,7 +101,7 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
 
 def _role(value: Any, default: str = "normative") -> str:
     role = _clean(value).lower()
-    if role in {"normative", "explanatory", "referential", "coverage"}:
+    if role in {"normative", "auxiliary", "explanatory", "referential", "coverage"}:
         return role
     return default
 
@@ -570,10 +570,17 @@ def _format_constraint_value(entry: dict) -> str:
 
 
 _INHERITED_ROLE_LABELS = {
-    "explanatory": "辅助说明（章节继承）",
+    "explanatory": "说明性引用（章节继承）",
     "referential": "参考性引用（章节继承）",
 }
-_INHERITED_LABELS = frozenset(_INHERITED_ROLE_LABELS.values())
+# Labels written by older releases; accepted for rendering already-saved notes.
+_INHERITED_LEGACY_LABELS = frozenset({
+    "辅助说明（章节继承）",
+    "参考性引用（章节继承）",
+})
+_INHERITED_LABELS = (
+    frozenset(_INHERITED_ROLE_LABELS.values()) | _INHERITED_LEGACY_LABELS
+)
 _INHERITED_STATUS = {
     "INHERITED_ROWS": "行级核实",
     "INHERITED_PARTIAL": "部分核实",
@@ -584,9 +591,9 @@ _INHERITED_STATUS_TO_REASON = {
     label: reason for reason, label in _INHERITED_STATUS.items()
 }
 _INHERITED_NOTICE = {
-    "INHERITED_ROWS": "已核实断言，非阻断",
-    "INHERITED_PARTIAL": "未完全核实：仅展示已核实的继承属性（非阻断）",
-    "INHERITED_POINTER_ONLY": "仅表指针：未核实到可信行值（非阻断）",
+    "INHERITED_ROWS": "已核实断言",
+    "INHERITED_PARTIAL": "未完全核实：仅展示已核实的继承属性",
+    "INHERITED_POINTER_ONLY": "仅表指针：未核实到可信行值",
 }
 _INHERITED_TEXT_LIMITS = {
     "source_req_key": 128,
@@ -1103,12 +1110,15 @@ def _inherited_display_lines(item: Any) -> list[str]:
     elif status_label not in _INHERITED_STATUS_LABELS:
         status_label = ""
     notice = _safe_inherited_display(item.get("notice"))
-    if not notice and reason in _INHERITED_NOTICE:
-        notice = _INHERITED_NOTICE[reason]
-    elif not notice and status_label:
-        inferred = _INHERITED_STATUS_TO_REASON.get(status_label)
-        if inferred:
-            notice = _INHERITED_NOTICE[inferred]
+    inferred_reason = (
+        reason
+        if reason in _INHERITED_NOTICE
+        else _INHERITED_STATUS_TO_REASON.get(status_label, "")
+    )
+    if inferred_reason in _INHERITED_NOTICE:
+        # Always project the current structural status wording, including when
+        # reading already-saved notes that still carry older notice text.
+        notice = _INHERITED_NOTICE[inferred_reason]
 
     source_req_key = _safe_inherited_display(item.get("source_req_key"))
     source_hlr_id = _safe_inherited_display(item.get("source_hlr_id"))
@@ -1183,20 +1193,17 @@ def _inherited_pointer_notice(raw_inherited: Any) -> str:
             continue
         reason = _safe_inherited_display(item.get("reason_code")).strip()
         status_label = _safe_inherited_display(item.get("status_label"))
-        notice = _safe_inherited_display(item.get("notice"))
         if reason in _INHERITED_STATUS:
             status_label = _INHERITED_STATUS[reason]
         pointer = reason == "INHERITED_POINTER_ONLY" or status_label == "仅表指针"
         if not pointer:
             continue
-        if not notice:
-            inferred = (
-                reason
-                if reason in _INHERITED_STATUS
-                else _INHERITED_STATUS_TO_REASON.get(status_label, "")
-            )
-            if inferred == "INHERITED_POINTER_ONLY":
-                notice = _INHERITED_NOTICE[inferred]
+        inferred = (
+            reason
+            if reason in _INHERITED_STATUS
+            else _INHERITED_STATUS_TO_REASON.get(status_label, "")
+        )
+        notice = _INHERITED_NOTICE.get(inferred, "")
         if notice and notice not in notices:
             notices.append(notice)
     return "\n".join(notices)

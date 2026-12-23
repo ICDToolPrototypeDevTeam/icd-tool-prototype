@@ -21,6 +21,9 @@ from app.v4.reference_integration.inherited_clues import (
 )
 from app.v4.reference_integration.inherited_judge import build_judge_entries
 from app.v4.reference_integration.keys import req_internal_key
+from app.v4.reference_integration.reference_judge import (
+    build_explicit_judge_entries,
+)
 from app.v4.reference_integration.options import normalize_reference_options
 from app.v4.reference_integration.resolution import (
     ReferenceAdapterError,
@@ -669,13 +672,19 @@ def _build_unit_context(
     model_gaps: list[dict] = []
     report_gaps: list[dict] = []
     inherited_match_clues: list[str] = []
+    explicit_judge_groups: dict[tuple[str, str], dict] = {}
     critical = result.get("critical_unresolved") is True
 
     def add_source(source: dict) -> None:
         if source and source not in report_sources:
             report_sources.append(source)
 
-    def process_evidence(evidence: dict, role: str, include_in_model: bool) -> None:
+    def process_evidence(
+        evidence: dict,
+        role: str,
+        include_in_model: bool,
+        judge_ref_status: str | None = None,
+    ) -> None:
         assertions = _assertions_for_evidence(evidence)
         subject = (
             _model_evidence_subject(evidence, assertions)
@@ -704,6 +713,27 @@ def _build_unit_context(
             elif role == "explanatory":
                 if model_allowed:
                     _add_model_constraint(model_auxiliary, assertion, subject)
+                    if (
+                        include_in_model
+                        and judge_ref_status in {"resolved", "partial"}
+                    ):
+                        group_key = (subject, judge_ref_status)
+                        entry = explicit_judge_groups.get(group_key)
+                        if entry is None:
+                            entry = {
+                                "role": "explanatory",
+                                "ref_status": judge_ref_status,
+                                "subject": subject,
+                                "assertions": [],
+                            }
+                            explicit_judge_groups[group_key] = entry
+                        entry["assertions"].append(
+                            {
+                                "attribute": assertion.get("attribute") or "",
+                                "value": assertion.get("raw_value") or "",
+                                "unit": assertion.get("unit") or "",
+                            }
+                        )
                 else:
                     _add_gap(model_gaps, "MODEL_DISALLOWED", "explanatory")
                 if report_allowed:
@@ -810,7 +840,12 @@ def _build_unit_context(
                     critical = True
             elif role == "explanatory":
                 for evidence in relevant_evidence:
-                    process_evidence(evidence, role, include_in_model=True)
+                    process_evidence(
+                        evidence,
+                        role,
+                        include_in_model=True,
+                        judge_ref_status=status,
+                    )
             else:
                 for evidence in relevant_evidence:
                     process_evidence(evidence, role, include_in_model=False)
@@ -859,7 +894,10 @@ def _build_unit_context(
         _add_report_gap(report_gaps, "UNRESOLVED", "normative")
 
     # Inherited sidecar refs are a separate, non-blocking information channel:
-    # they never enter process_evidence(), coverage, critical flags or gaps.
+    # they never enter process_evidence(), coverage, critical flags or model
+    # gaps.  A model-visible ref whose target forbids report display emits only
+    # the safe REPORT_DISALLOWED report gap when it actually builds a judge
+    # entry, so downstream report redaction applies without exposing content.
     # Only explanatory verified rows/partial rows may add model auxiliary
     # constraints from the legacy baseline rows, only report-permitted targets
     # produce report items, and only model-permitted refs with legal metadata
@@ -947,6 +985,8 @@ def _build_unit_context(
                         inherited_subject,
                     )
         if not report_allowed:
+            if model_allowed and build_judge_entries([ref], perm_map):
+                _add_report_gap(report_gaps, "REPORT_DISALLOWED", role)
             continue
         safe_rows: list[dict] = []
         if reason_code != "INHERITED_POINTER_ONLY":
@@ -989,6 +1029,11 @@ def _build_unit_context(
     # written only when at least one authorised inherited entry has evidence.
     judge_entries = (
         build_judge_entries(judge_refs, perm_map) if judge_refs else []
+    )
+    judge_explicit_entries = (
+        build_explicit_judge_entries(list(explicit_judge_groups.values()))
+        if explicit_judge_groups
+        else []
     )
 
     # match_text is a matching clue only: include only when every referenced
@@ -1037,8 +1082,13 @@ def _build_unit_context(
             | set(ledger.get("gap_codes") or [])
         ),
     }
+    judge_payload: dict = {}
+    if judge_explicit_entries:
+        judge_payload["explicit"] = judge_explicit_entries
     if judge_entries:
-        context["judge"] = {"inherited": judge_entries}
+        judge_payload["inherited"] = judge_entries
+    if judge_payload:
+        context["judge"] = judge_payload
     clue_info = [{"match_clue": match_clue}] if match_clue else []
     return context, clue_info, inherited_match_clues
 

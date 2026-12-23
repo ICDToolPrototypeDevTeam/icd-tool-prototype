@@ -65,6 +65,23 @@ _STATUS_DESCRIPTIONS = [
     ("无匹配", "匹配阶段未在 EoICD 中找到对应的信号定义，可能为 SWHLR 超出 EoICD 范围的内容，需人工确认。"),
 ]
 
+# Used only when the task carries reference notes: the comparison scope then
+# covers both the SWHLR body and verified technical content of referenced files.
+_REFERENCE_STATUS_DESCRIPTIONS = [
+    ("已覆盖", "SWHLR 正文及引用文件技术内容中明确声明了与 EoICD 定义一致的技术内容，EoICD 接口要求在 SWHLR 正文及引用文件技术内容中正确落实。"),
+    ("不一致", "SWHLR 正文及引用文件技术内容中的声明与 EoICD 定义存在矛盾，如数据类型、位含义、方向、数值范围等不一致，需要修正。"),
+    ("待确认", "SWHLR 正文及引用文件技术内容与 EoICD 之间存在模糊或不确定的对应关系，或匹配的 EoICD Block 与 SWHLR 正文及引用文件技术内容不直接相关，需人工审查。"),
+    ("无匹配", "匹配阶段未在 EoICD 中找到对应的信号定义，可能为 SWHLR 超出 EoICD 范围的内容，需人工确认。"),
+]
+
+
+def _status_descriptions_for(has_reference: bool) -> list[tuple[str, str]]:
+    """Return the status wording matching the report's comparison scope."""
+    if has_reference:
+        return _REFERENCE_STATUS_DESCRIPTIONS
+    return _STATUS_DESCRIPTIONS
+
+
 _STAR_LEVELS = [
     ("5", "完全共识", "3 个模型判断完全一致，无字段级别分歧"),
     ("4", "完全共识·字段异议", "3 个模型判断一致，分析文本提及字段差异"),
@@ -127,6 +144,7 @@ def _write_single_summary(
     generated_at: str,
     total_tokens: Optional[int],
     system_name: str,
+    has_reference: bool = False,
 ) -> None:
     ws.sheet_view.showGridLines = False
     widths = (24, 12, 12, 60, 18, 18, 12)
@@ -146,7 +164,7 @@ def _write_single_summary(
         last_column=7,
     )
     row = write_section(ws, row, "判定分类说明", 7)
-    for label, desc in _STATUS_DESCRIPTIONS:
+    for label, desc in _status_descriptions_for(has_reference):
         row = _write_label_desc(ws, row, label, desc, 7)
 
     row = write_section(ws, row, "判定结果概览", 7)
@@ -183,6 +201,7 @@ def _write_consensus_summary(
     generated_at: str,
     total_tokens: Optional[int],
     system_name: str,
+    has_reference: bool = False,
 ) -> None:
     ws.sheet_view.showGridLines = False
     widths = (12, 24, 12, 70, 20, 20, 20, 20, 12)
@@ -208,6 +227,13 @@ def _write_consensus_summary(
         "1 个 Review Agent 对结果综合给出星级评价。"
     )
     row = write_text_row(ws, row, overview, last_column=9)
+
+    # Legacy no-reference consensus summary had no classification section.
+    # Show the reference-aware scope wording only for reference-bearing tasks.
+    if has_reference:
+        row = write_section(ws, row, "判定分类说明", 9)
+        for label, desc in _status_descriptions_for(True):
+            row = _write_label_desc(ws, row, label, desc, 9)
 
     row = write_section(ws, row, "判定分布", 9)
     counts = Counter(normalize_status(item.status) for item in rows)
@@ -489,7 +515,7 @@ def _write_workbook(
     wb = Workbook()
     summary_ws = wb.active
     summary_ws.title = "说明与统计"
-    summary_writer(summary_ws)
+    summary_writer(summary_ws, has_reference=bool(reference_notes))
 
     status_rank = {key: index for index, key in enumerate(STATUS_ORDER)}
     ordered = sorted(
@@ -550,13 +576,14 @@ def generate_consistency_report(
         output_path,
         rows,
         include_consensus=False,
-        summary_writer=lambda ws: _write_single_summary(
+        summary_writer=lambda ws, has_reference=False: _write_single_summary(
             ws,
             rows,
             model_display=model_display,
             generated_at=generated_at,
             total_tokens=total_tokens,
             system_name=system_name,
+            has_reference=has_reference,
         ),
         reference_notes=reference_notes,
     )
@@ -594,7 +621,7 @@ def generate_consensus_report(
         output_path,
         rows,
         include_consensus=True,
-        summary_writer=lambda ws: _write_consensus_summary(
+        summary_writer=lambda ws, has_reference=False: _write_consensus_summary(
             ws,
             rows,
             consensus_summary=consensus_summary,
@@ -602,6 +629,7 @@ def generate_consensus_report(
             generated_at=generated_at,
             total_tokens=total_tokens,
             system_name=system_name,
+            has_reference=has_reference,
         ),
         reference_notes=reference_notes,
     )

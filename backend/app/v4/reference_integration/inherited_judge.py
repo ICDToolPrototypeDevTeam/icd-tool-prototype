@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Read-only judge channel for inherited sidecar evidence (ADR-014 step 1).
+"""Judge channel for inherited sidecar evidence (ADR-014 / ADR-015 A1).
 
-The chapter-inherited sidecar is non-normative.  This module projects the new
-full inherited evidence (all trusted rows / technical columns, unmatched items
-and diagnostics) into a dedicated ``context["judge"]["inherited"]`` channel
-that is consumed only by the model-judge prompt.  It never touches
-``context["model"]``, ``reference_match_clues`` or ``match_content``; report
-projection stays separately controlled in ``units.py``.
+Verified technical content inherited from a chapter is projected into a
+dedicated ``context["judge"]["inherited"]`` channel that is consumed only by
+the model-judge prompt.  It is presented to the judge as requirement-side
+technical assertions, without changing ``context["model"]``,
+``reference_match_clues`` or ``match_content``; report projection stays
+separately controlled in ``units.py``.
 
 Every value is re-validated through resolution.py's sidecar whitelist helpers,
 so malformed, overlong, control-character, foreign-document or unauthorised
@@ -34,13 +34,12 @@ from app.v4.reference_integration.resolution import (
     _safe_sidecar_locator,
 )
 
-JUDGE_SECTION_TITLE = "### 章节继承证据对照（只读、非规范）"
+JUDGE_SECTION_TITLE = "### 章节继承引用技术内容（需求侧技术断言）"
 
 JUDGE_FIXED_NOTICE = (
-    "以下继承证据为非规范、只读的辅助对照材料，仅用于与匹配 EoICD 块逐字段对照，"
-    "发现不一致或缺口如实报告；不改变强制约束、规范覆盖和阻断判断，"
-    "不得改变强制约束、规范覆盖和阻断判断；"
-    "继承证据不得单独作为“已覆盖”的依据。"
+    "以下章节继承引用中已核实的字段与值属于需求侧技术断言，"
+    "应与匹配 EoICD 块逐项对照；已证实矛盾必须列为不一致，"
+    "未核实缺口不单独改判。"
 )
 
 _SOURCE_FIELDS = (
@@ -52,14 +51,14 @@ _SOURCE_FIELDS = (
 )
 
 _REASON_TEXT = {
-    "INHERITED_ROWS": "已从目标表提取可信匹配行（非规范辅助，不代表规范覆盖）",
-    "INHERITED_PARTIAL": "已提取部分可信匹配行，同时存在未命中项、缺失属性或诊断等缺口",
-    "INHERITED_POINTER_ONLY": "当前目标表未找到或未确认可信匹配行，不生成猜测断言",
+    "INHERITED_ROWS": "已从目标表提取可信匹配行（需求侧技术内容）",
+    "INHERITED_PARTIAL": "已提取部分可信匹配行，同时存在未命中项、缺失属性或诊断等未核实缺口（不单独改判）",
+    "INHERITED_POINTER_ONLY": "当前目标表未找到或未确认可信匹配行，不生成猜测断言（未核实缺口，不单独改判）",
 }
 
 _ROLE_TEXT = {
-    "explanatory": "辅助说明",
-    "referential": "参考性说明",
+    "explanatory": "解释性引用",
+    "referential": "参考性引用",
 }
 
 _UNMATCHED_KIND_TEXT = {
@@ -154,13 +153,13 @@ def build_judge_entries(
     refs: list[dict[str, Any]],
     perm_map: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Build read-only judge entries for model-authorised inherited refs.
+    """Build judge entries for model-authorised inherited refs.
 
-    Only inherited sidecar refs with a legal non-normative role, a legal
-    reason code, valid source metadata and a valid target locator whose target
-    document is model-readable are projected.  Report permission is ignored
-    here (report projection is owned by ``units.py``).  Refs without any
-    evidence (no rows and no unmatched items / diagnostics) produce no entry.
+    Only inherited sidecar refs with a legal judge role, a legal reason code,
+    valid source metadata and a valid target locator whose target document is
+    model-readable are projected.  Report permission is ignored here (report
+    projection is owned by ``units.py``).  Refs without any evidence (no rows
+    and no unmatched items / diagnostics) produce no entry.
     """
     if not isinstance(refs, (list, tuple)):
         return []
@@ -320,7 +319,7 @@ def _render_entry_lines(index: int, entry: dict[str, Any]) -> list[str]:
     source = entry["source"]
     direction = source.get("direction") or "未注明"
     reason_text = _REASON_TEXT.get(reason, "继承证据存在未说明的情况，请结合原始表核对")
-    role_text = _ROLE_TEXT.get(role, "非规范引用")
+    role_text = _ROLE_TEXT.get(role, "引用技术内容")
     lines = [
         f"- 继承引用 {index}：{role_text}（role={role}）；原因码 {reason}（{reason_text}）",
         f"  - 来源：{source.get('subject', '')}（方向：{direction}）；"
@@ -336,21 +335,22 @@ def _render_entry_lines(index: int, entry: dict[str, Any]) -> list[str]:
             lines.extend(_render_row_lines(row_index, row))
     else:
         lines.append(
-            "  - 证据行：无（当前目标表未找到或未确认可信匹配行，不生成猜测断言）"
+            "  - 证据行：无（当前目标表未找到或未确认可信匹配行，不生成猜测断言；"
+            "未核实缺口（不单独改判））"
         )
     for item in entry.get("unmatched_items") or []:
         kind = item.get("kind")
         kind_text = _UNMATCHED_KIND_TEXT.get(kind, "候选条目")
         lines.append(
             f"  - 未命中项：「{item.get('surface', '')}」（类别：{kind_text}；"
-            "当前目标表未找到对应身份行，未生成断言）"
+            "当前目标表未找到对应身份行，未生成断言；未核实缺口（不单独改判））"
         )
     for diagnostic in entry.get("diagnostics") or []:
         code = diagnostic.get("code", "")
         text = _DIAGNOSTIC_TEXT.get(code, "存在继承证据抽取诊断，需结合原始表核对")
         row_keys = diagnostic.get("row_keys") or []
         suffix = f"；相关行：{'、'.join(row_keys)}" if row_keys else ""
-        lines.append(f"  - 诊断 {code}：{text}{suffix}")
+        lines.append(f"  - 诊断 {code}：{text}；未核实缺口（不单独改判）{suffix}")
     return lines
 
 
@@ -375,33 +375,9 @@ def render_inherited_judge_lines(entries: list[dict[str, Any]]) -> list[str]:
 
 
 def merge_judge_entries(contexts: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Merge ``judge.inherited`` across contexts, de-duplicating by stable JSON.
+    """Backward-compatible wrapper around the dual-channel judge merger."""
+    from app.v4.reference_integration.reference_judge import (
+        merge_judge_entries as _merge_judge_entries,
+    )
 
-    Only dict entries are kept, in first-seen order.  Returns ``None`` when no
-    entry survives so callers can omit the ``judge`` key entirely.  Inputs are
-    never mutated and returned entries are deep copies.
-    """
-    if not isinstance(contexts, (list, tuple)):
-        return None
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for context in contexts:
-        if not isinstance(context, dict):
-            continue
-        judge = context.get("judge")
-        if not isinstance(judge, dict):
-            continue
-        inherited = judge.get("inherited")
-        if not isinstance(inherited, list):
-            continue
-        for entry in inherited:
-            if not isinstance(entry, dict):
-                continue
-            key = json.dumps(entry, ensure_ascii=False, sort_keys=True, default=str)
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append(copy.deepcopy(entry))
-    if not merged:
-        return None
-    return {"inherited": merged}
+    return _merge_judge_entries(contexts)

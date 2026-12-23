@@ -51,6 +51,56 @@
 
 ## 3. 开发记录
 
+### 2026-12-23 引用技术内容作为需求侧技术断言（ADR-015 A1）
+
+#### 任务目标
+
+按 ADR-015 A1 把裁判可见范围内父级显式 `explanatory` 引用与章节继承引用（`explanatory`/`referential`）的已核实技术内容统一视为需求侧技术断言，用于与 EoICD 的一致性对照；共识阶段对已证实的引用侧技术矛盾执行后端确定性门控强制 `inconsistent`，未命中、部分提取、指针、诊断等缺口不猜测为矛盾且不单独改判；冻结匹配输入与无引用行为，不实施跨表引用追踪。
+
+#### 完成内容
+
+1. 独立裁判通道：新增 `reference_judge.py`，将父级显式 `explanatory` 已核实引用投射到仅裁判可见的 `context["judge"]["explicit"]`；与既有 `judge.inherited` 统一渲染为需求侧技术断言并提供双通道去重/拷贝合并。不写回父级证据、证据组、`expected_row_keys`、状态、覆盖台账或匹配输入。
+2. 条件化提示词与结构契约：`prompt_section.py` 仅当 `judge.explicit` 或 `judge.inherited` 为非空列表时走 A1 渲染，否则保持旧渲染逐字节一致；A1 路径移除“辅助/非强制”降级措辞，并仅在共识提示词追加结构化 `reference_conflicts` 输出要求。三个基础提示词文件未改。
+3. 共识确定性门控：`models.py` 新增带默认值的 `ReferenceConflict`、`ConsensusResult.reference_conflicts` 与 `InconsistentAttribute.origin`；`reference_verdict.py` 防御性解析冲突、校验合格引用上下文与存活真实 provider（仅规范 `covered`/`inconsistent`/`needs_review` 及其别名），在 `review_agent.py` 缓存命中/未命中两侧一致执行纯幂等门控，有效引用矛盾强制 `final_coverage_status="inconsistent"` 并并入带来源的 `inconsistent_attributes`；无效或被拒的原始冲突由门控深拷贝并清空 `reference_conflicts`，不改原对象及状态/属性/分析；provider 原始输出与调用失败/零存活保守路径不变。
+4. 聚合与报告：`aggregate.py` 双通道上下文透传并合并需求级 `reference_conflicts` 与属性首个非空 `origin`，`report_restricted` 时剥离新冲突与属性；`report_generator.py` 仅在非空时写入 `match_evidence`。`report_view.py`、`analysis_report_builder.py`、`analysis_report_excel_generator.py`、`diff_report_excel_common.py`、`diff_report_excel_generator.py` 按引用上下文切换角色/通知/范围说明/汇总分类口径；`origin` 经报告转换保留，确定性 Excel 在分析报告不一致点与多模型明细属性列仅于非空时显示“来源：引用技术内容…”，保留旧标签兼容、权限脱敏、无引用报告原布局文案与无来源旧渲染。
+5. 权限边界加固：仅模型可见而报告禁显的继承引用若实际生成裁判条目，`units.py` 仅追加既有安全 `REPORT_DISALLOWED` 报告缺口标记，触发 `aggregate.py` 既有报告受限脱敏，来源内容及派生属性/冲突/分析不回显报告。
+6. 工程外验证与旧测试适配：所有 A1 测试、验证脚本、基线和证据均放在工程外；既有外部回归测试初始有 3 个模块因 A1 预期文案/标题/标签及“非空裁判列表即走 A1 结构路径”的有意行为变化更新断言，最终审查修复波次另更新 2 个模块关于门控清理深拷贝与安全 `REPORT_DISALLOWED` 标记的预期；原内容、多行保留、权限、脱敏及边界断言保留，未修改生产代码做适配。
+
+#### 新增/修改文件
+
+1. 新增生产文件：`backend/app/v4/reference_integration/reference_judge.py`、`backend/app/v4/reference_integration/reference_verdict.py`。
+2. 修改生产文件：`backend/app/v4/models.py`、`backend/app/v4/comparison/{review_agent,report_generator}.py`、`backend/app/v4/reference_integration/{units,inherited_judge,prompt_section,aggregate,report_view}.py`、`backend/app/v4/reporting/analysis_report_builder.py`、`backend/app/v4/doc_generators/{analysis_report_excel_generator,diff_report_excel_common,diff_report_excel_generator}.py`。
+3. 测试与证据全部位于工程外：`C:/tmp/icd_a1_tests/`（6 个测试模块、52 项测试，含最终审查修复新增的 `test_reference_a1_fix_pass.py` 14 项）、`C:/tmp/icd_a1_verify/`（基线、冻结/实跑脚本、日志与 JSON 报告）；未向仓库新增或修改任何测试/证据文件。
+4. 文档：`docs/decisions/ADR-015-引用技术内容作为需求侧技术断言.md`、`docs/decisions/ADR-014-章节继承证据升级与裁判使用口径.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/development/development-log.md`、`CHANGELOG.md`；文档复核补充同步了业务流程 Step 4/5/6 与后端模块职责/模块边界约束中的引用技术断言、共识确定性门控和来源展示口径。
+
+#### 验证方式
+
+1. A1 外部测试套件：`cd backend && PYTHONPATH=".;C:/tmp/icd_a1_tests" PYTHONIOENCODING=utf-8 python -m unittest discover -s C:/tmp/icd_a1_tests -p "test_*.py" -v`。
+2. 既有外部回归套件：`cd backend && PYTHONPATH=".;C:/tmp/icd_inherited_step1_tests" PYTHONIOENCODING=utf-8 python -m unittest discover -s C:/tmp/icd_inherited_step1_tests -p "test_*.py" -v`。
+3. 匹配冻结与解析重放：`cd backend && PYTHONIOENCODING=utf-8 python C:/tmp/icd_a1_verify/verify_matching_freeze.py`。
+4. 真实模型目标案例复跑：`cd backend && PYTHONIOENCODING=utf-8 python C:/tmp/icd_a1_verify/replay_real_cases.py`。
+5. 静态检查：`git diff --check`、三个基础 prompt 文件 `git diff --exit-code`、`git status --short`。
+
+#### 验证结果
+
+1. 首次验证（最终审查修复波次前快照）：A1 外部测试 `Ran 38 tests in 0.215s`，`OK`（退出码 0）；适配前既有外部回归 `Ran 141 tests`，22 项失败均为有意 A1 预期变化（非生产回归），适配外部测试后 `Ran 141 tests in 0.346s`，`OK`（退出码 0）；记录见 `a1_tests.log`、`old_regression_before.log`、`old_regression_after1.log` 与 `old_regression_adaptation.json`。
+2. 最终修复波次（单次 TDD）：新增外部 `test_reference_a1_fix_pass.py` 14 项覆盖安全 `REPORT_DISALLOWED` 标记与聚合脱敏、被拒冲突深拷贝清空/缓存剥离、存活 provider 规范状态白名单、`origin` 传播与确定性 Excel 来源展示；先在未改生产代码时运行观察到 12 failures/4 errors（`fix_pass_red.log`，既有 gate/旧权限测试适配前 RED 见 `fix_pass_gate_old_red.log`、`fix_pass_old_red.log`），实施最小修复后新模块 `Ran 14 tests in 0.130s` `OK`（`fix_pass_new_green.log`）。
+3. 最终复验：A1 外部测试 `Ran 52 tests in 0.340s` `OK`（退出码 0，6 模块，`a1_tests_fix_pass.log`）；既有外部回归 `Ran 141 tests in 0.359s` `OK`（退出码 0，`old_regression_fix_pass.log`；修复波次仅外部更新 `test_reference_verdict_gate.py` 与 `test_inherited_report_v2.py` 的清理/安全标记期望，备份 `old_tests_before_a1_fix_pass/`，未放宽内容/权限/脱敏断言）。
+4. 匹配冻结：退出码 0，`units=16 diffs=0 all_frozen=True explicit_only_added=True`，仅新增 `judge.explicit` 共 4 个单元、39 条断言，解析重放结果与保存结果一致；最终日志 `freeze_run_fix_pass.log`、证据 `freeze_report.json`。
+5. 真实模型复跑（修复后）：退出码 0，`live_replay=PASS targets=5 passed=5 elapsed=63.25s`；`JD_FS_0004_HL_57`（REV-0008）由 `covered` 改为 `inconsistent` 并输出带来源的 `Range` 引用矛盾；`JD_FS_0004_HL_1473`（REV-0009）、`JD_FS_0004_HL_2205`（REV-0007）保持 `inconsistent` 并保留/合并冲突属性与来源；仅坐标系差异的 `JD_FS_0004_HL_2204`（REV-0001）与仅指针缺口的 `JD_FS_0004_HL_1406`（REV-0015）均保持 `needs_review` 且无冲突。证据 `live_replay_result.json`、`live_replay_consensus.json`、`live_replay_fix_pass.log`、`a1_verification_summary.json`。
+6. 静态检查：`git diff --check` 退出码 0（仅既有 LF/CRLF 提示）；三个基础 prompt 文件 diff 为空；`git status --short` 仅含本次声明的生产/文档文件，无测试、脚本、基线或日志进入仓库；最终日志 `static_checks_fix_pass.log`。
+
+#### 遗留问题
+
+1. 单模型报告按设计仍展示各 provider 的原始判断状态，不改写 provider 输出；最终合并结论、多模型报告与不一致问题清单以共识门控结果为准。
+2. 已登记的非阻塞小项（本轮不修复）：A1 提示词缺口行仍复用“辅助说明缺口”，后续可改为通用“引用文件技术内容缺口”；模型可见但报告禁显的隐藏继承来源在 `引用核对` 备注中的安全 `REPORT_DISALLOWED` 标记可能因报告缺口与 `gap_codes` 两条既有路径各展示一次，隐私脱敏不受影响。
+3. 未实施跨表引用追踪；未进行前后端页面 / Docker 容器端到端手工验收；本分支改动尚未提交或推送，由用户确认后手动管理 Git/GitHub。
+
+#### 下一步建议
+
+1. 用户核对工作区差异后手动提交本分支并创建 PR。
+2. 如需在交付页面复核 A1 报告展示，可重跑目标真实任务并检查多模型报告/不一致问题清单的引用矛盾条目与 `引用核对` 页。
+
 ### 2026-12-23 章节继承单表证据升级（ADR-014 第一步）
 
 #### 任务目标

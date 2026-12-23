@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """Safe reference prompt section shared by reverse judge / review / re-review.
 
-Only the ``model`` view, the read-only ``judge.inherited`` entries and the
-coverage ledger from the unit reference context are rendered.  ``report`` data
-is deliberately ignored here because it may contain source names or raw values
-that are not model-authorized.  Empty or missing contexts render to an empty
-string so the no-reference path stays byte-for-byte unchanged; contexts without
-valid ``judge.inherited`` entries render exactly as before.
+Only the authorized model view, the ``judge.explicit`` / ``judge.inherited``
+technical assertion channels and the coverage ledger from the unit reference
+context are rendered.  ``report`` data is deliberately ignored here because it
+may contain source names or raw values that are not model-authorized.  Empty
+or missing contexts render to an empty string so the no-reference path stays
+byte-for-byte unchanged; contexts without nonempty judge entries render exactly
+as before (ADR-015 A1).
 """
 from __future__ import annotations
 
@@ -16,6 +17,9 @@ from app.v4.reference_integration.inherited_judge import (
     JUDGE_FIXED_NOTICE,
     JUDGE_SECTION_TITLE,
     render_inherited_judge_lines,
+)
+from app.v4.reference_integration.reference_judge import (
+    render_explicit_judge_lines,
 )
 
 SECTION_TITLE = "## 引用证据约束与未决项"
@@ -31,6 +35,36 @@ _FIXED_RULES = (
     "- 存在强制约束未决缺口、来源核对不完整、行遗漏/重复或来源未获准用于模型判断时，"
     "不得判为已覆盖。",
     "- 已证实的差异应优先列明并保留未核实项；不得用未核实证据推翻已证实差异。",
+)
+
+_A1_FIXED_RULES = (
+    "以下规则由引用解析结果提供，仅用于约束本次判定：",
+    "- 父级显式引用与章节继承引用中已核实的字段、值及技术内容属于需求侧技术断言，"
+    "应与匹配 EoICD 块逐项对照。",
+    "- 属性、数值、单位、位宽、位偏移、周期、格式、状态及内容语义等已证实矛盾必须列为不一致，"
+    "不得因来源、辅助说明、只读、继承或正文未复述而忽略或降格。",
+    "- 未命中、部分提取、pointer-only、抽取诊断、无法对应、EoICD 未定义属性、"
+    "坐标基准差异或语义等价表述，均不得猜测为矛盾，也不得单独据此改判，应保留为未核实缺口。",
+    "- 既有强制约束未决缺口、来源核对不完整、行遗漏/重复或来源未获准用于模型判断时，"
+    "不得判为已覆盖。",
+    "- 已证实矛盾优先列明并保留未核实项；不得猜测未提供的属性或版本，"
+    "不得选取对判定更有利的解释。",
+    "- 引用文件技术内容与 EoICD 核对一致时，可以作为覆盖判断的支持依据。",
+)
+
+_A1_OUTPUT_TITLE = "### 引用侧矛盾输出要求"
+
+_A1_OUTPUT_RULES = (
+    "- 仅已证实矛盾可填入输出字段 `reference_conflicts`（数组；无已证实矛盾时为 `[]`）；"
+    "未核实缺口不得填入。",
+    "- 每项固定为 JSON 对象："
+    '{"attribute":"属性或核对项","detail":"已证实差异说明",'
+    '"providers":["真实裁判名称"],"origin":"来源说明"}。',
+    "- `providers` 必须使用本次裁判列表中真实存在的 provider 名称，不得编造。",
+    "- 未命中、部分提取、pointer-only、诊断、无法对应、EoICD 未定义属性、"
+    "坐标基准差异或语义等价等未核实缺口不得填入 `reference_conflicts`。",
+    "- 当 `reference_conflicts` 非空时，最终 `final_coverage_status` 必须为 "
+    "`inconsistent`，并同步将对应矛盾写入 `inconsistent_attributes`。",
 )
 
 _GAP_TEXT = {
@@ -226,8 +260,8 @@ def _render_coverage(coverage: Any) -> list[str]:
     return lines
 
 
-def render_reference_prompt_section(context: dict | None) -> str:
-    """Render the deterministic Chinese reference section for model prompts."""
+def _render_legacy_reference_prompt_section(context: dict) -> str:
+    """Render the pre-A1 prompt section (byte-for-byte legacy path)."""
     if not isinstance(context, dict) or not context:
         return ""
     parts: list[str] = [SECTION_TITLE]
@@ -256,9 +290,6 @@ def render_reference_prompt_section(context: dict | None) -> str:
     else:
         parts.append("- 无")
 
-    # Read-only inherited judge channel (ADR-014 step 1).  Rendered only when
-    # judge.inherited has valid entries; otherwise the output below is
-    # byte-for-byte identical to the pre-existing section.
     judge = context.get("judge")
     inherited_judge = judge.get("inherited") if isinstance(judge, dict) else None
     judge_lines = (
@@ -290,6 +321,90 @@ def render_reference_prompt_section(context: dict | None) -> str:
     parts.append(
         "请严格遵守以上引用约束：不得仅凭有利解释判为已覆盖；存在强制未决缺口或核对不完整时"
         "不得判为已覆盖；已证实差异优先列明并保留未核实项。"
+    )
+    return "\n".join(parts)
+
+
+def render_reference_prompt_section(
+    context: dict | None,
+    *,
+    for_consensus: bool = False,
+) -> str:
+    """Render the reference section; legacy contexts stay byte-identical."""
+    if not isinstance(context, dict) or not context:
+        return ""
+    judge = context.get("judge")
+    judge = judge if isinstance(judge, dict) else {}
+    explicit_entries = judge.get("explicit")
+    inherited_entries = judge.get("inherited")
+    has_explicit = isinstance(explicit_entries, list) and bool(explicit_entries)
+    has_inherited = isinstance(inherited_entries, list) and bool(inherited_entries)
+    if not has_explicit and not has_inherited:
+        return _render_legacy_reference_prompt_section(context)
+
+    parts: list[str] = [SECTION_TITLE]
+    parts.extend(_A1_FIXED_RULES)
+    status = _clean(context.get("status")) or "none"
+    parts.append(f"- 引用解析状态：{status}")
+    parts.append(
+        "- 关键未决标记："
+        + ("是" if context.get("critical_unresolved") is True else "否")
+    )
+
+    model = context.get("model") if isinstance(context.get("model"), dict) else {}
+    normative = _constraints(model.get("normative"))
+    parts.append("")
+    parts.append("### 已确认的强制约束（参与差异判断）")
+    if normative:
+        parts.extend(f"- {item}" for item in normative)
+    else:
+        parts.append("- 无")
+
+    explicit_lines = (
+        render_explicit_judge_lines(explicit_entries) if has_explicit else []
+    )
+    inherited_lines = (
+        render_inherited_judge_lines(inherited_entries) if has_inherited else []
+    )
+    parts.append("")
+    parts.append("### 引用文件技术内容（需求侧技术断言）")
+    parts.append("#### 父级显式引用")
+    if explicit_lines:
+        parts.extend(explicit_lines)
+    else:
+        parts.append("- 无")
+    parts.append("#### 章节继承引用")
+    if inherited_lines:
+        parts.append(JUDGE_FIXED_NOTICE)
+        parts.extend(inherited_lines)
+    else:
+        parts.append("- 无")
+
+    gaps = _context_gaps(context)
+    parts.append("")
+    parts.append("### 未决项与引用缺口")
+    if gaps:
+        parts.extend(_gap_line(code, role) for code, role in gaps)
+    else:
+        parts.append("- 无")
+
+    coverage_lines = _render_coverage(context.get("coverage"))
+    if coverage_lines:
+        parts.append("")
+        parts.append("### 来源行核对")
+        parts.extend(coverage_lines)
+
+    if for_consensus is True:
+        parts.append("")
+        parts.append(_A1_OUTPUT_TITLE)
+        parts.extend(_A1_OUTPUT_RULES)
+
+    parts.append("")
+    parts.append(
+        "请严格遵守以上规则：将引用文件中已核实的技术内容视为需求侧技术断言，"
+        "并与匹配 EoICD 块逐项对照；已证实矛盾必须列为不一致，"
+        "不得因来源或正文未复述而忽略或降格；未核实缺口不得猜测为矛盾或单独据此改判；"
+        "存在强制未决缺口或核对不完整时不得判为已覆盖；已证实矛盾优先保留。"
     )
     return "\n".join(parts)
 

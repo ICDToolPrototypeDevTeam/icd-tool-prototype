@@ -7,9 +7,12 @@ case / match row / consensus row, enforces the §5.6 gate so unverified gaps can
 never be hidden by a consensus vote, and recomputes safe statistics.
 
 No ``report`` content is read here; ``final_analysis`` and notes only use the
-model view, coverage ledger and safe reason codes.  Inherited evidence in the
-read-only ``judge.inherited`` channel is merged only into that channel and
-never into ``model.*``, gaps, status or coverage.
+model view, coverage ledger and safe reason codes.  Read-only
+``judge.explicit`` / ``judge.inherited`` evidence is merged only into those
+channels and never into ``model.*``, gaps, status or coverage.  Unit
+``reference_conflicts`` are merged into the requirement-level consensus result
+(and stripped together with inconsistent attributes when report display is
+restricted).
 """
 from __future__ import annotations
 
@@ -34,6 +37,7 @@ from app.v4.reference_integration.prompt_section import (
     reference_context_for_case,
     render_reference_gap_summary,
 )
+from app.v4.reference_integration.reference_verdict import merge_reference_conflicts
 from app.v4.reference_integration.resolution import ReferenceAdapterError
 
 
@@ -462,8 +466,8 @@ def _merge_reference_context(
         | {_safe_code(code) for code in (ledger.get("gap_codes") or [])}
         | {_safe_code(code) for code in extra_gap_codes}
     )
-    # Inherited judge evidence is merged only into its own read-only channel:
-    # it never enters model.*, annotations, gaps, status or coverage.
+    # Judge evidence (explicit and inherited) is merged only into its own
+    # read-only channels: it never enters model.*, gaps, status or coverage.
     merged_judge = merge_judge_entries(contexts)
     merged_context: dict = {
         "req_key": req_key,
@@ -1357,11 +1361,16 @@ def aggregate_reference_stage(
                     for provider in attr.providers or []:
                         if provider and provider not in existing.providers:
                             existing.providers.append(provider)
+                    if not existing.origin and attr.origin:
+                        existing.origin = attr.origin
                     if not existing.detail and attr.detail:
                         existing.detail = attr.detail
                     elif attr.detail and attr.detail != existing.detail and attr.detail not in existing.detail:
                         existing.detail = f"{existing.detail}；{attr.detail}"
         merged_attributes = [] if report_restricted else [attr_map[key] for key in attr_order]
+        merged_conflicts = (
+            [] if report_restricted else merge_reference_conflicts(existing_crs)
+        )
 
         # Merge field disagreements by stable identity.
         field_map: dict[str, FieldDisagreement] = {}
@@ -1424,6 +1433,7 @@ def aggregate_reference_stage(
                 agreement_level=agreement,
                 star_rating=star_rating,
                 inconsistent_attributes=merged_attributes,
+                reference_conflicts=merged_conflicts,
                 field_disagreements=merged_field_disagreements,
                 final_coverage_status=final_status,
                 final_analysis=final_analysis,

@@ -87,6 +87,11 @@ Step 4: 多智能体裁判（含降级保护）
     SSM 先验知识: case 涉及 SSM / 状态矩阵 / 物理第 29~31 位时，在初判与低星复查
     user prompt 追加 ARINC 429 BNR / 离散量 SSM 位定义（prompts/a429_ssm.md）；
     非 SSM case 的 prompt 与缓存 key 逐字节不变
+    引用技术断言（ADR-015 A1）：启用引用解析增强时，父级显式 explanatory 引用与章节
+    继承引用的已核实技术内容经仅裁判可见的 judge.explicit / judge.inherited 通道作为
+    需求侧技术断言参与一致性核查（属性、数值、单位、位宽、位偏移、周期、格式、状态等）；
+    未命中、部分提取、指针、诊断、EoICD 未定义属性、坐标系差异或语义等价等缺口不猜测
+    为矛盾且不单独改判；不写回父级证据/覆盖台账，不改变匹配输入与 provider 原始输出
 
 Step 4.5: 超时任务后台收尾（drain）
     统一 join Step 4 中超时的裁判任务，总预算默认 300s（DEGRADATION_DRAIN_BUDGET）
@@ -113,6 +118,11 @@ Step 5: Review Agent 共识（含降级后处理，ADR-004 v3 fusion 两维度�
     review LLM 扫描各 provider analysis，输出两类独立字段：(1) `inconsistent_attributes`（EoICD-HLR 事实差异，主字段，**不管 provider 是否一致都填**），渲染到 Word「不一致属性」列；(2) `field_disagreements`（provider 字段级分歧，辅助字段，仅入 JSON 不渲染）。`agreement_level` 用 v0 语义规则判定（看 analysis 语义，不只看字面 coverage_status）。星档由后端 `_map_star_rating(agreement, field_disagreements)` 单维度映射（按 5 档映射规则表）
     key 字段白名单（12 个）：Direction / DataFormatType / BitOffset / ParameterSize / OneState / ZeroState / Label / FuncRngMin / FuncRngMax / Units / Period / SDIExpected；vague 表达（无具体字段名）不影响降级
     final_coverage_status 阈值：star ≥ 2（5★/4★/3★/2★）取 majority 的 coverage_status；star ≤ 1（1★）强制「待确认」
+    引用冲突确定性门控（ADR-015 A1）：共识阶段在缓存命中/未命中两侧解析结构化 reference_conflicts；
+    仅当上下文含合格引用技术断言、存在有效冲突且冲突所列 provider 中有真实存活者（规范状态
+    covered/inconsistent/needs_review 及既有别名）时，强制 final_coverage_status="inconsistent"
+    并并入带 origin 来源的 inconsistent_attributes（不受多数票/agreement 影响）；被拒原始冲突清空
+    不透传；无引用场景及“covered 但保留少数派 inconsistent_attributes”的既有融合策略不变
     降级后处理：存活 provider 不足时硬上限约束（0 个 → 强制 1★ + no_consensus + 待确认；1 个 → ≤1★；2 个 → ≤2★）
     并发：case 维度并发（REVERSE_CASE_CONCURRENCY，默认 1 = 原串行），结果按
     入参顺序返回；case 间 0.3s 间隔只在串行时保留
@@ -145,6 +155,9 @@ Step 6: 报告生成
     ICD信息 / 差异类型 / 不一致点 / 分析；每条用一次 DeepSeek 调用合成“不一致性分析”
     （并发 3，单条失败回退规则文字），进度按 case_index / case_total 展示为「报告润色」；
     条目数据落盘 analysis_report_data.json（任务完成后保留）
+    引用解析增强且存在引用技术矛盾时，属性/不一致点展示来源为引用技术内容；确定性 Excel
+    仅在属性携带非空 origin 时显示来源，旧无来源渲染不变；引用核对保留来源、已核实内容、
+    缺口与权限脱敏（模型可见但报告禁显的继承引用若实际生成裁判条目则仅展示安全 REPORT_DISALLOWED 标记）
     模块: doc_generators/{excel_generator,diff_report_excel_common,
     diff_report_excel_generator,analysis_report_excel_generator}.py
     + comparison/report_generator.py + reporting/analysis_report_builder.py

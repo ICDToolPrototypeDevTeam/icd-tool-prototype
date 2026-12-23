@@ -20,6 +20,10 @@ from app.v4.models import (
 )
 from app.v4.prompts import load_prompt
 from app.v4.reference_integration.prompt_section import render_reference_prompt_section
+from app.v4.reference_integration.reference_verdict import (
+    apply_reference_conflict_gate,
+    parse_reference_conflicts,
+)
 
 
 # ADR-004 v2: 12 个关键字段，minority 涉及则触发 2★
@@ -105,6 +109,7 @@ def review_judgments(
             # 存的是上一轮的对象：强制换回本轮入参，保证命中/未命中的产物逐字节一致
             # （agent_name / raw_response 不参与 prompt，理论上可能不同）
             consensus.model_results = mr.judgments
+            consensus = apply_reference_conflict_gate(consensus, ref_ctx)
             return consensus, True
 
         consensus = _call_review_api(
@@ -114,6 +119,7 @@ def review_judgments(
             case_id=mr.case_id,
             model_results=mr.judgments,
         )
+        consensus = apply_reference_conflict_gate(consensus, ref_ctx)
         if cache is not None and consensus.final_analysis != REVIEW_FAILURE_ANALYSIS:
             cache.put(
                 key,
@@ -190,7 +196,7 @@ def _build_review_user_prompt(
 
     parts.append("请综合以上结果，输出共识判定 JSON。")
     prompt = "\n".join(parts)
-    section = render_reference_prompt_section(reference_context)
+    section = render_reference_prompt_section(reference_context, for_consensus=True)
     if section:
         return prompt + "\n\n" + section
     return prompt
@@ -247,6 +253,9 @@ def _call_review_api(
                 agreement_level=agreement,
                 star_rating=star,
                 inconsistent_attributes=inconsistent_attributes,
+                reference_conflicts=parse_reference_conflicts(
+                    data.get("reference_conflicts", [])
+                ),
                 field_disagreements=field_disagreements,
                 final_coverage_status=final_status,
                 final_analysis=data.get("final_analysis", ""),
