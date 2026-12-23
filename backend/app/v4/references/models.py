@@ -106,6 +106,12 @@ class RefResult:
     missing: dict[str, Any] | None = None
     inherited_from: dict[str, Any] | None = None
     inherited_rows: list[dict[str, Any]] = field(default_factory=list)
+    # ADR-014 single-table inherited evidence sidecars (optional, backward
+    # compatible).  ``inherited_matching_rows`` is the untouched legacy
+    # strict-extractor baseline used only by the D1 matching projection.
+    inherited_matching_rows: list[dict[str, Any]] | None = None
+    inherited_unmatched: list[dict[str, Any]] = field(default_factory=list)
+    inherited_diagnostics: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -126,6 +132,22 @@ class RefResult:
             out["inherited_from"] = dict(self.inherited_from)
         if self.inherited_rows:
             out["inherited_rows"] = [dict(row) for row in self.inherited_rows]
+        if self.inherited_from is not None:
+            # Inherited refs always state the legacy baseline explicitly, even
+            # when it is empty, so readers never fall back to the new full
+            # ``inherited_rows`` for matching.  Non-inherited refs never emit
+            # any of these keys.
+            out["inherited_matching_rows"] = [
+                dict(row) for row in (self.inherited_matching_rows or [])
+            ]
+            if self.inherited_unmatched:
+                out["inherited_unmatched"] = [
+                    dict(item) for item in self.inherited_unmatched
+                ]
+            if self.inherited_diagnostics:
+                out["inherited_diagnostics"] = [
+                    dict(item) for item in self.inherited_diagnostics
+                ]
         return out
 
 

@@ -2,6 +2,12 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-23
+
+### Added
+
+- **章节继承单表证据升级（ADR-014 第一步）**：在 2026-12-22 章节总引用继承基础上，同表同一对象命中多行时返回全部可信匹配行，不再要求全表唯一行；通过通用表格内核治理合并单元格、分段/重复物理占位行、空行与表头/横幅行，记录重复物理行折叠诊断但不因此降级；按通用列角色/表头语义抽取技术列并保留通用要求后缀判别，不写死样例表头、信号、消息或系统名称；子需求列出但表中未找到的身份项输出为显式未命中缺口，不猜值。完整继承证据进入独立只读模型裁判通道 `context["judge"]["inherited"]`（固定只读提示段，逐行、技术字段、缺口与诊断对照）及既有非规范性继承辅助展示，原始单元格换行在投影/展示中保留并按安全规则缩进；继承继续作为非规范侧车，不改变父级证据、规范覆盖与阻断判定。现有匹配链路与结果保持不变：`match_content`、`reference_match_clues`、`model.auxiliary` 及匹配算法/结果冻结，严格旧抽取保留为匹配基线。`RESOLVE_VERSION` 由 `"2"` 升至 `"3"`，旧 resolution 缓存自动失效并重算，`schema_version` / `PARSE_VERSION` / `PROMPT_VERSION` 保持 `"1"` — `backend/app/v4/references/{table_kernel,inherited_demands,inherited_evidence,inherited_scope,models,resolver,__init__}.py`、`backend/app/v4/reference_integration/{inherited_judge,units,resolution,report_view,aggregate,prompt_section}.py`。
+
 ## [Unreleased] - 2026-12-22
 
 ### Added

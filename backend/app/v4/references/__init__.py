@@ -9,7 +9,7 @@ from __future__ import annotations
 
 SCHEMA_VERSION = "1"
 PARSE_VERSION = "1"
-RESOLVE_VERSION = "2"
+RESOLVE_VERSION = "3"
 PROMPT_VERSION = "1"
 
 __all__ = [

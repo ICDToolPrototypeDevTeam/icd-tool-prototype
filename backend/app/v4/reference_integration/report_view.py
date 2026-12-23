@@ -639,11 +639,32 @@ def _inherited_has_control(value: str) -> bool:
 
 
 def _inherited_text(value: Any, limit: int) -> str | None:
+    """Strict single-line inherited text: reject every C0 control and DEL."""
     if not isinstance(value, str) or len(value) > limit:
         return None
     if _inherited_has_control(value):
         return None
     cleaned = value.strip()
+    return cleaned or None
+
+
+def _inherited_raw_value(value: Any, limit: int) -> str | None:
+    """Validate a raw table cell value (mirrors resolution sidecar policy).
+
+    Multi-line cells are legitimate: CRLF and lone CR are normalised to
+    ``\\n`` and interior ``\\n`` / ``\\t`` are preserved byte-for-byte after
+    stripping outer whitespace.  NUL, other C0 controls and DEL are rejected,
+    as are non-str, overlong and blank values.  Stored note/projection values
+    keep the original newlines; display helpers flatten them via ``_clean``.
+    """
+    if not isinstance(value, str) or len(value) > limit:
+        return None
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    for ch in normalized:
+        code = ord(ch)
+        if code == 127 or (code < 32 and code not in (9, 10)):
+            return None
+    cleaned = normalized.strip()
     return cleaned or None
 
 
@@ -717,6 +738,31 @@ def _inherited_location(locator: dict, display_name: str) -> str:
     return "/".join(piece for piece in pieces if piece) or "未注明位置"
 
 
+# Auxiliary (non-normative) inherited report fields.  These bounds mirror the
+# sidecar whitelist; every value is re-validated here so report_view never
+# trusts an upstream projection blindly.  Only structural vocabulary lives
+# here: no header names, signals, messages or system names are hard-coded.
+_INHERITED_REPORT_EXTRA_LIMITS = {
+    "header": 128,
+    "column_key": 128,
+    "unmatched_surface": 128,
+    "diagnostic_code": 64,
+}
+_INHERITED_UNMATCHED_KINDS = frozenset(
+    {"technical_token", "quoted_literal", "enumerated_item"}
+)
+_INHERITED_MAX_UNMATCHED = 50
+_INHERITED_MAX_DIAGNOSTICS = 50
+_INHERITED_DIAGNOSTIC_TEXT = {
+    "INHERITED_IDENTITY_CONFLICT": "同一身份对应多行且字段取值不同，存在冲突，需逐行核对",
+    "INHERITED_AMBIGUOUS_MATCH": "同一待查项匹配到多个不同身份行，存在歧义，需逐行核对",
+    "INHERITED_TRUNCATED_ROWS": "匹配行数超过上限，已截断，后续行未提供",
+    "INHERITED_TRUNCATED_FIELDS": "字段数超过上限，已截断，后续字段未提供",
+    "INHERITED_DUPLICATE_ROWS_COLLAPSED": "相邻且完全重复的物理行已折叠为一行",
+}
+_INHERITED_DIAGNOSTIC_FALLBACK = "存在继承证据抽取诊断，需结合原始表核对"
+
+
 def _inherited_report_assertion(
     raw: Any,
     *,
@@ -731,7 +777,7 @@ def _inherited_report_assertion(
     attribute = _inherited_text(
         raw.get("attribute"), _INHERITED_TEXT_LIMITS["attribute"]
     )
-    raw_value = _inherited_text(
+    raw_value = _inherited_raw_value(
         raw.get("raw_value"), _INHERITED_TEXT_LIMITS["raw_value"]
     )
     unit = _inherited_unit(raw.get("unit"))
@@ -746,18 +792,33 @@ def _inherited_report_assertion(
     if not allowed:
         return None
     location = _inherited_location(locator, display_name)
+    # Optional technical header / column key.  When a valid raw header is
+    # present the displayed field name is the raw header (never an inferred or
+    # business-mapped label); otherwise the legacy attribute text path is kept.
+    header = _inherited_text(
+        raw.get("header"), _INHERITED_REPORT_EXTRA_LIMITS["header"]
+    )
+    column_key = _inherited_text(
+        raw.get("column_key"), _INHERITED_REPORT_EXTRA_LIMITS["column_key"]
+    )
+    field_name = header if header is not None else attribute
     text = _format_constraint_value(
-        {"attribute": attribute, "raw_value": raw_value, "unit": unit}
+        {"attribute": field_name, "raw_value": raw_value, "unit": unit}
     )
     if not text:
         return None
-    return {
+    built: dict = {
         "attribute": attribute,
         "raw_value": raw_value,
         "unit": unit,
         "text": text,
         "location": location,
     }
+    if header is not None:
+        built["header"] = header
+    if column_key is not None:
+        built["column_key"] = column_key
+    return built
 
 
 def _build_inherited_note_item(
@@ -876,7 +937,49 @@ def _build_inherited_note_item(
         effective_reason = "INHERITED_POINTER_ONLY"
     if effective_reason == "INHERITED_POINTER_ONLY":
         assertions = []
-    return {
+
+    # Optional non-normative auxiliary notes.  They never affect assertions,
+    # rows, reason code, status or statistics; invalid entries are dropped.
+    unmatched_items: list[dict] = []
+    raw_unmatched = raw.get("unmatched_items")
+    if isinstance(raw_unmatched, list):
+        for raw_unmatched_item in raw_unmatched:
+            if len(unmatched_items) >= _INHERITED_MAX_UNMATCHED:
+                break
+            if not isinstance(raw_unmatched_item, dict):
+                continue
+            surface = _inherited_text(
+                raw_unmatched_item.get("surface"),
+                _INHERITED_REPORT_EXTRA_LIMITS["unmatched_surface"],
+            )
+            kind = raw_unmatched_item.get("kind")
+            if (
+                surface is None
+                or not isinstance(kind, str)
+                or kind not in _INHERITED_UNMATCHED_KINDS
+            ):
+                continue
+            unmatched_items.append({"surface": surface, "kind": kind})
+
+    diagnostics: list[dict] = []
+    raw_diagnostics = raw.get("diagnostics")
+    if isinstance(raw_diagnostics, list):
+        for raw_diagnostic in raw_diagnostics:
+            if len(diagnostics) >= _INHERITED_MAX_DIAGNOSTICS:
+                break
+            if not isinstance(raw_diagnostic, dict):
+                continue
+            code = _inherited_text(
+                raw_diagnostic.get("code"),
+                _INHERITED_REPORT_EXTRA_LIMITS["diagnostic_code"],
+            )
+            if code is None or code not in _INHERITED_DIAGNOSTIC_TEXT:
+                continue
+            # Only the whitelisted code is kept in the note item; internal row
+            # keys stay out of the report-facing structure.
+            diagnostics.append({"code": code})
+
+    item: dict = {
         "label": _INHERITED_ROLE_LABELS[role],
         "status_label": _INHERITED_STATUS[effective_reason],
         "reason_code": effective_reason,
@@ -889,11 +992,100 @@ def _build_inherited_note_item(
         "assertions": assertions,
         "notice": _INHERITED_NOTICE[effective_reason],
     }
+    if unmatched_items:
+        item["unmatched_items"] = unmatched_items
+    if diagnostics:
+        item["diagnostics"] = diagnostics
+    return item
 
 
 def _safe_inherited_display(value: Any) -> str:
+    """Flatten inherited text to one readable display line.
+
+    ``_clean`` first turns line breaks and tabs (including those inside
+    validated multi-line raw table values) into spaces and collapses
+    whitespace runs, so every visible line segment is preserved.  The final
+    filter only drops non-printing control characters that could never come
+    from a validated field.
+    """
     text = _clean(value)
     return "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+
+
+def _inherited_assertion_display_text(assertion: dict) -> str:
+    """Display one assertion: raw header + value + unit when a header exists."""
+    header = _inherited_text(
+        assertion.get("header"), _INHERITED_REPORT_EXTRA_LIMITS["header"]
+    )
+    if header is not None:
+        raw_value = _inherited_raw_value(
+            assertion.get("raw_value"), _INHERITED_TEXT_LIMITS["raw_value"]
+        )
+        unit = _inherited_unit(assertion.get("unit"))
+        if raw_value is not None and unit is not None:
+            header_text = _format_constraint_value(
+                {"attribute": header, "raw_value": raw_value, "unit": unit}
+            )
+            if header_text:
+                return _safe_inherited_display(header_text)
+    # Legacy items without a valid header keep the exact old text path.
+    text = _safe_inherited_display(assertion.get("text"))
+    if not text:
+        text = _safe_inherited_display(_format_constraint_value(assertion))
+    return text
+
+
+def _inherited_unmatched_display_lines(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    rendered: list[str] = []
+    for entry in raw:
+        if len(rendered) >= _INHERITED_MAX_UNMATCHED:
+            break
+        if not isinstance(entry, dict):
+            continue
+        surface = _inherited_text(
+            entry.get("surface"),
+            _INHERITED_REPORT_EXTRA_LIMITS["unmatched_surface"],
+        )
+        kind = entry.get("kind")
+        if (
+            surface is None
+            or not isinstance(kind, str)
+            or kind not in _INHERITED_UNMATCHED_KINDS
+        ):
+            continue
+        rendered.append(
+            "未命中项："
+            f"{_safe_inherited_display(surface)}（当前目标表未找到，未生成断言）"
+        )
+    return rendered
+
+
+def _inherited_diagnostic_display_lines(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    rendered: list[str] = []
+    for entry in raw:
+        if len(rendered) >= _INHERITED_MAX_DIAGNOSTICS:
+            break
+        if not isinstance(entry, dict):
+            continue
+        code = _inherited_text(
+            entry.get("code"), _INHERITED_REPORT_EXTRA_LIMITS["diagnostic_code"]
+        )
+        if code is None:
+            continue
+        description = _INHERITED_DIAGNOSTIC_TEXT.get(code)
+        if description is None:
+            # Unknown diagnostic codes never raise and never echo raw input.
+            rendered.append(f"核对诊断：{_INHERITED_DIAGNOSTIC_FALLBACK}")
+        else:
+            rendered.append(
+                f"核对诊断：{_safe_inherited_display(description)}"
+                f"（{_safe_inherited_display(code)}）"
+            )
+    return rendered
 
 
 def _inherited_display_lines(item: Any) -> list[str]:
@@ -941,9 +1133,7 @@ def _inherited_display_lines(item: Any) -> list[str]:
         for assertion in raw_assertions:
             if not isinstance(assertion, dict):
                 continue
-            text = _safe_inherited_display(assertion.get("text"))
-            if not text:
-                text = _safe_inherited_display(_format_constraint_value(assertion))
+            text = _inherited_assertion_display_text(assertion)
             if not text:
                 continue
             location = _safe_inherited_display(assertion.get("location"))
@@ -951,6 +1141,8 @@ def _inherited_display_lines(item: Any) -> list[str]:
                 lines.append(f"已核实断言：{text}（位置：{location}）")
             else:
                 lines.append(f"已核实断言：{text}")
+    lines.extend(_inherited_unmatched_display_lines(item.get("unmatched_items")))
+    lines.extend(_inherited_diagnostic_display_lines(item.get("diagnostics")))
     if status_label:
         status_line = f"核实状态：{status_label}"
         if notice:

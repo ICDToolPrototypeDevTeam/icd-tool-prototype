@@ -51,6 +51,62 @@
 
 ## 3. 开发记录
 
+### 2026-12-23 章节继承单表证据升级（ADR-014 第一步）
+
+#### 任务目标
+
+按 ADR-014 第一步将章节继承单表证据从“仅唯一行 + 身份列 + 表指针”升级为：同对象全部可信匹配行、通用技术列抽取、合并单元格/占位/重复物理行治理、显式未命中缺口与诊断，并让完整证据进入独立只读模型裁判通道及既有非规范辅助展示；同时冻结已验收的匹配链路与结果，不实施第二步跨表引用追踪。
+
+#### 完成内容
+
+1. 表格内核与需求候选：新增纯表格内核 `table_kernel.py`（表快照、逻辑行、列规格、合并范围裁剪与锚点归属、垂直合并仅传播到逻辑锚行、占位/横幅/表头/重复物理行治理与诊断）和词法/结构候选抽取 `inherited_demands.py`（技术 token、引号字面量、枚举项，不含业务词表），不修改旧严格抽取器语义。
+2. 扩展继承证据抽取：新增 `inherited_evidence.py`，组合多行可信匹配、通用技术列、显式 `inherited_unmatched` 缺口及诊断；对发送者/来源归属、标题注解括号、通用要求前缀/后缀及显式“等”与裸后缀采用封闭通用语法判别，避免把结构成分误报为缺失项；`inherited_scope.py` 的旧抽取保持为匹配基线，仅扩展证据结构默认字段。
+3. 解析与安全投影：`models.py` / `resolver.py` / references `__init__.py` 扩展继承侧车字段并升至 `RESOLVE_VERSION "3"`；同步保留旧严格匹配行基线 `inherited_matching_rows`。`resolution.py` 与 `report_view.py` 对扩展 `raw_value` 允许合法换行/制表符、统一 CRLF/CR、拒绝 NUL/其他控制字符与超长/空白值，并保持旧模式严格校验；`units.py` 仅用严格旧基线构建匹配投影，裁判与报告使用扩展完整行，并对缺少基线的历史产物回退重验。
+4. 独立裁判与展示：新增 `inherited_judge.py`，以固定只读提示段把继承条目、逐行技术字段、未命中缺口和诊断写入 `context["judge"]["inherited"]`，多行值续行安全缩进，单行输出保持字节一致；`aggregate.py`、`prompt_section.py` 接线裁判上下文，`report_view.py` 展示扩展字段，不改变旧条目的展示。
+5. 多代理实施与回归修复：并行实施后针对审查发现修复了发送者归属误报、多行 `raw_value` 在投影/裁判/报告中丢失、带注解标题与通用 schema 语法过报/漏报、历史产物纯边界控制字符可通过旧基线泄漏到匹配等问题；外部测试中两条旧期望按显式“等”与裸无“等”后缀拆分更新。
+6. 范围边界：未修改匹配算法、profile、Labeler、评分、阈值、排序、`match_content`、`reference_match_clues`、`model.auxiliary`、文件解析器及规范聚合/阻断语义；未实施跨表追踪。
+
+#### 新增/修改文件
+
+1. 新增生产文件：`backend/app/v4/references/table_kernel.py`、`inherited_demands.py`、`inherited_evidence.py`、`backend/app/v4/reference_integration/inherited_judge.py`。
+2. 修改生产文件：`backend/app/v4/references/{__init__,models,resolver,inherited_scope}.py`、`backend/app/v4/reference_integration/{aggregate,prompt_section,report_view,resolution,units}.py`。
+3. 测试与证据全部位于工程外：`C:/tmp/icd_inherited_step1_tests/`（9 个测试模块、141 项测试，新增 `test_inherited_multiline_projection.py` 17 项与 `test_inherited_step1_targeted.py` 14 项），`C:/tmp/icd_inherited_step1_verify/`（匹配冻结、真实样本核验脚本、冻结基线及结果日志）；未向仓库新增或修改测试文件。
+4. 文档：`docs/decisions/ADR-014-章节继承证据升级与裁判使用口径.md`、`docs/development/development-log.md`、`CHANGELOG.md`；文档复核后补充 `docs/architecture/current-architecture.md` 的引用解析 A/B 侧模块职责、Step 4 只读继承裁判通道与模块边界约束。过程计划/设计保存在 `docs/superpowers/` 仅作过程记录。
+
+#### 验证方式
+
+1. 外部测试套件：`cd backend && PYTHONIOENCODING=utf-8 PYTHONPATH=".;C:/tmp/icd_inherited_step1_tests" python -m unittest discover -s C:/tmp/icd_inherited_step1_tests -p "test_*.py"`。
+2. 匹配冻结核验：`PYTHONIOENCODING=utf-8 python C:/tmp/icd_inherited_step1_verify/verify_matching_freeze.py`。
+3. 真实样本核验：`PYTHONIOENCODING=utf-8 python C:/tmp/icd_inherited_step1_verify/verify_real_sample.py`。
+4. 代码差异检查：`git diff --check` 与 `git status --porcelain=v1`。
+
+#### 验证结果
+
+1. 外部测试套件通过：`Ran 141 tests in 0.350s`，`OK`（退出码 0）。
+2. 匹配冻结核验通过：退出码 0，耗时 13.887s，`diffs=0`、`all_frozen=True`；真实解析 16 条结果/220 项比较、B 侧 16 个单元/320 个字段、反向匹配 16 份 profile/256 字段及 196 个 profile 键、合成单/多行与非继承上下文/提示词均与冻结基线一致。
+3. 真实样本核验通过：退出码 0，`checks=47 passed=47 failed=0`、`all_passed=True`；T3 表 10 个物理行中治理出 3 个真实行、3 个占位行、3 个空行，新证据覆盖 3 个真实信号及技术列，`inherited_unmatched` 恰好为子需求列出但附件未抄录的 5 个信号项。
+4. `git diff --check` 退出码 0；`git status` 仅包含本次预期生产改动、ADR-014 与过程文档，工程内无测试或结果产物。
+
+#### 遗留问题
+
+1. 第二步通用跨表引用追踪尚未实施，需另开 Issue 按 ADR-014 推进。
+2. 当前样例附件只抄录部分表格（T3 仅 3 个真实信号），完整 8 项信号的验收需使用包含完整表内容的附件。
+3. 尚未进行前后端页面 / Docker 容器端到端手工验收；本分支尚未提交或推送（按约定由用户确认后手动管理 Git/GitHub）。
+4. 仓库内既有忽略目录 `backend/reference_tests/test_resolver_inheritance` 仍固守旧契约（期望 `RESOLVE_VERSION "2"` 与旧继承原因/行数），未修改；当前契约验证以工程外新测试套件为准。
+5. 通用语法仍基于封闭的角色/动词/要求词集合，遇到集合外的特殊角色、动词或生僻复合后缀可能保守报告为待核对项；后续可按真实样本反馈扩展通用集合，不引入样例业务词表。
+6. 真实任务复核遗留（2026-12-23，任务 `ad723b47-b6a5-4be7-a8e8-e51ee45e23e7`，另开 Issue 修复，不在 ADR-014 第一步范围）：
+   - LLM Labeler 输出非确定性：同一输入两次运行的 `hlr_labels.json` 有 20 个条目不同；在匹配代码确定的前提下导致匹配结果漂移。
+   - `main:10 JD_FS_0004_HL_1474` 本次被 Labeler 打上 `bus_types=["A429"]`，触发既有 D2 空总线回落门控 `_select_empty_bus_scope_candidates` 的 `if hlr_prof.bus_types: return None` 短路；尽管 `MessageScopeIndex.resolve` 已能唯一锚定 `FCM_3` 组 10 个正确块，最终仍误判为“待确定”并选中 20 个无关块；临时清空 `bus_types` 后该门可返回正确的 10 个键。建议另开 Issue 泛化调整该门控并评估对其他 profile 的影响，不写死业务词表。
+   - `main:1 JD_FS_0004_HL_2204` 同为 20 个已匹配块，但新结果相比旧基线任务 `08230dcd-d488-4d0f-bf67-f23a13ac65cb` 发生 Top20 组成漂移（如换出 `L031` Beacon、`L346` GPWS_Inhibits 相关块，换入 `L270` TAWS 等块），需另行人工复核。
+   - ADR-014 第一步改动本身已确认生效且不改变匹配；上述问题在独立 Issue 中处理，记录时尚未修复、尚未验证修复。
+
+#### 下一步建议
+
+1. 用户复核本次改动与外部验证结果后，手动提交当前分支并发起 PR。
+2. 另开 Issue 设计并实施第二步跨表引用追踪（深度上限、环路检测、断链/冲突保留）。
+3. 获取完整 8 项信号的样例附件后补做完整验收，并按需做页面端到端验证。
+4. 另开 Issue 修复 Labeler 输出 `bus_types` 触发空总线门控导致 `main:10 HL_1474` 误判及匹配稳定性问题，并复核 `main:1 HL_2204` 组成漂移。
+
 ### 2026-12-22 反向引用支持章节总引用继承
 
 #### 任务目标

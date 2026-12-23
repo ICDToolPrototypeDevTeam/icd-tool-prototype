@@ -407,10 +407,26 @@ _SIDECAR_TEXT_LIMITS: dict[str, int] = {
     "unit": 32,
     "row_key": 256,
     "identity_value": 128,
+    "header": 128,
+    "column_key": 128,
+    "surface": 128,
+    "matched_item": 128,
 }
 _INHERITED_ROLES = frozenset({"explanatory", "referential"})
 _INHERITED_REASONS = frozenset(
     {"INHERITED_ROWS", "INHERITED_PARTIAL", "INHERITED_POINTER_ONLY"}
+)
+_INHERITED_DIAGNOSTIC_CODES = frozenset(
+    {
+        "INHERITED_IDENTITY_CONFLICT",
+        "INHERITED_AMBIGUOUS_MATCH",
+        "INHERITED_TRUNCATED_ROWS",
+        "INHERITED_TRUNCATED_FIELDS",
+        "INHERITED_DUPLICATE_ROWS_COLLAPSED",
+    }
+)
+_INHERITED_DEMAND_KINDS = frozenset(
+    {"technical_token", "quoted_literal", "enumerated_item"}
 )
 _SIDECAR_IDENTITY_FIELDS = (
     "signal",
@@ -433,6 +449,9 @@ _SIDECAR_LOCATOR_STRING_LIMITS = {
 _MAX_INHERITED_ROWS = 100
 _MAX_INHERITED_ASSERTIONS_PER_ROW = 64
 _MAX_INHERITED_ASSERTIONS = 200
+_MAX_INHERITED_UNMATCHED = 50
+_MAX_INHERITED_DIAGNOSTICS = 50
+_MAX_INHERITED_ROW_TEXT_ITEMS = 100
 
 
 def _has_control_chars(value: str) -> bool:
@@ -440,11 +459,38 @@ def _has_control_chars(value: str) -> bool:
 
 
 def _safe_sidecar_text(value: Any, limit: int) -> str | None:
+    """Strict single-line sidecar text: every C0 control and DEL is rejected.
+
+    Used for identifiers, headers, attributes, column keys, units, locators and
+    the legacy (``extended=False``) matching baseline.  Raw table cell values
+    for the new full evidence use ``_safe_sidecar_raw_value`` instead.
+    """
     if not isinstance(value, str) or len(value) > limit:
         return None
     if _has_control_chars(value):
         return None
     cleaned = value.strip()
+    return cleaned or None
+
+
+def _safe_sidecar_raw_value(value: Any, limit: int) -> str | None:
+    """Validate a raw table cell value for the new full inherited evidence.
+
+    Legitimate table cells may span multiple lines.  CRLF and lone CR are
+    normalised to ``\\n``; interior ``\\n`` and ``\\t`` are kept exactly as
+    formatting whitespace (only outer whitespace is stripped).  NUL, every
+    other C0 control (``\\x00-\\x08``, ``\\x0b``, ``\\x0c``, ``\\x0e-\\x1f``)
+    and DEL are rejected, as are non-str, overlong and blank values.  The
+    legacy matching baseline never uses this helper.
+    """
+    if not isinstance(value, str) or len(value) > limit:
+        return None
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    for ch in normalized:
+        code = ord(ch)
+        if code == 127 or (code < 32 and code not in (9, 10)):
+            return None
+    cleaned = normalized.strip()
     return cleaned or None
 
 
@@ -538,11 +584,45 @@ def _safe_inherited_identity(raw: Any) -> dict:
     return identity
 
 
-def _safe_inherited_assertion(raw: Any, target_doc_id: str) -> dict | None:
+def _safe_inherited_text_items(
+    raw: Any, limit_key: str, max_items: int, *, dedupe: bool = True
+) -> list[str]:
+    """Keep only bounded, printable text items from a raw list field."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    limit = _SIDECAR_TEXT_LIMITS[limit_key]
+    items: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(items) >= max_items:
+            break
+        safe = _safe_sidecar_text(item, limit)
+        if safe is None:
+            continue
+        if dedupe:
+            if safe in seen:
+                continue
+            seen.add(safe)
+        items.append(safe)
+    return items
+
+
+def _safe_inherited_assertion(
+    raw: Any, target_doc_id: str, *, extended: bool = True
+) -> dict | None:
     if not isinstance(raw, dict):
         return None
     attribute = _safe_sidecar_text(raw.get("attribute"), _SIDECAR_TEXT_LIMITS["attribute"])
-    raw_value = _safe_sidecar_text(raw.get("raw_value"), _SIDECAR_TEXT_LIMITS["raw_value"])
+    # Only the new full evidence (extended=True) accepts legitimate multi-line
+    # table cell values for raw_value.  Every other field stays strict
+    # single-line, and the legacy matching baseline (extended=False) keeps the
+    # exact old _safe_sidecar_text behaviour (newline rejected).
+    raw_value_parser = (
+        _safe_sidecar_raw_value if extended else _safe_sidecar_text
+    )
+    raw_value = raw_value_parser(
+        raw.get("raw_value"), _SIDECAR_TEXT_LIMITS["raw_value"]
+    )
     if attribute is None or raw_value is None:
         return None
     raw_unit = raw.get("unit")
@@ -557,15 +637,31 @@ def _safe_inherited_assertion(raw: Any, target_doc_id: str) -> dict | None:
     locator = _safe_sidecar_locator(raw.get("locator"))
     if locator is None or locator.get("doc_id") != target_doc_id:
         return None
-    return {
+    out = {
         "attribute": attribute,
         "raw_value": raw_value,
         "unit": unit,
         "locator": locator,
     }
+    if not extended:
+        # Legacy baseline rows must keep their exact old shape.
+        return out
+    # Optional new fields: invalid values are dropped without invalidating
+    # the legacy-required fields, and absent values never become empty keys.
+    header = _safe_sidecar_text(raw.get("header"), _SIDECAR_TEXT_LIMITS["header"])
+    if header is not None:
+        out["header"] = header
+    column_key = _safe_sidecar_text(
+        raw.get("column_key"), _SIDECAR_TEXT_LIMITS["column_key"]
+    )
+    if column_key is not None:
+        out["column_key"] = column_key
+    return out
 
 
-def _safe_inherited_rows(raw_rows: Any, target_doc_id: str) -> tuple[list[dict], bool]:
+def _safe_inherited_rows(
+    raw_rows: Any, target_doc_id: str, *, extended: bool = True
+) -> tuple[list[dict], bool]:
     if not isinstance(raw_rows, (list, tuple)):
         return [], False
     rows: list[dict] = []
@@ -594,7 +690,9 @@ def _safe_inherited_rows(raw_rows: Any, target_doc_id: str) -> tuple[list[dict],
             ):
                 dropped = True
                 break
-            assertion = _safe_inherited_assertion(raw_assertion, target_doc_id)
+            assertion = _safe_inherited_assertion(
+                raw_assertion, target_doc_id, extended=extended
+            )
             if assertion is None:
                 dropped = True
                 continue
@@ -603,14 +701,80 @@ def _safe_inherited_rows(raw_rows: Any, target_doc_id: str) -> tuple[list[dict],
         if not row_assertions:
             dropped = True
             continue
-        rows.append(
-            {
-                "row_key": row_key,
-                "identity": _safe_inherited_identity(raw_row.get("identity")),
-                "assertions": row_assertions,
-            }
-        )
+        safe_row: dict = {
+            "row_key": row_key,
+            "identity": _safe_inherited_identity(raw_row.get("identity")),
+            "assertions": row_assertions,
+        }
+        if extended:
+            matched_items = _safe_inherited_text_items(
+                raw_row.get("matched_items"),
+                "matched_item",
+                _MAX_INHERITED_ROW_TEXT_ITEMS,
+            )
+            if matched_items:
+                safe_row["matched_items"] = matched_items
+            source_row_keys = _safe_inherited_text_items(
+                raw_row.get("source_row_keys"),
+                "row_key",
+                _MAX_INHERITED_ROW_TEXT_ITEMS,
+            )
+            if source_row_keys:
+                safe_row["source_row_keys"] = source_row_keys
+        rows.append(safe_row)
     return rows, dropped
+
+
+def _safe_inherited_matching_rows(raw_rows: Any, target_doc_id: str) -> list[dict]:
+    """Sanitize legacy baseline rows for matching; old row shape only."""
+    rows, _dropped = _safe_inherited_rows(
+        raw_rows, target_doc_id, extended=False
+    )
+    return rows
+
+
+def _safe_inherited_unmatched(raw: Any) -> list[dict]:
+    """Keep bounded, whitelisted demand candidates that found no table row."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    items: list[dict] = []
+    for entry in raw:
+        if len(items) >= _MAX_INHERITED_UNMATCHED:
+            break
+        if not isinstance(entry, dict):
+            continue
+        surface = _safe_sidecar_text(
+            entry.get("surface"), _SIDECAR_TEXT_LIMITS["surface"]
+        )
+        kind = entry.get("kind")
+        if (
+            surface is None
+            or not isinstance(kind, str)
+            or kind not in _INHERITED_DEMAND_KINDS
+        ):
+            continue
+        items.append({"surface": surface, "kind": kind})
+    return items
+
+
+def _safe_inherited_diagnostics(raw: Any) -> list[dict]:
+    """Keep bounded diagnostics with a fixed code whitelist and safe row keys."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    items: list[dict] = []
+    for entry in raw:
+        if len(items) >= _MAX_INHERITED_DIAGNOSTICS:
+            break
+        if not isinstance(entry, dict):
+            continue
+        code = entry.get("code")
+        if not isinstance(code, str) or code not in _INHERITED_DIAGNOSTIC_CODES:
+            continue
+        row_keys = _safe_inherited_text_items(
+            entry.get("row_keys"), "row_key", _MAX_INHERITED_ROW_TEXT_ITEMS
+        )
+        items.append({"code": code, "row_keys": row_keys})
+    return items
 
 
 def _safe_inherited_scope(raw_scope: Any) -> list[str]:
@@ -643,6 +807,16 @@ def _safe_inherited_ref(ref: dict) -> dict | None:
     reason_raw = ref.get("reason_code")
     reason = reason_raw.strip() if isinstance(reason_raw, str) else ""
     rows, dropped = _safe_inherited_rows(ref.get("inherited_rows"), target_doc_id)
+    # Baseline matching rows are validated separately from the new full rows.
+    # Only the key presence distinguishes a new artifact (explicit key, even
+    # empty/malformed -> fail closed as []) from a legacy artifact (key absent
+    # -> units falls back to legacy inherited_rows).
+    has_matching_rows = "inherited_matching_rows" in ref
+    matching_rows = (
+        _safe_inherited_matching_rows(ref.get("inherited_matching_rows"), target_doc_id)
+        if has_matching_rows
+        else None
+    )
     if reason == "INHERITED_POINTER_ONLY":
         effective_reason = "INHERITED_POINTER_ONLY"
         rows = []
@@ -667,6 +841,16 @@ def _safe_inherited_ref(ref: dict) -> dict | None:
     }
     if rows:
         out["inherited_rows"] = rows
+    if has_matching_rows:
+        # Never cleared or downgraded by the new full rows/reason code:
+        # this is the frozen D1/D2 matching baseline.
+        out["inherited_matching_rows"] = matching_rows
+    unmatched = _safe_inherited_unmatched(ref.get("inherited_unmatched"))
+    if unmatched:
+        out["inherited_unmatched"] = unmatched
+    diagnostics = _safe_inherited_diagnostics(ref.get("inherited_diagnostics"))
+    if diagnostics:
+        out["inherited_diagnostics"] = diagnostics
     return out
 
 

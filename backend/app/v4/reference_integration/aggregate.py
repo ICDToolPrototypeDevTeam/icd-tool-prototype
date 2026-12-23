@@ -7,7 +7,9 @@ case / match row / consensus row, enforces the §5.6 gate so unverified gaps can
 never be hidden by a consensus vote, and recomputes safe statistics.
 
 No ``report`` content is read here; ``final_analysis`` and notes only use the
-model view, coverage ledger and safe reason codes.
+model view, coverage ledger and safe reason codes.  Inherited evidence in the
+read-only ``judge.inherited`` channel is merged only into that channel and
+never into ``model.*``, gaps, status or coverage.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ from app.v4.models import (
     ReverseCase,
     ReverseMatchOutput,
 )
+from app.v4.reference_integration.inherited_judge import merge_judge_entries
 from app.v4.reference_integration.prompt_section import (
     reference_context_for_case,
     render_reference_gap_summary,
@@ -416,7 +419,17 @@ def _merge_reference_context(
         and not extra_gap_codes
         and contexts[0].get("coverage") == ledger
     ):
-        return copy.deepcopy(contexts[0])
+        fast_context = copy.deepcopy(contexts[0])
+        # The single-context fast path must normalise the read-only judge
+        # channel exactly like the multi-context merge below: stable
+        # first-seen de-duplication, deep copies only, and no judge key when
+        # no dict entry survives.  All other fields stay untouched.
+        merged_judge = merge_judge_entries(contexts)
+        if merged_judge:
+            fast_context["judge"] = merged_judge
+        else:
+            fast_context.pop("judge", None)
+        return fast_context
     normative: list[dict] = []
     auxiliary: list[dict] = []
     gaps: list[dict] = []
@@ -449,7 +462,10 @@ def _merge_reference_context(
         | {_safe_code(code) for code in (ledger.get("gap_codes") or [])}
         | {_safe_code(code) for code in extra_gap_codes}
     )
-    return {
+    # Inherited judge evidence is merged only into its own read-only channel:
+    # it never enters model.*, annotations, gaps, status or coverage.
+    merged_judge = merge_judge_entries(contexts)
+    merged_context: dict = {
         "req_key": req_key,
         "unit_key": req_key,
         "group_id": "merged",
@@ -463,6 +479,9 @@ def _merge_reference_context(
         "coverage": copy.deepcopy(ledger),
         "gap_codes": gap_codes,
     }
+    if merged_judge:
+        merged_context["judge"] = merged_judge
+    return merged_context
 
 
 def _external_coverage_codes(coverage: Any, req_key: str) -> list[str]:

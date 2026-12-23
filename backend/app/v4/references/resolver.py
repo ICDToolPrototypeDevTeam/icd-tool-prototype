@@ -440,7 +440,12 @@ class Resolver:
         raw_content: str | None = None,
     ) -> None:
         """Append sidecar-only inherited refs; canonical fields stay untouched."""
-        from .inherited_scope import extract_inherited_evidence
+        from .inherited_evidence import (
+            extract_inherited_evidence as extract_full_inherited_evidence,
+        )
+        from .inherited_scope import (
+            extract_inherited_evidence as extract_matching_inherited_evidence,
+        )
         from .section_inheritance import extract_subject_mentions
 
         if raw_content is None:
@@ -478,7 +483,18 @@ class Resolver:
                 if mention.subject.direction
                 else binding.subject
             )
-            evidence = extract_inherited_evidence(
+            # Two independent extractions over the same table block: the
+            # legacy strict extractor is kept verbatim as the matching
+            # baseline (``inherited_matching_rows``); the new strategy yields
+            # the full multi-row / all-column evidence for judge and report.
+            matching = extract_matching_inherited_evidence(
+                block=block,
+                text=raw_content,
+                subject=effective_subject,
+                attribute_scope=attribute_scope,
+                unmapped_attributes=unmapped,
+            )
+            evidence = extract_full_inherited_evidence(
                 block=block,
                 text=raw_content,
                 subject=effective_subject,
@@ -505,6 +521,9 @@ class Resolver:
                         "direction": effective_subject.direction,
                     },
                     inherited_rows=list(evidence.rows),
+                    inherited_matching_rows=list(matching.rows),
+                    inherited_unmatched=list(evidence.unmatched_items),
+                    inherited_diagnostics=list(evidence.diagnostics),
                 )
             )
             seen_targets.add(target_key)

@@ -19,11 +19,15 @@ from app.v4.models import HLRRequirement, HLROutput
 from app.v4.reference_integration.inherited_clues import (
     extract_inherited_match_clues,
 )
+from app.v4.reference_integration.inherited_judge import build_judge_entries
 from app.v4.reference_integration.keys import req_internal_key
 from app.v4.reference_integration.options import normalize_reference_options
 from app.v4.reference_integration.resolution import (
     ReferenceAdapterError,
-    _SIDECAR_IDENTITY_FIELDS,
+    _safe_inherited_diagnostics,
+    _safe_inherited_from,
+    _safe_inherited_rows,
+    _safe_inherited_unmatched,
     _safe_locator_fields,
     _safe_ref,
     _safe_sidecar_locator,
@@ -590,6 +594,49 @@ def _evidence_for_group(
     return all_evidence, False
 
 
+def _inherited_matching_rows(
+    ref: dict, target_doc_id: str | None = None
+) -> list[dict]:
+    """Return only the legacy D1/D2 baseline rows for matching projection.
+
+    New artifacts always carry the explicit ``inherited_matching_rows`` key
+    (possibly empty) produced by the legacy strict extractor.  Only legacy
+    artifacts that genuinely lack that key fall back to ``inherited_rows``.
+    A present but malformed value fails closed instead of falling back to the
+    new full evidence rows.
+
+    The fallback is re-validated with the strict legacy whitelist
+    (``extended=False``), because ``inherited_rows`` for the new evidence
+    channel now accepts legitimate multi-line/tab raw cell values.  Without
+    this strict pass those values would newly leak into model auxiliary,
+    reference_match_clues or match_content for legacy artifacts, changing the
+    frozen matching projection.  Judge/report projection of the extended rows
+    is unaffected.
+    """
+    if "inherited_matching_rows" in ref:
+        raw_rows = ref.get("inherited_matching_rows")
+        if not isinstance(raw_rows, (list, tuple)):
+            return []
+        return [row for row in raw_rows if isinstance(row, dict)]
+    raw_rows = ref.get("inherited_rows")
+    if not isinstance(raw_rows, (list, tuple)):
+        return []
+    if not isinstance(target_doc_id, str) or not target_doc_id:
+        candidates = ref.get("candidates")
+        if isinstance(candidates, (list, tuple)) and candidates:
+            candidate = _safe_sidecar_locator(candidates[0])
+            if isinstance(candidate, dict) and isinstance(
+                candidate.get("doc_id"), str
+            ):
+                target_doc_id = candidate["doc_id"]
+    if not isinstance(target_doc_id, str) or not target_doc_id:
+        return []
+    rows, _dropped = _safe_inherited_rows(
+        raw_rows, target_doc_id, extended=False
+    )
+    return rows
+
+
 def _build_unit_context(
     *,
     result: dict,
@@ -814,8 +861,11 @@ def _build_unit_context(
     # Inherited sidecar refs are a separate, non-blocking information channel:
     # they never enter process_evidence(), coverage, critical flags or gaps.
     # Only explanatory verified rows/partial rows may add model auxiliary
-    # constraints, and only report-permitted targets produce report items.
+    # constraints from the legacy baseline rows, only report-permitted targets
+    # produce report items, and only model-permitted refs with legal metadata
+    # and evidence build the read-only judge channel below.
     report_inherited: list[dict] = []
+    judge_refs: list[dict] = []
     for ref in inherited_refs:
         role = ref.get("role")
         reason_code = ref.get("reason_code")
@@ -827,24 +877,14 @@ def _build_unit_context(
             "INHERITED_POINTER_ONLY",
         ):
             continue
-        source_raw = ref.get("inherited_from")
-        if not isinstance(source_raw, dict):
-            continue
-        source: dict[str, str] = {}
-        source_valid = True
-        for key in (
-            "source_req_key",
-            "source_hlr_id",
-            "source_ref_id",
-            "subject",
-            "direction",
-        ):
-            value = source_raw.get(key)
-            if not isinstance(value, str) or not value:
-                source_valid = False
-                break
-            source[key] = value
-        if not source_valid:
+        # Align the source-metadata gate with resolution._safe_inherited_from
+        # (the whitelist used by the sanitizer, judge builder and report view):
+        # the four identity fields must be non-empty printable strings and
+        # ``direction`` must be a string.  The empty string is valid and means
+        # undirected; any other non-standard direction string normalises to
+        # "" exactly like the sanitizer.
+        source = _safe_inherited_from(ref.get("inherited_from"))
+        if source is None:
             continue
         raw_candidates = ref.get("candidates")
         if not isinstance(raw_candidates, list) or not raw_candidates:
@@ -858,22 +898,28 @@ def _build_unit_context(
             perm = {"name": "", "model_allowed": False, "report_allowed": False}
         model_allowed = perm.get("model_allowed") is True
         report_allowed = perm.get("report_allowed") is True
+        # Read-only judge projection (ADR-014 step 1): the new full inherited
+        # evidence reaches only context["judge"]["inherited"], never model.*,
+        # reference_match_clues or match_content.  Whether report projection
+        # runs below is independent (report_allowed only).
+        if model_allowed:
+            judge_refs.append(ref)
         raw_rows = ref.get("inherited_rows")
         if not isinstance(raw_rows, list):
             raw_rows = []
-        if (
-            role == "explanatory"
-            and model_allowed
-            and reason_code in ("INHERITED_ROWS", "INHERITED_PARTIAL")
-            and raw_rows
-        ):
-            for clue in extract_inherited_match_clues(raw_rows):
+        # Matching freeze (ADR-014 step 1): match clues and model auxiliary
+        # constraints are projected ONLY from the legacy baseline rows.  The
+        # new full rows/unmatched/diagnostics never enter model auxiliary,
+        # reference_match_clues or match_content.  Whether projection applies
+        # depends only on role, model permission and baseline rows - not on
+        # the new reason code or new full rows.
+        matching_rows = _inherited_matching_rows(ref, doc_id)
+        if role == "explanatory" and model_allowed and matching_rows:
+            for clue in extract_inherited_match_clues(matching_rows):
                 if clue not in inherited_match_clues:
                     inherited_match_clues.append(clue)
             inherited_subject = f"{source['subject']}（章节继承）"
-            for row in raw_rows:
-                if not isinstance(row, dict):
-                    continue
+            for row in matching_rows:
                 assertions = row.get("assertions")
                 if not isinstance(assertions, list):
                     continue
@@ -904,75 +950,46 @@ def _build_unit_context(
             continue
         safe_rows: list[dict] = []
         if reason_code != "INHERITED_POINTER_ONLY":
-            for row in raw_rows:
-                if not isinstance(row, dict):
-                    continue
-                row_key = row.get("row_key")
-                if not isinstance(row_key, str) or not row_key:
-                    continue
-                identity: dict = {}
-                raw_identity = row.get("identity")
-                if isinstance(raw_identity, dict):
-                    for key in _SIDECAR_IDENTITY_FIELDS:
-                        value = raw_identity.get(key)
-                        if isinstance(value, str) and value:
-                            identity[key] = value
-                safe_assertions: list[dict] = []
-                assertions = row.get("assertions")
-                if not isinstance(assertions, list):
-                    continue
-                for assertion in assertions:
-                    if not isinstance(assertion, dict):
-                        continue
-                    attribute = assertion.get("attribute")
-                    raw_value = assertion.get("raw_value")
-                    unit = assertion.get("unit")
-                    if (
-                        not isinstance(attribute, str)
-                        or not attribute
-                        or not isinstance(raw_value, str)
-                        or not raw_value
-                        or not isinstance(unit, str)
-                    ):
-                        continue
-                    locator = _safe_sidecar_locator(assertion.get("locator"))
-                    if locator is None:
-                        continue
-                    safe_assertions.append(
-                        {
-                            "attribute": attribute,
-                            "raw_value": raw_value,
-                            "unit": unit,
-                            "locator": locator,
-                        }
-                    )
-                if not safe_assertions:
-                    continue
-                safe_rows.append(
-                    {
-                        "row_key": row_key,
-                        "identity": identity,
-                        "assertions": safe_assertions,
-                    }
+            # Report-only auxiliary projection: whitelist rows and keep the
+            # optional raw header / column key / matched items so the report
+            # can show technical headers.  Pointer-only never yields rows.
+            # Validation is repeated here against the target document; all
+            # invalid content is dropped silently and bounded by Task 5 limits.
+            safe_rows, _rows_dropped = _safe_inherited_rows(
+                raw_rows, doc_id, extended=True
+            )
+        report_item: dict = {
+            "role": role,
+            "reason_code": reason_code,
+            "source": {
+                key: source[key]
+                for key in (
+                    "source_req_key",
+                    "source_hlr_id",
+                    "source_ref_id",
+                    "subject",
+                    "direction",
                 )
-        report_inherited.append(
-            {
-                "role": role,
-                "reason_code": reason_code,
-                "source": {
-                    key: source[key]
-                    for key in (
-                        "source_req_key",
-                        "source_hlr_id",
-                        "source_ref_id",
-                        "subject",
-                        "direction",
-                    )
-                },
-                "target_locator": target_locator,
-                "rows": safe_rows,
-            }
-        )
+            },
+            "target_locator": target_locator,
+            "rows": safe_rows,
+        }
+        # Unmatched items and extraction diagnostics are non-normative report
+        # auxiliary notes.  They are attached only when report is allowed and
+        # only when non-empty, so legacy report items keep their exact shape.
+        unmatched_items = _safe_inherited_unmatched(ref.get("inherited_unmatched"))
+        if unmatched_items:
+            report_item["unmatched_items"] = unmatched_items
+        diagnostics = _safe_inherited_diagnostics(ref.get("inherited_diagnostics"))
+        if diagnostics:
+            report_item["diagnostics"] = diagnostics
+        report_inherited.append(report_item)
+
+    # Judge channel is built independently from the report projection and is
+    # written only when at least one authorised inherited entry has evidence.
+    judge_entries = (
+        build_judge_entries(judge_refs, perm_map) if judge_refs else []
+    )
 
     # match_text is a matching clue only: include only when every referenced
     # source document is model-permitted.  It is never stored in the context.
@@ -1020,6 +1037,8 @@ def _build_unit_context(
             | set(ledger.get("gap_codes") or [])
         ),
     }
+    if judge_entries:
+        context["judge"] = {"inherited": judge_entries}
     clue_info = [{"match_clue": match_clue}] if match_clue else []
     return context, clue_info, inherited_match_clues
 
@@ -1123,6 +1142,37 @@ def build_reference_units(
             for raw_ref in raw_refs:
                 safe_ref = _safe_ref(raw_ref)
                 if safe_ref is not None:
+                    # Matching freeze provenance for a genuine legacy artifact
+                    # (raw baseline key absent): derive its strict legacy
+                    # baseline from the raw rows before the extended sanitizer
+                    # strips outer whitespace.  Otherwise a boundary tab or
+                    # newline that hid behind that stripping would pass the
+                    # strict re-check in _inherited_matching_rows and newly
+                    # enter model auxiliary / match_content.  Only this internal
+                    # cleaned copy receives the synthesized baseline; the raw
+                    # resolution and _safe_ref output shape stay unchanged.
+                    if (
+                        isinstance(raw_ref, dict)
+                        and "inherited_from" in safe_ref
+                        and "inherited_matching_rows" not in raw_ref
+                    ):
+                        safe_candidates = safe_ref.get("candidates")
+                        candidate = (
+                            _safe_sidecar_locator(safe_candidates[0])
+                            if isinstance(safe_candidates, list)
+                            and safe_candidates
+                            else None
+                        )
+                        if isinstance(candidate, dict):
+                            legacy_rows, _legacy_dropped = _safe_inherited_rows(
+                                raw_ref.get("inherited_rows"),
+                                candidate["doc_id"],
+                                extended=False,
+                            )
+                            safe_ref = {
+                                **safe_ref,
+                                "inherited_matching_rows": legacy_rows,
+                            }
                     cleaned_refs.append(safe_ref)
         results.append({**raw_result, "refs": cleaned_refs})
     requirements = baseline_hlr_out.requirements

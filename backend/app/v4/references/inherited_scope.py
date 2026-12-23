@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from .scope import (
@@ -83,6 +83,11 @@ _NUMERIC_QUALIFIER_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 class InheritedEvidence:
     reason_code: str
     rows: list[dict[str, Any]]
+    # Optional sidecar detail added by the ADR-014 single-table strategy
+    # (``inherited_evidence.py``).  The legacy strict extractor never fills
+    # them; they default to empty lists so its output stays unchanged.
+    unmatched_items: list[dict[str, Any]] = field(default_factory=list)
+    diagnostics: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

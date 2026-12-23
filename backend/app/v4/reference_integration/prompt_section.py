@@ -1,15 +1,22 @@
 # -*- coding: utf-8 -*-
 """Safe reference prompt section shared by reverse judge / review / re-review.
 
-Only the ``model`` view and coverage ledger from the unit reference context are
-rendered.  ``report`` data is deliberately ignored here because it may contain
-source names or raw values that are not model-authorized.  Empty or missing
-contexts render to an empty string so the no-reference path stays byte-for-byte
-unchanged.
+Only the ``model`` view, the read-only ``judge.inherited`` entries and the
+coverage ledger from the unit reference context are rendered.  ``report`` data
+is deliberately ignored here because it may contain source names or raw values
+that are not model-authorized.  Empty or missing contexts render to an empty
+string so the no-reference path stays byte-for-byte unchanged; contexts without
+valid ``judge.inherited`` entries render exactly as before.
 """
 from __future__ import annotations
 
 from typing import Any
+
+from app.v4.reference_integration.inherited_judge import (
+    JUDGE_FIXED_NOTICE,
+    JUDGE_SECTION_TITLE,
+    render_inherited_judge_lines,
+)
 
 SECTION_TITLE = "## 引用证据约束与未决项"
 
@@ -248,6 +255,22 @@ def render_reference_prompt_section(context: dict | None) -> str:
         parts.extend(f"- {item}" for item in auxiliary)
     else:
         parts.append("- 无")
+
+    # Read-only inherited judge channel (ADR-014 step 1).  Rendered only when
+    # judge.inherited has valid entries; otherwise the output below is
+    # byte-for-byte identical to the pre-existing section.
+    judge = context.get("judge")
+    inherited_judge = judge.get("inherited") if isinstance(judge, dict) else None
+    judge_lines = (
+        render_inherited_judge_lines(inherited_judge)
+        if isinstance(inherited_judge, list) and inherited_judge
+        else []
+    )
+    if judge_lines:
+        parts.append("")
+        parts.append(JUDGE_SECTION_TITLE)
+        parts.append(JUDGE_FIXED_NOTICE)
+        parts.extend(judge_lines)
 
     gaps = _context_gaps(context)
     parts.append("")
