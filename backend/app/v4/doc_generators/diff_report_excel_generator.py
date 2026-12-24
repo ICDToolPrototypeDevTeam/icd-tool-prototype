@@ -49,6 +49,8 @@ from app.v4.doc_generators.diff_report_excel_common import (
     ReportRow,
 )
 from app.v4.models import ReverseCase
+from app.v4.reference_integration.report_sheet import append_reference_sheet
+from app.v4.reference_integration.report_view import strip_reference_sections
 
 _MODEL_DISPLAY = {
     "deepseek": "DeepSeek",
@@ -62,6 +64,23 @@ _STATUS_DESCRIPTIONS = [
     ("待确认", "SWHLR 与 EoICD 之间存在模糊或不确定的对应关系，或匹配的 EoICD Block 与 SWHLR 内容不直接相关，需人工审查。"),
     ("无匹配", "匹配阶段未在 EoICD 中找到对应的信号定义，可能为 SWHLR 超出 EoICD 范围的内容，需人工确认。"),
 ]
+
+# Used only when the task carries reference notes: the comparison scope then
+# covers both the SWHLR body and verified technical content of referenced files.
+_REFERENCE_STATUS_DESCRIPTIONS = [
+    ("已覆盖", "SWHLR 正文及引用文件技术内容中明确声明了与 EoICD 定义一致的技术内容，EoICD 接口要求在 SWHLR 正文及引用文件技术内容中正确落实。"),
+    ("不一致", "SWHLR 正文及引用文件技术内容中的声明与 EoICD 定义存在矛盾，如数据类型、位含义、方向、数值范围等不一致，需要修正。"),
+    ("待确认", "SWHLR 正文及引用文件技术内容与 EoICD 之间存在模糊或不确定的对应关系，或匹配的 EoICD Block 与 SWHLR 正文及引用文件技术内容不直接相关，需人工审查。"),
+    ("无匹配", "匹配阶段未在 EoICD 中找到对应的信号定义，可能为 SWHLR 超出 EoICD 范围的内容，需人工确认。"),
+]
+
+
+def _status_descriptions_for(has_reference: bool) -> list[tuple[str, str]]:
+    """Return the status wording matching the report's comparison scope."""
+    if has_reference:
+        return _REFERENCE_STATUS_DESCRIPTIONS
+    return _STATUS_DESCRIPTIONS
+
 
 _STAR_LEVELS = [
     ("5", "完全共识", "3 个模型判断完全一致，无字段级别分歧"),
@@ -96,7 +115,9 @@ def _load_hlr_metadata(report_dir: Path) -> tuple[dict[str, dict], list[dict]]:
 
     match_data = json.loads(match_path.read_text(encoding="utf-8"))
     for item in match_data.get("results", []):
-        hlr_lookup[item.get("hlr_id", "")] = item
+        # Duplicate requirement ids are legal; rows are aligned by order/case_id,
+        # never by this lookup.  Keep the first entry instead of overwriting it.
+        hlr_lookup.setdefault(item.get("hlr_id", ""), item)
         if item.get("match_type") in ("已匹配", "待确定"):
             ai_matched.append(item)
     return hlr_lookup, ai_matched
@@ -123,6 +144,7 @@ def _write_single_summary(
     generated_at: str,
     total_tokens: Optional[int],
     system_name: str,
+    has_reference: bool = False,
 ) -> None:
     ws.sheet_view.showGridLines = False
     widths = (24, 12, 12, 60, 18, 18, 12)
@@ -142,7 +164,7 @@ def _write_single_summary(
         last_column=7,
     )
     row = write_section(ws, row, "判定分类说明", 7)
-    for label, desc in _STATUS_DESCRIPTIONS:
+    for label, desc in _status_descriptions_for(has_reference):
         row = _write_label_desc(ws, row, label, desc, 7)
 
     row = write_section(ws, row, "判定结果概览", 7)
@@ -179,6 +201,7 @@ def _write_consensus_summary(
     generated_at: str,
     total_tokens: Optional[int],
     system_name: str,
+    has_reference: bool = False,
 ) -> None:
     ws.sheet_view.showGridLines = False
     widths = (12, 24, 12, 70, 20, 20, 20, 20, 12)
@@ -204,6 +227,13 @@ def _write_consensus_summary(
         "1 个 Review Agent 对结果综合给出星级评价。"
     )
     row = write_text_row(ws, row, overview, last_column=9)
+
+    # Legacy no-reference consensus summary had no classification section.
+    # Show the reference-aware scope wording only for reference-bearing tasks.
+    if has_reference:
+        row = write_section(ws, row, "判定分类说明", 9)
+        for label, desc in _status_descriptions_for(True):
+            row = _write_label_desc(ws, row, label, desc, 9)
 
     row = write_section(ws, row, "判定分布", 9)
     counts = Counter(normalize_status(item.status) for item in rows)
@@ -265,11 +295,32 @@ def _build_single_rows(
     model: str,
     cases: Optional[list[ReverseCase]],
     consensus_path: Optional[Path],
+    reference_notes=None,
 ) -> tuple[list[ReportRow], str]:
     data = json.loads(reverse_report_path.read_text(encoding="utf-8"))
     generated_at = str(data.get("generated_at", "N/A"))
     results = data.get("results", [])
     _hlr_lookup, ai_matched_hlrs = _load_hlr_metadata(reverse_report_path.parent)
+
+    match_results: list[dict] = []
+    match_path = reverse_report_path.parent / "reverse_matches.json"
+    if match_path.exists():
+        try:
+            match_results = json.loads(match_path.read_text(encoding="utf-8")).get(
+                "results", []
+            ) or []
+        except Exception:  # noqa: BLE001 — 报告仍可生成，仅缺顺序对齐信息
+            match_results = []
+    indexed_matched = [
+        (ordinal, item)
+        for ordinal, item in enumerate(match_results)
+        if isinstance(item, dict) and item.get("match_type") in ("已匹配", "待确定")
+    ]
+    indexed_unmatched = [
+        (ordinal, item)
+        for ordinal, item in enumerate(match_results)
+        if isinstance(item, dict) and item.get("match_type") == "无匹配"
+    ]
 
     consensus_by_case: dict[str, dict] = {}
     if consensus_path is not None and consensus_path.exists():
@@ -289,6 +340,7 @@ def _build_single_rows(
     }
 
     rows: list[ReportRow] = []
+    no_match_counter = 0
     for result in results:
         case_id = str(result.get("case_id") or "")
         if case_id.startswith("REV-"):
@@ -296,14 +348,20 @@ def _build_single_rows(
                 index = int(case_id.split("-")[1]) - 1
             except (IndexError, ValueError):
                 index = -1
+            match_ordinal = index
+            match_item = None
+            if 0 <= index < len(indexed_matched):
+                match_ordinal, match_item = indexed_matched[index]
             hlr_info = ai_matched_hlrs[index] if 0 <= index < len(ai_matched_hlrs) else {}
+            if match_item is None and 0 <= index < len(match_results):
+                match_item = match_results[index]
             model_result = (
                 result.get("match_evidence", {})
                 .get("model_results", {})
                 .get(model, {})
             )
             status = normalize_status(str(model_result.get("coverage_status") or ""))
-            analysis = str(model_result.get("analysis") or "")
+            analysis = strip_reference_sections(model_result.get("analysis") or "")
             confidence = float(model_result.get("confidence") or 0)
             hlr_id = str(hlr_info.get("hlr_id") or result.get("hlr_id") or "")
             hlr_content = str(hlr_info.get("hlr_content") or result.get("hlr_content") or "")
@@ -336,13 +394,25 @@ def _build_single_rows(
                 )
             )
         elif case_id.startswith("NOMATCH-"):
+            match_ordinal = -1
+            if no_match_counter < len(indexed_unmatched):
+                match_ordinal, _ = indexed_unmatched[no_match_counter]
+            else:
+                try:
+                    candidate = int(case_id.split("-")[1]) - 1
+                except (IndexError, ValueError):
+                    candidate = -1
+                if 0 <= candidate < len(indexed_unmatched):
+                    match_ordinal = indexed_unmatched[candidate][0]
+            no_match_counter += 1
+            analysis = strip_reference_sections(result.get("analysis") or "")
             rows.append(
                 ReportRow(
                     case_id=case_id,
                     hlr_id=str(result.get("hlr_id") or ""),
                     hlr_content=str(result.get("hlr_content") or ""),
                     status="无匹配",
-                    analysis=str(result.get("analysis") or ""),
+                    analysis=analysis,
                     confidence=0.0,
                 )
             )
@@ -354,6 +424,7 @@ def _build_consensus_rows(
     consensus_path: Path,
     match_path: Path,
     cases: Optional[list[ReverseCase]],
+    reference_notes=None,
 ) -> tuple[list[ReportRow], dict, dict, str]:
     consensus_data = json.loads(consensus_path.read_text(encoding="utf-8"))
     match_data = json.loads(match_path.read_text(encoding="utf-8"))
@@ -363,12 +434,14 @@ def _build_consensus_rows(
     consensus_summary = consensus_data.get("summary", {}) or {}
 
     case_match_map: dict[str, dict] = {}
+    case_match_ordinal: dict[str, int] = {}
     match_index = 0
-    for match_result in match_results:
-        if match_result.get("match_type") in ("已匹配", "待确定"):
+    for match_ordinal, match_result in enumerate(match_results):
+        if isinstance(match_result, dict) and match_result.get("match_type") in ("已匹配", "待确定"):
             if match_index < len(consensus_results):
                 case_id = str(consensus_results[match_index].get("case_id") or "")
                 case_match_map[case_id] = match_result
+                case_match_ordinal[case_id] = match_ordinal
                 match_index += 1
 
     case_blocks = {
@@ -377,9 +450,11 @@ def _build_consensus_rows(
     }
 
     rows: list[ReportRow] = []
-    for consensus_result in consensus_results:
+    for consensus_index, consensus_result in enumerate(consensus_results):
         case_id = str(consensus_result.get("case_id") or "")
         match_result = case_match_map.get(case_id, {})
+        match_ordinal = case_match_ordinal.get(case_id, consensus_index)
+        analysis = strip_reference_sections(consensus_result.get("final_analysis") or "")
         status = normalize_status(str(consensus_result.get("final_coverage_status") or ""))
         stars = int(consensus_result.get("star_rating") or 0)
         agreement = str(consensus_result.get("agreement_level") or "")
@@ -395,7 +470,7 @@ def _build_consensus_rows(
                 hlr_id=str(match_result.get("hlr_id") or ""),
                 hlr_content=str(match_result.get("hlr_content") or ""),
                 status=status,
-                analysis=str(consensus_result.get("final_analysis") or ""),
+                analysis=analysis,
                 confidence=float(consensus_result.get("confidence") or 0),
                 blocks=blocks_from_profiles(case_blocks.get(case_id, [])),
                 inconsistent_attributes=attributes,
@@ -407,19 +482,20 @@ def _build_consensus_rows(
             )
         )
 
-    for match_result in match_results:
-        if match_result.get("match_type") != "无匹配":
+    for match_ordinal, match_result in enumerate(match_results):
+        if not isinstance(match_result, dict) or match_result.get("match_type") != "无匹配":
             continue
+        analysis = strip_reference_sections(
+            match_result.get("summary")
+            or "匹配层未找到对应 EoICD 信号，建议人工确认。"
+        )
         rows.append(
             ReportRow(
                 case_id=f"NOMATCH-{len(rows) + 1:04d}",
                 hlr_id=str(match_result.get("hlr_id") or ""),
                 hlr_content=str(match_result.get("hlr_content") or ""),
                 status="无匹配",
-                analysis=str(
-                    match_result.get("summary")
-                    or "匹配层未找到对应 EoICD 信号，建议人工确认。"
-                ),
+                analysis=analysis,
                 confidence=0.0,
                 matched_keys=[],
             )
@@ -433,12 +509,13 @@ def _write_workbook(
     *,
     include_consensus: bool,
     summary_writer,
+    reference_notes=None,
 ) -> None:
     raise_if_cancelled()
     wb = Workbook()
     summary_ws = wb.active
     summary_ws.title = "说明与统计"
-    summary_writer(summary_ws)
+    summary_writer(summary_ws, has_reference=bool(reference_notes))
 
     status_rank = {key: index for index, key in enumerate(STATUS_ORDER)}
     ordered = sorted(
@@ -455,6 +532,7 @@ def _write_workbook(
     for sheet_name, sheet_rows in sheets:
         ws = wb.create_sheet(sheet_name)
         write_detail_sheet(ws, sheet_rows, include_consensus=include_consensus)
+    append_reference_sheet(wb, reference_notes)
 
     wb.properties.creator = "ICD工具原型"
     wb.properties.subject = "EoICD 与软件高层需求差异分析"
@@ -475,6 +553,7 @@ def generate_consistency_report(
     hlr_file: str = "",
     publisher_file: str = "",
     subscriber_file: str = "",
+    reference_notes=None,
 ) -> None:
     """Generate the six-sheet single-model Excel report."""
     model_display = _MODEL_DISPLAY.get(model, model)
@@ -483,6 +562,7 @@ def generate_consistency_report(
         model=model,
         cases=cases,
         consensus_path=consensus_path or (reverse_report_path.parent / "consensus_results.json"),
+        reference_notes=reference_notes,
     )
     print(f"  Generating single-model Excel report ({len(rows)} rows, {model_display})...")
     analysis_data = build_analysis_data(
@@ -496,14 +576,16 @@ def generate_consistency_report(
         output_path,
         rows,
         include_consensus=False,
-        summary_writer=lambda ws: _write_single_summary(
+        summary_writer=lambda ws, has_reference=False: _write_single_summary(
             ws,
             rows,
             model_display=model_display,
             generated_at=generated_at,
             total_tokens=total_tokens,
             system_name=system_name,
+            has_reference=has_reference,
         ),
+        reference_notes=reference_notes,
     )
 
 
@@ -518,12 +600,14 @@ def generate_consensus_report(
     hlr_file: str = "",
     publisher_file: str = "",
     subscriber_file: str = "",
+    reference_notes=None,
 ) -> None:
     """Generate the six-sheet multi-model Excel report."""
     rows, consensus_summary, match_data, generated_at = _build_consensus_rows(
         consensus_path=consensus_path,
         match_path=match_path,
         cases=cases,
+        reference_notes=reference_notes,
     )
     print(f"  Generating multi-model Excel report ({len(rows)} rows)...")
     analysis_data = build_analysis_data(
@@ -537,7 +621,7 @@ def generate_consensus_report(
         output_path,
         rows,
         include_consensus=True,
-        summary_writer=lambda ws: _write_consensus_summary(
+        summary_writer=lambda ws, has_reference=False: _write_consensus_summary(
             ws,
             rows,
             consensus_summary=consensus_summary,
@@ -545,5 +629,7 @@ def generate_consensus_report(
             generated_at=generated_at,
             total_tokens=total_tokens,
             system_name=system_name,
+            has_reference=has_reference,
         ),
+        reference_notes=reference_notes,
     )

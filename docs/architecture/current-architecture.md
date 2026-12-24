@@ -111,6 +111,8 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `runtime_settings.py` | 运行时模型设置：三个模型名与三个思考开关原子落盘到 `OUTPUT_DIR/settings.json`，保存时写入 `os.environ`，启动时回读；不依赖任何业务管线 |
 | `api/v4/`      | V4 路由层：`router.py`（聚合）、`schemas.py`（响应模型）、`runner.py`（经 `job_scheduler` 入队 + 7 个 derive_*）、`coverage.py` / `jobs.py` / `outputs.py` / `settings.py` |
 | `api/v4/hlr_schemas.py` | HLR 表格样式管理与辅助接口：样式列表 / 新建 / 更新 / 删除、Word 表格 / Excel 表头扫描与试解析（扫描与试解析均不调用 LLM）；内置模板只读（403），未知样式 404、重名 409、配置非法 422 |
+| `api/v4/hlr_detection.py` | 上传前系统类型识别预览接口 `POST /api/v4/hlr/detect-profile`：分块写临时文件（>50MB → 413）、校验 `.docx` / `.xlsx` 后缀、线程池调用 `v4/profile_detection.py`；不创建任务、不落输出、不调用 LLM；损坏文件 → 422；`resolved` / `ambiguous` / `unknown` 均 200 |
+| `v4/profile_detection.py` | HLR 内置系统类型确定性识别（无 FastAPI / LLM / 持久化依赖）：有界提取 `.docx` 表格/段落与 `.xlsx` Sheet 表头/前若干行，按需求编号前缀、结构约束（强信号）与标题/关键词/文件名（弱信号）加权评分；仅候选白名单 `ams` / `fgmc` / `hscu` / `rpdu`（RPDU 仅 `.xlsx`），`generic` / `fsecu` 永不推荐；输出安全摘要证据（不回显完整需求正文）与 `resolved` / `ambiguous` / `unknown` 结论；规则来自各 profile `config.yaml` 的 `auto_detect`（`id_prefixes`、`title_keywords`、`domain_keywords`、`cell_patterns` 等） |
 | `v4/pipeline.py` | V4 反向管线编排（`run_reverse_pipeline`，6 步）；正向管线不在 `v4/` 内（见 `forward/` 与 `app/forward/` 两行） |
 | `v4/config.py` | V4 env 加载（DEEPSEEK_* / USE_MOCK_LLM / JUDGE_PROVIDERS）+ 业务常量 |
 | `v4/concurrency.py` | 通用任务内并行执行器 `run_parallel_ordered`：静态固定窗口 / ADR-012 动态窗口（额度实时变化、全局硬闸租约）、结果按输入顺序归位、线程上下文绑定、取消时停止调度未提交条目；不依赖任何降级模块 |
@@ -120,6 +122,8 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `v4/parsers/hlr_schema.py` | HLR 表格样式模型与辅助：样式配置校验与序列化、内置模板派生（AMS/FGMC/HSCU/RPDU）、样式叠加到 `HLRParserConfig` / `ControllerProfile`、Word 表格 / Excel 表头扫描与试解析辅助 |
 | `v4/hlr_schema_store.py` | 自定义 HLR 表格样式的持久化与引用解析：`OUTPUT_DIR/hlr_schemas.json` 原子读写、CRUD、名称唯一校验、`template_id` / `schema_id` / 内联配置三种引用的解析与快照序列化 |
 | `v4/matching/` | HLR 标注、条目过滤、信号画像、Block 聚合、HLR 分类、反向匹配、追溯预筛选；`glossary_index.py` 为每条 case 选取命中的文档术语（只供裁判/复查 prompt，不参与匹配评分）；`internal_channel.py` 为 AMS 内部通道需求前置判断（命中按无匹配 + 内部接口标注，不进入 Block 评分与裁判）；`internal_bus.py` 为全控制器共享的内部串行总线前置判断（RS422/RS232/RS485/SCI/UART/串口等，命中同样按无匹配 + 内部接口标注，可用 `matcher.enable_internal_bus_detection=false` 关闭） |
+| `v4/references/` | 引用解析增强 A 侧：引用选项与服务入口、附件/主文件提取、引用检测、证据构建、定位索引与溯源、章节继承与解析；`section_inheritance.py` 识别章节总引用绑定，`inherited_scope.py` 保留旧严格继承抽取（匹配基线），`table_kernel.py` / `inherited_demands.py` / `inherited_evidence.py` 提供单表多行、通用技术列、合并单元格/占位/重复物理行治理、显式未命中缺口与诊断的扩展继承证据；`RESOLVE_VERSION="3"` |
+| `v4/reference_integration/` | 引用解析增强 B 侧：解析结果白名单投影与缓存、运行时单元与匹配/裁判投影隔离、引用提示段、显式/继承双通道裁判段（`reference_judge.py` 投射显式引用到 `context["judge"]["explicit"]`，`inherited_judge.py` 保留 `context["judge"]["inherited"]`）、引用侧技术断言渲染、共识引用冲突解析与确定性门控（`reference_verdict.py`）、非规范辅助展示与受限报告脱敏、聚合与统计、附件及存储适配；`units.py` 对模型可见但报告禁显的继承引用若实际生成裁判条目仅追加安全 `REPORT_DISALLOWED` 报告缺口；引用技术内容作为需求侧断言不写回父级证据或规范覆盖/阻断，`inconsistent_attributes` 可携带可选 `origin` 来源，不改匹配输入与结果 |
 | `v4/comparison/` | 多模型裁判、Review Agent 共识、一星复查、报告生成 |
 | `v4/degradation/` | Provider 健康跟踪（NETWORK / TIMEOUT / 软错误分类计数、半开恢复、指数退避）、Case 预算（`budget.py` 的 per-case wait / hard deadline）、熔断、星级降级；`concurrency.py` 仅保留降级专用的进程级 executor / 信号量与 `_submit_with_gate` 背压闸门 |
 | `v4/doc_generators/` | xlsx 报告生成（反向：条目化 / 单模型 / 多模型 / 不一致分析） |
@@ -204,7 +208,7 @@ backend/app/orgs/
 1. **Mongo 存账号、组织、工单与审计日志**：`mongo` 为 compose 独立服务（命名卷 `mongo_data`），后端容器通过服务名访问；服务器编排不映射宿主端口。任务与产物仍落 `backend/output/v4/{job_id}/`，设置与 HLR 样式仍落 `backend/output/*.json`。
 2. **任务归属**：`Job` 与 `job.json` 增加 `owner_id`（`str(User.id)`，权限键）与 `owner_username`（冗余展示）。创建任务时写入当前登录用户；续跑沿用原归属；CLI 与旧 manifest 无归属 → 仅管理员可见。
 3. **统一访问校验**：所有按 `job_id` 的任务接口（内存 / 磁盘）统一走 `app/auth/access.py` 的 `require_job_access()` / `ensure_owner()`；内存任务先查 `Job.owner_id`，磁盘任务读 manifest，归属不匹配或任务不存在统一 404，管理员放行全部；任务 / 历史列表按 `owner_id` 过滤。`outputs.py` 先校验归属再判断文件存在性，避免通过 404/200 差异探测他人任务。普通用户访问管理员接口 → 403。
-4. **业务路由统一业务准入**：`api/v4/router.py` 用 `_business_only = [Depends(require_business_access)]` 统一挂到业务子路由（coverage、completeness、jobs、outputs、history、settings、hlr_schemas），审计管理员与授权管理员访问业务接口统一 403，不逐个路由重复判断。
+4. **业务路由统一业务准入**：`api/v4/router.py` 用 `_business_only = [Depends(require_business_access)]` 统一挂到业务子路由（coverage、completeness、jobs、outputs、history、settings、hlr_schemas、hlr_detection），审计管理员与授权管理员访问业务接口统一 403，不逐个路由重复判断。
 5. **历史与全局配置**：`GET /history` 按 manifest 的 `owner_id` 过滤（管理员全部）；`POST /history/delete`、`GET/PUT /settings`、HLR 样式新建 / 更新 / 删除限管理员；HLR 样式列表 / 扫描 / 试解析对登录用户开放。这些操作**不纳入**本次三员审批范围，保留直接生效与审计。
 6. **失败语义**：未登录 401；已软删除账号即使持有效 Cookie 也 401；Mongo 运行中失联 → 受保护接口 503 `{"detail": "database unavailable"}`；启动时 Mongo 不可达 → 启动失败并打印明确日志；登录失败返回 400（账号不存在 / 密码错误为 `LOGIN_BAD_CREDENTIALS`，密码正确但账号被禁用或被删除为 `LOGIN_USER_NOT_ACTIVE`；具体原因只写审计日志）。
 7. **静态兜底加固**：SPA 兜底只返回解析后位于静态目录内的文件；含 `..`（含编码形式）或越界的请求返回 404，不回落 `index.html`（不做路径纠正）；`/api/*` 未匹配路由返回 JSON 404；`ICD_DOCS_ENABLED=0` 时 `/docs` / `/redoc` / `/openapi.json` 也不被兜底接住。
@@ -290,13 +294,20 @@ Step 3.6 文档术语索引（不新增 LLM 调用）
 Step 4 多智能体裁判（含降级保护）
    DeepSeek / MiniMax / Qwen 并行判定 → multi_judge_results.json
    初判 prompt 追加 case 命中的「文档术语与缩略语」段（非 EoICD 依据）
+   启用引用解析增强时追加引用表证据段；父级显式 explanatory 引用与章节继承引用的
+   已核实技术内容经仅裁判可见的 judge.explicit / judge.inherited 通道投射为需求侧
+   技术断言，提供逐行技术字段、未命中缺口与诊断（不进入匹配输入，不写回父级证据/覆盖）
    涉及 SSM 的 case 追加 A429 SSM 先验知识（prompts/a429_ssm.md）
-   模块: v4/comparison/{multi_judge,semantic_judge}.py + v4/degradation/*
+   模块: v4/comparison/{multi_judge,semantic_judge}.py + v4/reference_integration/{prompt_section,reference_judge,inherited_judge}.py + v4/degradation/*
     ↓
 Step 5 Review Agent 共识
    综合复核 + 星级评分 → consensus_results.json（含一星复查 + 部分共识重跑）
    低星复查 prompt 复用同一段 case 命中术语与 SSM 先验知识
-   模块: v4/comparison/{review_agent,re_review}.py + v4/degradation/context.py
+   引用冲突确定性门控（缓存命中/未命中一致）：仅当上下文含合格引用技术断言、存在有效
+   reference_conflicts 且冲突所列 provider 中有真实存活者（规范状态 covered/inconsistent/
+   needs_review 及既有别名）时，强制 final_coverage_status="inconsistent" 并并入带 origin
+   来源的 inconsistent_attributes；被拒原始冲突清空不透传，无引用融合策略不变
+   模块: v4/comparison/{review_agent,re_review}.py + v4/reference_integration/reference_verdict.py + v4/degradation/context.py
     ↓
 Step 6 报告生成
    6 份 xlsx：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 1 份不一致问题清单
@@ -305,8 +316,10 @@ Step 6 报告生成
    待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红
    不一致问题清单只收 inconsistent 条目，固定六列（需求编号 / 原文 / ICD信息 / 差异类型 / 不一致点 / 分析），
    不一致点红色加粗；每条一次 DeepSeek 润色（并发 3，失败回退规则文字）
+   引用技术内容矛盾展示来源；确定性 Excel 仅在属性携带非空 origin 时显示引用技术内容
+   来源，旧无来源渲染不变；引用核对保留来源、已核实内容、缺口与权限脱敏
    模块: v4/doc_generators/* + v4/comparison/report_generator.py
-         + v4/reporting/analysis_report_builder.py
+         + v4/reporting/analysis_report_builder.py + v4/reference_integration/{aggregate,report_view}.py
     ↓
 更新任务状态和输出文件路径
 ```
@@ -409,7 +422,8 @@ backend/app/forward/        适配层（编排与翻译，零业务算法）：
 8. 任务执行层只允许 `runner.py` / `jobs.py` / `main.py` 调用 `execution/`；`execution/` 不得 import `api/v4/*`，避免 Worker 进程拉起整个 Web 层；
 9. 前端 API 调用应集中放在 `frontend/src/api/`；
 10. 前端组件不应直接处理后端复杂业务逻辑；
-11. 正向完整性分析逻辑必须留在 `backend/forward/` 原样代码树内（唯一事实源）；工程侧只允许 `app/forward/` 适配层做编排与翻译，**适配层不得 import 任何 `app.v4.*` 业务模块**（唯一例外：零业务算法的纯 I/O 工具 `v4/parsers/zip_entry_normalize`，按 BUG-20261010-001 复用，不得扩大）；正向不 import 反向、反向不 import 正向，正反向分离、除前端共用外无交叉共用（Issue #119）。
+11. 正向完整性分析逻辑必须留在 `backend/forward/` 原样代码树内（唯一事实源）；工程侧只允许 `app/forward/` 适配层做编排与翻译，**适配层不得 import 任何 `app.v4.*` 业务模块**（唯一例外：零业务算法的纯 I/O 工具 `v4/parsers/zip_entry_normalize`，按 BUG-20261010-001 复用，不得扩大）；正向不 import 反向、反向不 import 正向，正反向分离、除前端共用外无交叉共用（Issue #119）；
+12. 引用解析增强 A 侧解析与证据逻辑放在 `v4/references/`，B 侧投影、上下文、裁判段、共识引用冲突门控、报告展示与聚合放在 `v4/reference_integration/`；继承保持非规范侧车，不写回父级证据或规范覆盖/阻断；显式与继承引用的已核实技术内容经仅裁判可见通道作为需求侧技术断言参与一致性核查，已证实引用矛盾由共识确定性门控强制 `inconsistent` 并并入带可选 `origin` 来源的不一致属性与报告（受限报告按既有策略脱敏），不得改变 `match_content`、`reference_match_clues`、`model.auxiliary` 或现有匹配输入与结果。
 
 不得将文件解析、匹配、裁判、共识和报告输出混写在单个大文件中。
 
@@ -486,7 +500,7 @@ backend/app/
 │   └── adapter.py          # 编排与翻译（run_forward_job）
 ├── api/
 │   └── v4/
-│       ├── router.py       # V4 路由聚合（health + audit + coverage + completeness + jobs + outputs + history + settings + hlr-schemas）
+│       ├── router.py       # V4 路由聚合（health + audit + coverage + completeness + jobs + outputs + history + settings + hlr-schemas + hlr/detect-profile）
 │       ├── schemas.py      # V4Job* / V4ModelSettings* Pydantic
 │       ├── runner.py       # V4 任务启动（celery → execution.dispatcher；inline → job_scheduler）+ 执行函数（runtime 上下文绑定 + derive_*）
 │       ├── coverage.py     # POST /api/v4/coverage-analysis
@@ -494,13 +508,15 @@ backend/app/
 │       ├── jobs.py         # GET /api/v4/jobs/{id}[/result]
 │       ├── outputs.py      # GET /api/v4/jobs/{id}/outputs/{kind}
 │       ├── settings.py     # GET/PUT /api/v4/settings（运行时模型名）
-│       └── hlr_schemas.py  # /api/v4/hlr-schemas（样式 CRUD / 扫描 / 试解析）
+│       ├── hlr_schemas.py  # /api/v4/hlr-schemas（样式 CRUD / 扫描 / 试解析）
+│       └── hlr_detection.py # POST /api/v4/hlr/detect-profile（上传前系统类型识别预览）
 └── v4/                     # V4 业务子包
     ├── cli.py              # V4 CLI 入口
     ├── config.py           # V4 env 加载 + 业务常量
     ├── concurrency.py      # 通用任务内并行执行器（固定窗口 + 保序 + 取消）
     ├── errors.py           # 管线异常 → 用户可读的错误分类与建议
     ├── hlr_schema_store.py # 自定义 HLR 表格样式：output/hlr_schemas.json 持久化 + 引用解析
+    ├── profile_detection.py # HLR 内置系统类型确定性识别（上传前预览；不创建任务/不调用 LLM）
     ├── models.py           # V4 Pydantic 模型
     ├── pipeline.py         # V4 反向管线编排（run_reverse_pipeline）
     ├── parsers/            # EoICD Excel + HLR Word/Excel 解析（Excel 按表头；含 glossary_tables 表头语义识别、hlr_schema 自定义表格样式）
@@ -534,6 +550,8 @@ backend/app/
     │       ├── hooks.py
     │       └── config.yaml
     ├── matching/           # 反向匹配、信号画像、HLR 分类、entry filter、case 术语索引
+    ├── references/         # 引用解析增强 A 侧：提取/检测/证据/章节继承与单表多行、技术列扩展证据
+    ├── reference_integration/ # 引用解析增强 B 侧：白名单投影、上下文单元、显式/继承裁判段、引用冲突门控、报告展示与聚合
     ├── comparison/         # multi_judge + review_agent + 报告生成
     ├── doc_generators/     # xlsx 报告生成（反向）
     ├── prompts/            # reverse_judge / consensus / re_review .md

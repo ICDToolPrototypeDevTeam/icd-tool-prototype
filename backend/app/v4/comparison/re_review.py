@@ -38,6 +38,10 @@ from app.v4.comparison.semantic_judge import (
     _http_error_type,
 )
 from app.v4.comparison.ssm_knowledge import append_ssm_knowledge
+from app.v4.reference_integration.prompt_section import (
+    reference_context_for_case,
+    render_reference_prompt_section,
+)
 from app.v4.matching.glossary_index import append_glossary_section
 from app.v4.config import JUDGE_PROVIDERS
 from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
@@ -254,7 +258,11 @@ def _build_re_review_user_prompt(
     parts.append("")
     parts.append("请重新评估并输出 JSON。")
 
-    return "\n".join(parts)
+    prompt = "\n".join(parts)
+    section = render_reference_prompt_section(reference_context_for_case(case))
+    if section:
+        return prompt + "\n\n" + section
+    return prompt
 
 
 # ============================================================

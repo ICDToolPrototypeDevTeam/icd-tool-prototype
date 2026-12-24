@@ -83,6 +83,12 @@ class HLRRequirement(BaseModel):
     notes: str = ""
     input_data: str = ""
     output_data: str = ""
+    # Reference-integration runtime-only fields.  Excluded from every dump so
+    # legacy hlr_requirements.json remains byte-identical.
+    internal_key: str = Field(default="", exclude=True)
+    match_content: str = Field(default="", exclude=True)
+    reference_context: dict = Field(default_factory=dict, exclude=True)
+    reference_match_clues: list[str] = Field(default_factory=list, exclude=True)
 
 
 class HLRGlossaryEntry(BaseModel):
@@ -193,6 +199,7 @@ class HLRCoverageResult(BaseModel):
     match_evidence: dict = Field(default_factory=dict)  # match details (labels, scores, etc.)
     overall: str = ""                  # "matched" | "unmatched"
     summary: str = ""                  # human-readable summary
+    internal_key: str = Field(default="", exclude=True)
 
 
 class ReverseMatchOutput(BaseModel):
@@ -292,6 +299,16 @@ class InconsistentAttribute(BaseModel):
     attribute: str                  # EoICD 属性名（英文，如 "Direction"）
     detail: str = ""                # 一句话说明不一致内容
     providers: list[str] = Field(default_factory=list)  # 识别出该差异的 provider（审计用）
+    origin: str = ""                # 冲突来源（如 explicit_reference / inherited_reference）
+
+
+class ReferenceConflict(BaseModel):
+    """引用侧已证实的技术矛盾（ADR-015 A1）。"""
+
+    attribute: str = ""
+    detail: str = ""
+    providers: list[str] = Field(default_factory=list)
+    origin: str = ""
 
 
 class FieldDisagreement(BaseModel):
@@ -324,6 +341,7 @@ class ConsensusResult(BaseModel):
     agreement_level: str = ""     # "full" | "majority" | "split" | "single_source" | "no_consensus" (降级覆写)
     star_rating: int = 0          # 1-5（ADR-004 v3 fusion；老 1-3 体系）
     inconsistent_attributes: list[InconsistentAttribute] = Field(default_factory=list)
+    reference_conflicts: list[ReferenceConflict] = Field(default_factory=list)
     field_disagreements: list[FieldDisagreement] = Field(default_factory=list)
     final_coverage_status: str = ""
     final_analysis: str = ""
@@ -420,6 +438,8 @@ class PipelineResult(BaseModel):
     # 这两个稳定语义。默认 0 保证旧调用点不受影响（BUG-20260923-008）。
     eoicd_count: int = 0
     hlr_count: int = 0
+    # 引用解析增强的安全计数摘要；仅在启用且成功时由 pipeline 返回。
+    reference_summary: dict | None = None
 
 
 # ============================================================

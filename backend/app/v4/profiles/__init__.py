@@ -74,6 +74,8 @@ def get_registry() -> ProfileRegistry:
 def apply_hlr_preprocess_hook(
     profile: ControllerProfile,
     hlr_out: "HLROutput",
+    *,
+    document=None,
 ) -> int:
     """Dispatch profile-specific HLR preprocessing if declared.
 
@@ -81,9 +83,11 @@ def apply_hlr_preprocess_hook(
     profiles that don't declare the section — e.g. AMS, FGMC).
 
     When enabled, dynamically imports ``app.v4.profiles.<profile_id>.hooks``
-    and calls ``preprocess_hlr_requirements(profile, hlr_out)``. The hook
-    is expected to mutate ``hlr_out.requirements[i].content`` in-place and
-    return the number of requirements whose content was rewritten.
+    and calls ``preprocess_hlr_requirements(profile, hlr_out)`` (or with
+    ``document=`` when the caller passes an already-opened document, so HSCU
+    reuses the single parse). The hook is expected to mutate
+    ``hlr_out.requirements[i].content`` in-place and return the number of
+    requirements whose content was rewritten.
 
     Returns the rewrite count (0 when no-op). A profile whose hooks module
     is missing or whose module lacks the expected function is silently
@@ -104,5 +108,8 @@ def apply_hlr_preprocess_hook(
     if fn is None:
         return 0
 
-    result = fn(profile, hlr_out)
+    if document is not None:
+        result = fn(profile, hlr_out, document=document)
+    else:
+        result = fn(profile, hlr_out)
     return int(result) if result is not None else 0

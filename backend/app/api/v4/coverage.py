@@ -42,6 +42,17 @@ from app.v4.parsers.hlr_excel_parser import sheet_matches_profile
 from app.v4.parsers.hlr_schema import HLRSchemaValidationError
 from app.v4.parsers.zip_entry_normalize import ensure_standard_path
 from app.v4.profiles import get_registry, init_registry, _registry
+from app.v4.reference_integration.attachments import (
+    SUPPORTED_ATTACHMENT_EXTENSIONS,
+    build_attachment_snapshots,
+    build_main_snapshot,
+    parse_attachment_options_form,
+    validate_attachment_options_for_reference,
+)
+from app.v4.reference_integration.options import (
+    ReferenceValidationError,
+    parse_reference_options_form,
+)
 
 
 router = APIRouter()
@@ -360,6 +371,9 @@ async def coverage_analysis(
     eoicd_subscriber_file_security_level: str = Form(""),
     traceability_files_security_levels: list[str] = Form(default=[]),
     attachment_files_security_levels: list[str] = Form(default=[]),
+    # 引用解析增强（默认关闭；旧表单不提交这两个字段，保持仅存档行为）
+    reference_options: Optional[str] = Form(None),
+    attachment_files_options: Optional[str] = Form(None),
     # 未登录由 fastapi-users 返回 401；归属写入创建的任务（后续任务按 owner_id 隔离）
     user: User = Depends(current_user),
     # 审计用；FastAPI 自动注入，直接调用（测试）时可省略
@@ -407,6 +421,17 @@ async def coverage_analysis(
             len(attachment_files),
             "attachment_files_security_levels",
         )
+        # 支撑材料仅支持文档/表格直接解析；PDF 等格式在上传阶段直接拒绝。
+        for af in attachment_files:
+            suffix = Path(af.filename or "").suffix.lower()
+            if suffix not in SUPPORTED_ATTACHMENT_EXTENSIONS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"attachment_files extension must be one of "
+                        f"{sorted(SUPPORTED_ATTACHMENT_EXTENSIONS)} (got {suffix!r})"
+                    ),
+                )
 
     if judge_providers:
         for p in judge_providers:
@@ -415,6 +440,47 @@ async def coverage_analysis(
                     status_code=422,
                     detail=f"judge_providers: unsupported provider '{p}'; allowed: deepseek, minimax, qwen",
                 )
+
+    # —— 引用解析增强：严格选项/逐附件权限校验（在创建任务目录之前）——
+    reference_options_submitted = not (
+        reference_options is None
+        or (isinstance(reference_options, str) and reference_options.strip() == "")
+    )
+    attachment_options_submitted = not (
+        attachment_files_options is None
+        or (isinstance(attachment_files_options, str) and attachment_files_options.strip() == "")
+    )
+    new_reference_form = reference_options_submitted or attachment_options_submitted
+    try:
+        resolved_reference_options = parse_reference_options_form(reference_options)
+        attachment_option_items = parse_attachment_options_form(
+            attachment_files_options, len(attachment_files)
+        )
+        attachment_option_items = validate_attachment_options_for_reference(
+            attachment_option_items, resolved_reference_options
+        )
+    except ReferenceValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"reference options invalid: {exc.code} ({exc.message})",
+        )
+    if resolved_reference_options["enabled"]:
+        if not controller_profile:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "启用引用解析增强时必须显式选择系统类型"
+                    "（controller_profile），不允许自动识别预读"
+                ),
+            )
+        if controller_profile not in ALLOWED_CONTROLLER_PROFILES:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"controller_profile: unsupported '{controller_profile}'; "
+                    f"allowed: {', '.join(sorted(ALLOWED_CONTROLLER_PROFILES))}"
+                ),
+            )
 
     # —— 自定义表格样式：必须在创建任务目录之前解析校验 ——
     # 否则非法样式会留下一个永远不会启动的任务目录（幽灵任务）。
@@ -492,9 +558,11 @@ async def coverage_analysis(
                 raise HTTPException(status_code=422, detail=f"traceability file {tf.filename} must be .xlsx")
             await _save_upload(tf, trace_dir, budget)
 
-    # —— 任务附件：独立目录保存，只记录元数据，绝不传给管线 ——
+    # —— 任务附件：独立目录保存 ——
     # 落盘名与原始文件名分开：落盘名走安全化并处理重名；``name`` 保留原始
     # 文件名，管理员下载时用它作为 Content-Disposition 的文件名。
+    # 旧表单（未提交引用相关字段）保持 {path,name,size} 仅存档记录；
+    # 新表单记录额外权限/规范化/sha 快照，原件仍在 path 供历史下载。
     attachment_records: list[dict] = []
     if attachment_files:
         attach_dir = input_dir / 'attachment'
@@ -509,6 +577,32 @@ async def coverage_analysis(
                 "name": _original_filename(af.filename),
                 "size": saved.stat().st_size,
             })
+
+    attachment_snapshots: Optional[list[dict]] = None
+    main_snapshot: Optional[dict] = None
+    if new_reference_form:
+        try:
+            attachment_snapshots = build_attachment_snapshots(
+                job_dir=job_dir,
+                uploaded=attachment_records,
+                option_items=attachment_option_items,
+                security_levels=attachment_files_security_levels,
+                reference_options=resolved_reference_options,
+                enabled=bool(resolved_reference_options["enabled"]),
+            )
+            if resolved_reference_options["enabled"]:
+                main_snapshot = build_main_snapshot(
+                    job_dir,
+                    hlr_path,
+                    reference_options=resolved_reference_options,
+                    enabled=True,
+                )
+        except ReferenceValidationError as exc:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(
+                status_code=422,
+                detail=f"reference attachments invalid: {exc.code} ({exc.message})",
+            )
 
     # —— 上传文件密级清单（顺序 = 上传顺序，随任务 manifest 保存供历史/结果展示） ——
     security_level_entries: list[dict] = [
@@ -552,6 +646,12 @@ async def coverage_analysis(
 
     # —— 自动识别或校验 controller_profile ——
     if controller_profile is None:
+        if resolved_reference_options["enabled"]:
+            # 启用引用时禁止上传阶段预读（前面已校验应显式提供 profile）。
+            raise HTTPException(
+                status_code=422,
+                detail="启用引用解析增强时必须显式选择系统类型（controller_profile）",
+            )
         # 读 docx/xlsx 是同步阻塞的；放线程池，避免 20 并发上传时卡住事件循环
         # （卡住期间所有轮询任务状态的请求也会一起变慢）。
         detected = await run_in_threadpool(_detect_system_type, hlr_path)
@@ -566,6 +666,10 @@ async def coverage_analysis(
                     f"allowed: {', '.join(sorted(ALLOWED_CONTROLLER_PROFILES))}"
                 ),
             )
+
+    launch_attachment_records = (
+        attachment_snapshots if new_reference_form else attachment_records
+    )
 
     audit_detail = {
         '任务编号': job.job_id,
@@ -586,6 +690,11 @@ async def coverage_analysis(
         ),
         '自定义表格样式': '使用' if resolved_schema is not None else '未使用',
         '追溯预筛': '开启' if enable_traceability_prefilter else '关闭',
+        '引用解析增强': '开启' if resolved_reference_options["enabled"] else '关闭',
+        '引用参与附件数': sum(
+            1 for item in (launch_attachment_records or [])
+            if item.get("selected") is True
+        ),
     }
 
     # —— 后台线程跑 V4 管线（use_mock_llm 由 runner 在线程内绑定运行上下文） ——
@@ -604,7 +713,11 @@ async def coverage_analysis(
                 no_refine=no_refine,
                 hlr_schema=resolved_schema,
                 security_levels=security_level_entries,
-                attachment_files=attachment_records,
+                attachment_files=launch_attachment_records,
+                reference_options=(
+                    resolved_reference_options if new_reference_form else None
+                ),
+                main_snapshot=main_snapshot,
             )
     except QuotaExceeded:
         # 早期检查通过后、上传期间账号可能有另一个任务开始；此时任务尚未登记，

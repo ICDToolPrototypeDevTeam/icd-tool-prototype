@@ -49,7 +49,6 @@ classifier_keywords:
     - "电流"
     - "传感器"
     - "采样"
-    - "量程"
     - "[Vv]oltage"
     - "[Cc]urrent"
     - "[Ss]ensor"
@@ -207,6 +206,9 @@ matcher:
 auto_detect:
   min_rows: 4
   required_cols: 7
+  id_prefixes: ["FSF24"]
+  title_keywords: ["配电", "功率分配", "汇流条", "接触器", "远程功率分配"]
+  domain_keywords: ["配电", "功率分配", "汇流条", "接触器", "RPDU"]
   cell_patterns:
     "0":
       row: 2

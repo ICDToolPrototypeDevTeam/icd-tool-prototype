@@ -156,9 +156,11 @@ class HLRParserDriverConfig:
 class MatcherEnhancementConfig:
     """Profile-specific knobs for the reverse-matcher scorer.
 
-    Every flag defaults to False / 20 so profiles that omit this section
-    keep byte-identical scoring. RPDU opts into the three scoring flags;
-    AMS opts into the internal-channel pre-filter (R_norm).
+    Legacy scoring opt-in flags default to False / 20 so profiles that omit
+    this section keep legacy scoring. RPDU opts into the three legacy scoring
+    flags; AMS opts into the internal-channel pre-filter (R_norm). The D2
+    evidence-priority flags at the end default to True and can be disabled
+    per profile; they do not change scoring thresholds, weights or formulas.
 
     Attributes:
         enable_cn_suffix_strip: Strip common Chinese suffixes
@@ -205,6 +207,13 @@ class MatcherEnhancementConfig:
     ``match_evidence.internal_bus=true`` before Block scoring. It is
     independent from ``internal_channel_*`` (which stays AMS-only) and
     defaults to enabled; profiles may disable it or append literal terms.
+
+    D2 matching-evidence flags: ``enable_label_conflict_reroute``,
+    ``enable_single_dim_exact_identity_exemption`` and
+    ``enable_message_scope_fallback`` default to True;
+    ``identity_min_tokens`` / ``message_scope_min_member_matches`` require
+    integers >= 1 (defaults 2 and 1); ``identity_stop_tokens`` defaults to
+    an empty tuple (no built-in stop words).
     """
 
     enable_cn_suffix_strip: bool = False
@@ -230,6 +239,15 @@ class MatcherEnhancementConfig:
     # 追加的字面词（大小写不敏感）；内置串行总线模式始终生效。留空表示
     # 只用内置模式；需要关闭整个规则时使用 enable_internal_bus_detection。
     internal_bus_terms: tuple[str, ...] = ()
+
+    # D2 通用反向匹配修复（均默认开启，profile 可单独关闭）：
+    # 仅依赖结构字段、共享归一化和通用 tokenizer，不包含系统/协议特判。
+    enable_label_conflict_reroute: bool = True
+    enable_single_dim_exact_identity_exemption: bool = True
+    enable_message_scope_fallback: bool = True
+    identity_min_tokens: int = 2
+    identity_stop_tokens: tuple[str, ...] = ()
+    message_scope_min_member_matches: int = 1
 
 
 @dataclass(frozen=True)
@@ -567,6 +585,38 @@ def _parse_matcher_enhancement(data: dict[str, Any] | None) -> MatcherEnhancemen
         term.strip() for term in bus_terms_raw if term.strip()
     )
 
+    def _positive_int(key: str, default: int) -> int:
+        raw = data.get(key, default)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ProfileLoadError(
+                f"matcher.{key} must be an integer, got {raw!r}"
+            )
+        if raw < 1:
+            raise ProfileLoadError(f"matcher.{key} must be >= 1, got {raw}")
+        return raw
+
+    identity_min_tokens = _positive_int("identity_min_tokens", 2)
+    message_scope_min_member_matches = _positive_int(
+        "message_scope_min_member_matches", 1
+    )
+    stop_tokens_raw = data.get("identity_stop_tokens", ())
+    if stop_tokens_raw is None:
+        stop_tokens_raw = ()
+    elif isinstance(stop_tokens_raw, str):
+        stop_tokens_raw = (stop_tokens_raw,)
+    if not isinstance(stop_tokens_raw, (list, tuple)):
+        raise ProfileLoadError(
+            "matcher.identity_stop_tokens must be a list of strings, "
+            f"got {type(stop_tokens_raw).__name__}"
+        )
+    if not all(isinstance(term, str) for term in stop_tokens_raw):
+        raise ProfileLoadError(
+            "matcher.identity_stop_tokens must contain only strings"
+        )
+    identity_stop_tokens = tuple(
+        term.strip().lower() for term in stop_tokens_raw if term.strip()
+    )
+
     return MatcherEnhancementConfig(
         enable_cn_suffix_strip=bool(data.get("enable_cn_suffix_strip", False)),
         enable_direction_soft_on_exact_signal=bool(
@@ -581,6 +631,18 @@ def _parse_matcher_enhancement(data: dict[str, Any] | None) -> MatcherEnhancemen
         internal_channel_exclude_pattern=exclude_pattern,
         enable_internal_bus_detection=enable_internal_bus_detection,
         internal_bus_terms=internal_bus_terms,
+        enable_label_conflict_reroute=bool(
+            data.get("enable_label_conflict_reroute", True)
+        ),
+        enable_single_dim_exact_identity_exemption=bool(
+            data.get("enable_single_dim_exact_identity_exemption", True)
+        ),
+        enable_message_scope_fallback=bool(
+            data.get("enable_message_scope_fallback", True)
+        ),
+        identity_min_tokens=identity_min_tokens,
+        identity_stop_tokens=identity_stop_tokens,
+        message_scope_min_member_matches=message_scope_min_member_matches,
     )
 
 

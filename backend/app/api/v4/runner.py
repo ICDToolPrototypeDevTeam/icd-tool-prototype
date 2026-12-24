@@ -47,6 +47,8 @@ from app.v4.parsers.hlr_schema import (
 )
 from app.v4.pipeline import run_reverse_pipeline
 from app.v4.profiles import ControllerProfile, ProfileRegistry
+from app.v4.reference_integration.options import normalize_reference_options
+from app.v4.reference_integration.report_view import build_safe_reference_summary
 
 
 # V4 输出文件路径常量（与 V4 pipeline.py 输出一致；ADR-001 §6）
@@ -491,6 +493,21 @@ def derive_match_summary(output_dir: Path) -> dict:
     return out
 
 
+def derive_reference_summary(output_dir: Path) -> Optional[dict]:
+    """从落盘 reference_statistics.json 派生安全摘要（缺失/损坏/未启用 → None）。"""
+    path = output_dir / "reference_statistics.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    summary = build_safe_reference_summary(data, None)
+    return summary if summary.get("enabled") is True else None
+
+
 def derive_eoicd_hlr_counts(output_dir: Path) -> dict:
     """反读 eoicd_requirements.json 与 hlr_requirements.json 计数。"""
     out = {"eoicd_count": 0, "hlr_count": 0}
@@ -512,7 +529,7 @@ def derive_eoicd_hlr_counts(output_dir: Path) -> dict:
 
 
 def _reuse_parse_inputs(
-    job: Job, output_dir: Path, hlr_path: Path
+    job: Job, output_dir: Path, hlr_path: Path, *, reference_enabled: bool = False
 ) -> tuple[Path, Optional[Path]]:
     """续跑时改传已落盘的解析产物，走管线自带的 ``[skip]`` 分支。
 
@@ -520,6 +537,10 @@ def _reuse_parse_inputs(
     实测每次续跑省 ~26s（38s → 11s）。复用条件必须是**续跑**（job.resumed）——
     首跑时同名文件可能是上一轮的残留，当成解析结果用会让新上传的输入文件
     完全不生效。两份产物缺一不可：只复用其中一份会把两次不同的输入拼在一起。
+
+    启用引用解析增强时，HLR 解析/消解由引用适配层按指纹决定是否复用，
+    这里只复用 EoICD 解析产物，不再把旧的 ``hlr_requirements.json``
+    当作“解析已完成”直接跳过。
 
     Returns:
         ``(hlr_arg, eoicd_json_arg)``。不满足复用条件时返回
@@ -529,6 +550,10 @@ def _reuse_parse_inputs(
         return hlr_path, None
     eoicd_json = output_dir / V4_INTERMEDIATE_JSON["eoicd_requirements"]
     hlr_json = output_dir / V4_INTERMEDIATE_JSON["hlr_requirements"]
+    if reference_enabled:
+        if eoicd_json.exists():
+            return hlr_path, eoicd_json
+        return hlr_path, None
     if eoicd_json.exists() and hlr_json.exists():
         return hlr_json, eoicd_json
     return hlr_path, None
@@ -674,6 +699,9 @@ def run_v4_pipeline_thread(
     controller_profile: str = "ams",
     no_refine: bool = False,
     hlr_schema: Optional[dict] = None,
+    reference_options: Optional[dict] = None,
+    attachment_snapshots: Optional[list[dict]] = None,
+    main_snapshot: Optional[dict] = None,
 ) -> None:
     """在后台线程内跑 V4 反向管线；线程内绑定运行上下文；异常 → job.status=FAILED。"""
     output_dir = job_dir / "output"
@@ -708,19 +736,32 @@ def run_v4_pipeline_thread(
 
         # 调 V4 in-process 流水线
         # 续跑时改传已落盘的解析产物（首跑仍传原始输入，eoicd_json=None）
-        hlr_arg, eoicd_json_arg = _reuse_parse_inputs(job, output_dir, hlr_path)
-        result = run_reverse_pipeline(
-            hlr=hlr_arg,
-            eoicd_json=eoicd_json_arg,
-            publisher=publisher_path,
-            subscriber=subscriber_path,
-            output_dir=output_dir,
-            job=job,
-            trace_dir=trace_dir,
-            profile=profile,
-            refine=refine,
-            dynamic=_build_dynamic_concurrency(job),
+        # 启用引用时由引用适配层决定 HLR 解析/消解复用，这里只复用 EoICD。
+        reference_enabled = bool(
+            reference_options and reference_options.get("enabled")
         )
+        hlr_arg, eoicd_json_arg = _reuse_parse_inputs(
+            job, output_dir, hlr_path, reference_enabled=reference_enabled
+        )
+        pipeline_kwargs = {
+            "hlr": hlr_arg,
+            "eoicd_json": eoicd_json_arg,
+            "publisher": publisher_path,
+            "subscriber": subscriber_path,
+            "output_dir": output_dir,
+            "job": job,
+            "trace_dir": trace_dir,
+            "profile": profile,
+            "refine": refine,
+            "dynamic": _build_dynamic_concurrency(job),
+        }
+        if reference_enabled:
+            pipeline_kwargs.update(
+                reference_options=reference_options,
+                attachment_snapshots=list(attachment_snapshots or []),
+                main_snapshot=main_snapshot,
+            )
+        result = run_reverse_pipeline(**pipeline_kwargs)
 
         # —— 反读落盘 JSON 派生结构化字段（避免在 runner 中实现 V4 Pydantic 序列化） ——
         outputs = derive_outputs(output_dir)
@@ -735,9 +776,18 @@ def run_v4_pipeline_thread(
             "eoicd_count": getattr(result, "eoicd_count", 0),
             "hlr_count": getattr(result, "hlr_count", 0),
         }
+        reference_summary = None
+        if reference_enabled:
+            raw_summary = getattr(result, "reference_summary", None)
+            if isinstance(raw_summary, dict):
+                candidate = build_safe_reference_summary(raw_summary, None)
+                if candidate.get("enabled") is True:
+                    reference_summary = candidate
+            else:
+                reference_summary = derive_reference_summary(output_dir)
 
         # 拼装 job.result
-        job.result = {
+        job_result = {
             # V3 兼容字段
             "requirement_count": counts.get("hlr_count", 0),
             "difference_count": 0,
@@ -758,6 +808,9 @@ def run_v4_pipeline_thread(
             "degradation": consensus.get("degradation", {}),
             "errors": [],
         }
+        if reference_summary is not None:
+            job_result["reference_summary"] = reference_summary
+        job.result = job_result
         job.update(JobStatus.COMPLETED, "V4 reverse pipeline complete")
         # 完成状态已落盘后再删；非 completed（如强制终止）会在函数内直接返回
         cleanup_completed_outputs(job, output_dir)
@@ -814,6 +867,17 @@ def build_reverse_run_kwargs(job: Job, job_dir: Path) -> dict:
     if trace_dir is not None and not trace_dir.is_dir():
         raise FileNotFoundError(str(trace_dir))
 
+    raw_ref_options = params.get("reference_options")
+    reference_options = (
+        normalize_reference_options(raw_ref_options)
+        if isinstance(raw_ref_options, dict)
+        else None
+    )
+    attachment_snapshots = (
+        list(params.get("attachment_files") or [])
+        if reference_options is not None
+        else None
+    )
     return {
         "hlr_path": hlr_path,
         "publisher_path": publisher_path,
@@ -824,6 +888,9 @@ def build_reverse_run_kwargs(job: Job, job_dir: Path) -> dict:
         "controller_profile": params.get("controller_profile", "ams"),
         "no_refine": bool(params.get("no_refine", False)),
         "hlr_schema": params.get("hlr_schema"),
+        "reference_options": reference_options,
+        "attachment_snapshots": attachment_snapshots,
+        "main_snapshot": params.get("reference_main"),
     }
 
 
@@ -850,6 +917,9 @@ def launch_v4_pipeline(
     hlr_schema: Optional[dict] = None,
     security_levels: Optional[list[dict]] = None,
     attachment_files: Optional[list[dict]] = None,
+    reference_options: Optional[dict] = None,
+    main_snapshot: Optional[dict] = None,
+    attachment_snapshots: Optional[list[dict]] = None,
 ) -> None:
     """工厂：落盘参数快照 + 登记，然后按执行模式入队。
 
@@ -869,14 +939,22 @@ def launch_v4_pipeline(
     # 集合会把上一次被终止的任务 id 当成「已撤销」而拒绝执行新任务。
     job.run_token = uuid.uuid4().hex
     # 续跑（attachment_files=None）保留 manifest 里已有的附件记录；新任务
-    # 由 coverage.py 显式传入本次上传的清单。
+    # 由 coverage.py 显式传入本次上传的清单。恢复路径经 build_reverse_run_kwargs
+    # 传入 attachment_snapshots 时作为等价来源（不覆盖原记录）。
     if attachment_files is not None:
         attachments_snapshot = list(attachment_files)
+    elif attachment_snapshots is not None:
+        attachments_snapshot = list(attachment_snapshots)
     else:
         attachments_snapshot = list(job.params.get("attachment_files") or [])
+    normalized_ref_options = (
+        normalize_reference_options(reference_options)
+        if reference_options is not None
+        else None
+    )
     # 落盘参数快照（供进程重启后按原参数继续执行）；必须在入队之前完成，
     # 保证 POST 返回时 manifest 已存在。
-    job.set_dir(job_dir, {
+    manifest_params = {
         "hlr_path": _rel_path(job_dir, hlr_path),
         "publisher_path": _rel_path(job_dir, publisher_path),
         "subscriber_path": _rel_path(job_dir, subscriber_path),
@@ -888,7 +966,13 @@ def launch_v4_pipeline(
         "hlr_schema": hlr_schema,
         "security_levels": list(security_levels or []),
         "attachment_files": attachments_snapshot,
-    })
+    }
+    # 旧客户端/旧 manifest 不写新增引用键，保持原记录形状。
+    if normalized_ref_options is not None:
+        manifest_params["reference_options"] = normalized_ref_options
+    if main_snapshot is not None:
+        manifest_params["reference_main"] = main_snapshot
+    job.set_dir(job_dir, manifest_params)
     # 登记即「已承诺运行」：在此之前失败的上传请求不会留下 pending 幽灵任务
     # （见 JobManager.new_job）。
     job_manager.register(job)
@@ -910,6 +994,9 @@ def launch_v4_pipeline(
         run_v4_pipeline_thread,
         job, job_dir, hlr_path, publisher_path, subscriber_path, trace_dir,
         judge_providers, use_mock_llm, controller_profile, no_refine, hlr_schema,
+        reference_options=normalized_ref_options,
+        attachment_snapshots=attachments_snapshot if normalized_ref_options is not None else None,
+        main_snapshot=main_snapshot,
     ))
 
 

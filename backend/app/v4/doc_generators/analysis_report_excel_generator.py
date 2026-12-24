@@ -32,6 +32,8 @@ from app.v4.models import (
     AnalysisReportEntry,
     InconsistentAttribute,
 )
+from app.v4.reference_integration.report_sheet import append_reference_sheet
+from app.v4.reference_integration.report_view import strip_reference_sections
 
 _FONT_NAME = "微软雅黑"
 _BASE_SIZE = 10
@@ -972,6 +974,10 @@ def _inconsistency_points_cell(entry: AnalysisReportEntry) -> CellRichText | str
             builder.newline()
             builder.add("依据：", color=_GRAY)
             builder.add_highlighted(attr.detail, detail_patterns)
+        if attr.origin:
+            builder.newline()
+            builder.add("来源：", color=_GRAY)
+            builder.add(f"引用技术内容（{attr.origin}）", color=_GRAY)
     return builder.value()
 
 
@@ -1068,13 +1074,38 @@ def _add_note(ws, row: int, text: str) -> int:
     return row + 1
 
 
+def _analysis_scope_note(has_reference: bool) -> str:
+    """Comparison-scope note shown at the bottom of the inconsistency sheet."""
+    if has_reference:
+        return (
+            "注：红色加粗文字为需求与 EoICD 的不一致点；"
+            "本表比对 SWHLR 正文及引用文件技术内容中已核实的技术声明，"
+            "未核实或未提及的属性不作为已证实不一致依据。"
+        )
+    return (
+        "注：红色加粗文字为需求与 EoICD 的不一致点；"
+        "本表仅比对需求明确写出的技术声明，"
+        "未提及的属性不作为不一致依据。"
+    )
+
+
 def generate_analysis_report(
     data: AnalysisReportData,
     output_path,
     *,
     total_tokens: Optional[int] = None,
+    reference_notes=None,
 ) -> None:
     """Write the six-column inconsistency workbook."""
+    entries = list(data.entries)
+    cleaned_entries = []
+    for entry in entries:
+        analysis = strip_reference_sections(entry.analysis)
+        if analysis != entry.analysis:
+            entry = entry.model_copy(update={"analysis": analysis})
+        cleaned_entries.append(entry)
+    entries = cleaned_entries
+
     wb = Workbook()
     ws = wb.active
     ws.title = "不一致问题清单"
@@ -1096,7 +1127,7 @@ def generate_analysis_report(
     sources = [name for name in (data.publisher_file, data.subscriber_file) if name]
     baseline = "、".join(sources) if sources else "EoICD 发布/订阅接口控制表"
     meta_parts = [
-        f"共 {len(data.entries)} 条不一致需求（摘自 {data.total_hlr} 条 SWHLR）",
+        f"共 {len(entries)} 条不一致需求（摘自 {data.total_hlr} 条 SWHLR）",
         f"需求来源：{data.hlr_file or 'SWHLR 需求文件'}",
         f"比对基准：{baseline}",
         f"日期：{_report_date(data.generated_at)}",
@@ -1104,7 +1135,7 @@ def generate_analysis_report(
     if data.mock:
         meta_parts.append("MOCK 模式，分析文字为规则生成")
     fallback_count = sum(
-        1 for entry in data.entries if entry.narrative_source == "fallback"
+        1 for entry in entries if entry.narrative_source == "fallback"
     )
     if fallback_count:
         meta_parts.append(f"{fallback_count} 条分析文字因模型调用未成功而采用规则生成")
@@ -1129,7 +1160,7 @@ def generate_analysis_report(
         cell.border = _BORDER
     ws.row_dimensions[_HEADER_ROW].height = 28
 
-    if not data.entries:
+    if not entries:
         row = _FIRST_DATA_ROW
         ws.merge_cells(
             start_row=row, start_column=1, end_row=row, end_column=6
@@ -1143,7 +1174,7 @@ def generate_analysis_report(
         ws.row_dimensions[row].height = 28
         last_row = row
     else:
-        for index, entry in enumerate(data.entries):
+        for index, entry in enumerate(entries):
             if index % _CANCEL_CHECK_ROWS == 0:
                 raise_if_cancelled()
             row = _FIRST_DATA_ROW + index
@@ -1187,7 +1218,7 @@ def generate_analysis_report(
                     (str(analysis_cell), _COLUMN_WIDTHS[5]),
                 )
             )
-        last_row = _FIRST_DATA_ROW + len(data.entries) - 1
+        last_row = _FIRST_DATA_ROW + len(entries) - 1
 
     # Bottom notes: keep the reader aware of scope/limits without crowding the table.
     note_row = last_row + 2
@@ -1203,8 +1234,7 @@ def generate_analysis_report(
     note_row = _add_note(
         ws,
         note_row,
-        "注：红色加粗文字为需求与 EoICD 的不一致点；本表仅比对需求明确写出的技术声明，"
-        "未提及的属性不作为不一致依据。",
+        _analysis_scope_note(bool(reference_notes)),
     )
     note_row = _add_note(
         ws,
@@ -1223,7 +1253,7 @@ def generate_analysis_report(
     )
 
     ws.freeze_panes = f"A{_FIRST_DATA_ROW}"
-    if data.entries:
+    if entries:
         ws.auto_filter.ref = f"A{_HEADER_ROW}:F{last_row}"
     else:
         ws.auto_filter.ref = f"A{_HEADER_ROW}:F{_HEADER_ROW}"
@@ -1244,6 +1274,7 @@ def generate_analysis_report(
     wb.properties.title = title
     wb.properties.subject = "EoICD 与软件高层需求不一致分析"
     wb.properties.creator = "ICD工具原型"
+    append_reference_sheet(wb, reference_notes)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(str(output_path))

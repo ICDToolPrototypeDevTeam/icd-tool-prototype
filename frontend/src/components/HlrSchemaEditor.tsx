@@ -11,6 +11,8 @@ import {
 } from '../api'
 import { useAuth } from '../auth/AuthContext'
 import type {
+  HlrDetectionState,
+  HlrProfileSource,
   HlrSchemaConfig,
   HlrSchemaItem,
   HlrSchemaPayload,
@@ -21,7 +23,10 @@ import type {
 interface Props {
   hlrFile: File | null
   controllerProfile: string
-  onControllerProfileChange: (value: string) => void
+  profileSource: HlrProfileSource
+  detectionState: HlrDetectionState
+  onControllerProfileChange: (value: string, source: HlrProfileSource) => void
+  onRetryDetection: () => void
   onChange: (payload: HlrSchemaPayload | null) => void
   /** 供上传页拦截「自定义样式但未选系统类型」的提交。 */
   onCustomActiveChange: (active: boolean) => void
@@ -130,7 +135,10 @@ function describeError(error: unknown): string {
 export default function HlrSchemaEditor({
   hlrFile,
   controllerProfile,
+  profileSource,
+  detectionState,
   onControllerProfileChange,
+  onRetryDetection,
   onChange,
   onCustomActiveChange,
 }: Props) {
@@ -259,6 +267,21 @@ export default function HlrSchemaEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hlrFile])
 
+  // 高置信度唯一识别结果自动预填；手动选择始终优先，异步结果不会覆盖用户选择。
+  const resolvedRecommendation =
+    detectionState.phase === 'resolved'
+      ? (detectionState.result.recommended ?? '')
+      : ''
+  useEffect(() => {
+    if (!hlrFile || !resolvedRecommendation) return
+    if (profileSource === 'manual') return
+    if (controllerProfile === resolvedRecommendation && profileSource === 'auto') {
+      return
+    }
+    handleSystemChange(resolvedRecommendation, 'auto')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hlrFile, resolvedRecommendation, profileSource, controllerProfile])
+
   function resetAll() {
     setScanTables([])
     setSelectedTableIndex(null)
@@ -339,10 +362,14 @@ export default function HlrSchemaEditor({
     emit(computePayload(nextFields, nextPattern, source, nextDirty))
   }
 
-  function handleSystemChange(nextProfile: string) {
+  function handleSystemChange(
+    nextProfile: string,
+    origin: HlrProfileSource = 'manual',
+  ) {
+    if (!nextProfile) return
     setError('')
     setPreview(null)
-    onControllerProfileChange(nextProfile)
+    onControllerProfileChange(nextProfile, origin)
 
     if (nextProfile === 'rpdu') {
       resetDraft()
@@ -362,16 +389,6 @@ export default function HlrSchemaEditor({
       emit(null)
       // 其他系统没有内置规则，选完系统直接进入配置
       setEditorOpen(true)
-      return
-    }
-
-    if (!nextProfile) {
-      // 自动识别：内置路径不需要样式；自定义草稿保留，但提交会被上传页拦截
-      if (mode === 'builtin') {
-        emit(null)
-      } else {
-        emit(computePayload(fields, idPattern, source, dirty))
-      }
       return
     }
 
@@ -702,14 +719,37 @@ export default function HlrSchemaEditor({
     summaryTitle = '手工配置'
   }
 
-  let badgeText = '自动识别'
+  let badgeText = '待选择系统类型'
   let badgeAccent = false
   if (mode === 'custom') {
     badgeText = '自定义样式'
     badgeAccent = true
   } else if (controllerProfile) {
-    badgeText = `${profileShort} 内置规则`
+    if (profileSource === 'auto') {
+      badgeText = `自动识别 · ${profileShort || controllerProfile}`
+    } else if (profileSource === 'manual') {
+      badgeText = `手动选择 · ${profileShort || controllerProfile}`
+    } else {
+      badgeText = `${profileShort || controllerProfile} 内置规则`
+    }
   }
+
+  const resolvedResult =
+    detectionState.phase === 'resolved' ? detectionState.result : null
+  const recommendedProfile = resolvedResult?.recommended ?? ''
+  const recommendedCandidate =
+    resolvedResult?.candidates.find(
+      (candidate) => candidate.profile === recommendedProfile,
+    ) ?? null
+  const recommendedLabel = recommendedProfile
+    ? (recommendedCandidate?.display_name ??
+      SHORT_PROFILE[recommendedProfile] ??
+      recommendedProfile)
+    : ''
+  const manualDiffersFromRecommendation =
+    profileSource === 'manual' &&
+    recommendedProfile !== '' &&
+    controllerProfile !== recommendedProfile
 
   const dialogStatus = controllerMissing
     ? '请先在页面上选择系统类型'
@@ -746,10 +786,14 @@ export default function HlrSchemaEditor({
           <select
             className="hlr-select"
             value={controllerProfile}
-            onChange={(e) => handleSystemChange(e.target.value)}
+            onChange={(e) => handleSystemChange(e.target.value, 'manual')}
             disabled={isBusy}
           >
-            <option value="">自动识别</option>
+            <option value="" disabled>
+              {detectionState.phase === 'detecting'
+                ? '正在识别系统类型…'
+                : '请选择系统类型'}
+            </option>
             <option value="ams">环控系统（AMS）</option>
             <option value="fgmc">燃油系统（FGMC）</option>
             <option value="hscu">液压系统（HSCU）</option>
@@ -825,6 +869,143 @@ export default function HlrSchemaEditor({
           </div>
         )}
       </div>
+
+      {detectionState.phase !== 'idle' && (
+        <div
+          className={`hlr-detect${
+            detectionState.phase === 'error' ? ' hlr-detect--error' : ''
+          }${detectionState.phase === 'ambiguous' ? ' hlr-detect--warn' : ''}`}
+          aria-live="polite"
+        >
+          {detectionState.phase === 'detecting' && (
+            <div className="hlr-detect__line">
+              <span className="hlr-detect__spinner" aria-hidden="true" />
+              <span className="hlr-detect__text">
+                正在识别系统类型，您也可以直接手动选择。
+              </span>
+            </div>
+          )}
+
+          {resolvedResult && (
+            <>
+              <div className="hlr-detect__line hlr-detect__line--wrap">
+                <span className="hlr-detect__title">
+                  {profileSource === 'manual'
+                    ? controllerProfile === recommendedProfile
+                      ? `已手动选择 ${recommendedLabel}，与识别建议一致`
+                      : `识别建议为 ${recommendedLabel}`
+                    : `自动识别为 ${recommendedLabel}，可修改`}
+                </span>
+                {manualDiffersFromRecommendation && (
+                  <button
+                    type="button"
+                    className="hlr-detect__action"
+                    onClick={() =>
+                      handleSystemChange(recommendedProfile, 'manual')
+                    }
+                    disabled={isBusy}
+                  >
+                    使用建议
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
+          {detectionState.phase === 'ambiguous' && (
+            <>
+              <div className="hlr-detect__line">
+                <span className="hlr-detect__title">
+                  {detectionState.result.message}
+                </span>
+              </div>
+              {detectionState.result.candidates.length > 0 && (
+                <div className="hlr-detect__candidates">
+                  {detectionState.result.candidates.map((candidate) => {
+                    const selected =
+                      profileSource === 'manual' &&
+                      controllerProfile === candidate.profile
+                    return (
+                      <div
+                        key={candidate.profile}
+                        className={`hlr-detect__candidate${
+                          selected ? ' hlr-detect__candidate--selected' : ''
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          className="hlr-detect__candidate-select"
+                          onClick={() =>
+                            handleSystemChange(candidate.profile, 'manual')
+                          }
+                          disabled={isBusy}
+                          aria-pressed={selected}
+                        >
+                          <span className="hlr-detect__candidate-head">
+                            <span className="hlr-detect__candidate-name">
+                              {candidate.display_name}
+                            </span>
+                            {selected && (
+                              <span className="hlr-detect__candidate-meta">
+                                已选择
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              <div className="hlr-detect__line hlr-detect__line--wrap">
+                <span className="hlr-detect__text">
+                  以上都不是？可选择“其他系统”并自行配置表格样式。
+                </span>
+                <button
+                  type="button"
+                  className="hlr-detect__action"
+                  onClick={() => handleSystemChange('generic', 'manual')}
+                  disabled={isBusy}
+                >
+                  以上都不是，选择其他系统
+                </button>
+              </div>
+            </>
+          )}
+
+          {detectionState.phase === 'unknown' && (
+            <div className="hlr-detect__line hlr-detect__line--wrap">
+              <span className="hlr-detect__text">
+                未识别为内置系统，请手动选择正确的系统类型；若均不适用，请选择“其他系统”并配置表格样式。
+              </span>
+              <button
+                type="button"
+                className="hlr-detect__action"
+                onClick={() => handleSystemChange('generic', 'manual')}
+                disabled={isBusy}
+              >
+                选择“其他系统”
+              </button>
+            </div>
+          )}
+
+          {detectionState.phase === 'error' && (
+            <div className="hlr-detect__line hlr-detect__line--wrap">
+              <span className="hlr-detect__text">
+                系统类型识别失败：{detectionState.message}。仍可直接在上方手动选择系统类型。
+              </span>
+              <button
+                type="button"
+                className="hlr-detect__action"
+                onClick={onRetryDetection}
+                disabled={isBusy}
+              >
+                重试识别
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {mode === 'builtin' && controllerProfile === 'rpdu' && (
         <div className="hlr-alert hlr-alert--info">

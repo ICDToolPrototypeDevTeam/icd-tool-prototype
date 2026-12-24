@@ -11,7 +11,7 @@ interface Props {
   eoicdPublisherFile: FileItem | null
   eoicdSubscriberFile: FileItem | null
   traceabilityFiles: FileItem[]
-  /** 任务附件：只随任务保存，不参与任何解析（仅管理员可在历史结果页下载） */
+  /** 任务附件：上传的 Word/Excel 自动参与引用解析（PDF 等格式不允许上传） */
   attachmentFiles: FileItem[]
   selectedPreviewFile: FileItem | null
   onHlrWordChange: (file: FileItem | null) => void
@@ -82,9 +82,22 @@ export default function CorrectnessFileUpload({
   function handleAttachments(e: React.ChangeEvent<HTMLInputElement>) {
     const files = e.target.files
     if (!files) return
-    // 附件不参与分析，也不进预览；只追加到待上传清单。
-    const items = Array.from(files).map(makeFileItem)
-    onAttachmentChange([...attachmentFiles, ...items])
+    const picked = Array.from(files)
+    const accepted = picked.filter((f) => {
+      const lower = f.name.toLowerCase()
+      return lower.endsWith('.docx') || lower.endsWith('.xlsx')
+    })
+    const rejected = picked.filter((f) => !accepted.includes(f))
+    if (rejected.length > 0) {
+      alert(
+        `支撑材料仅支持 .docx / .xlsx，已拒绝：${rejected.map((f) => f.name).join('、')}`,
+      )
+    }
+    if (accepted.length > 0) {
+      onAttachmentChange([...attachmentFiles, ...accepted.map(makeFileItem)])
+    }
+    // 允许重复选择同名文件
+    e.target.value = ''
   }
 
   function renderFileItem(
@@ -242,10 +255,13 @@ export default function CorrectnessFileUpload({
             )}
           </div>
 
-          {/* Attachment files (optional, multi, any type, not analyzed) */}
+          {/* Attachment files (optional, multi; Word/Excel auto-used for reference resolution) */}
           <div className="file-section">
             <div className="file-section__title">
-              <Paperclip size={16} /> 其他支撑材料（如 DD 表） <span className="file-section__optional">选填（0-N）</span>
+              <Paperclip size={16} /> 其他支撑材料（如 ICD / DD 表） <span className="file-section__optional">选填（0-N）</span>
+            </div>
+            <div className="file-section__optional" style={{ margin: '4px 0 8px' }}>
+              支持 .docx / .xlsx，上传后自动参与引用解析与报告展示（PDF 等其他格式不支持）。
             </div>
             {attachmentFiles.length > 0 && (
               <div className="file-list">
@@ -275,7 +291,7 @@ export default function CorrectnessFileUpload({
             {renderUploadButton(
               '添加支撑材料',
               attachmentInputRef,
-              undefined,
+              '.docx,.xlsx',
               handleAttachments,
               true
             )}

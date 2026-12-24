@@ -21,6 +21,7 @@ from app.v4.llm_cache import (
     resolve_model,
 )
 from app.v4.models import HLRLabel, HLRLabelOutput, HLRRequirement
+from app.v4.reference_integration.keys import analysis_text, req_internal_key
 
 DEFAULT_DEVICE_EXAMPLES = ("风扇", "RFAN", "FCM", "ADC")
 DEFAULT_SIGNAL_EXAMPLES = ("速度", "SPEED", "RPM", "温度", "状态")
@@ -103,7 +104,7 @@ def _normalize_label_input_text(text: str) -> str:
 def _build_label_prompt(hlr: HLRRequirement) -> str:
     return (
         f"需求ID: {hlr.requirement_id}\n"
-        f"需求正文: {_normalize_label_input_text(hlr.content)}"
+        f"需求正文: {_normalize_label_input_text(analysis_text(hlr))}"
     )
 
 
@@ -177,8 +178,9 @@ def _build_label_from_api(hlr: HLRRequirement, data: dict) -> HLRLabel:
     attr_categories = data.get("attr_categories", []) or []
     direction_keywords = data.get("direction_keywords", []) or []
 
-    # Build enriched_text (content only; structured labels handled by 6 dims)
-    enriched = hlr.content
+    # Build enriched_text from the runtime analysis copy; structured labels
+    # are handled by the 6 dims.
+    enriched = analysis_text(hlr)
 
     return HLRLabel(
         hlr_id=hlr.requirement_id,
@@ -193,10 +195,10 @@ def _build_label_from_api(hlr: HLRRequirement, data: dict) -> HLRLabel:
 
 
 def _fallback_label(hlr: HLRRequirement) -> HLRLabel:
-    """Fallback: empty labels, enriched_text = original content."""
+    """Fallback: empty labels, enriched_text = runtime analysis copy."""
     return HLRLabel(
         hlr_id=hlr.requirement_id,
-        enriched_text=hlr.content,
+        enriched_text=analysis_text(hlr),
     )
 
 
@@ -208,6 +210,7 @@ def label_hlrs(
     tracker: ReuseTracker | None = None,
     cache_kind: str = KIND_HLR_LABEL,
     dynamic: DynamicConcurrency | None = None,
+    cache_context_digest: str | None = None,
 ) -> dict[str, HLRLabel]:
     """Label all HLR requirements via the LLM factory, with caching.
 
@@ -230,16 +233,20 @@ def label_hlrs(
     `app.v4.llm.factory.get_llm`. Per-arg overrides removed in 2026-07-27
     because every other LLM site in V4 also goes through this single channel.
     """
-    # Try batch cache first
+    # Try batch cache first.  When a reference-context digest is supplied,
+    # the recorded digest must match exactly; missing/mismatched digests are
+    # treated as a cache miss so affected labels get relabeled.
     if cache_path and cache_path.exists():
         print(f"  [label] Loading cached labels from {cache_path}")
         try:
             data = json.loads(cache_path.read_text(encoding="utf-8"))
-            loaded = {hlr_id: HLRLabel(**lbl) for hlr_id, lbl in data.get("labels", {}).items()}
-            # 整批标注来自中断前 → 计入复用（tracker 仅恢复运行非 None）
-            if tracker is not None and loaded:
-                tracker.add(reused=len(loaded))
-            return loaded
+            if cache_context_digest is None or data.get("cache_context_digest") == cache_context_digest:
+                loaded = {hlr_id: HLRLabel(**lbl) for hlr_id, lbl in data.get("labels", {}).items()}
+                # 整批标注来自中断前 → 计入复用（tracker 仅恢复运行非 None）
+                if tracker is not None and loaded:
+                    tracker.add(reused=len(loaded))
+                return loaded
+            print("  [label] Cache context changed, re-labeling...", file=sys.stderr)
         except Exception:
             print(f"  [label] Cache invalid, re-labeling...", file=sys.stderr)
 
@@ -252,7 +259,7 @@ def label_hlrs(
         # factory raises ValueError when API key is missing and mock is off;
         # fall back to empty labels (callers can store them in cache).
         print(f"  [label] {type(e).__name__}: {e} — using fallback (empty labels)", file=sys.stderr)
-        return {hlr.requirement_id: _fallback_label(hlr) for hlr in hlr_reqs}
+        return {req_internal_key(hlr): _fallback_label(hlr) for hlr in hlr_reqs}
 
     labels: dict[str, HLRLabel] = {}
     total = len(hlr_reqs)
@@ -297,7 +304,7 @@ def label_hlrs(
                 hits += 1
                 if tracker is not None:
                     tracker.add(reused=1)
-                labels[hlr.requirement_id] = lbl
+                labels[req_internal_key(hlr)] = lbl
                 print(f"  [label] {idx + 1}/{total} {hlr.requirement_id} HIT "
                       f"bus={lbl.bus_types} devices={lbl.devices[:3]}...")
                 continue
@@ -324,7 +331,7 @@ def label_hlrs(
         idx, hlr = item[0], item[1]
         if tracker is not None:
             tracker.add(rerun=1)
-        labels[hlr.requirement_id] = lbl
+        labels[req_internal_key(hlr)] = lbl
         print(f"  [label] {idx + 1}/{total} {hlr.requirement_id} "
               f"bus={lbl.bus_types} devices={lbl.devices[:3]}...")
 
@@ -343,7 +350,7 @@ def label_hlrs(
 
     # 并行时 labels 的插入顺序是完成顺序；按入参顺序重建，保证产物与串行版本
     # 逐字节一致（下游可能按 dict 顺序遍历）。
-    labels = {hlr.requirement_id: labels[hlr.requirement_id] for hlr in hlr_reqs}
+    labels = {req_internal_key(hlr): labels[req_internal_key(hlr)] for hlr in hlr_reqs}
 
     # 仅命中时打汇总（miss 不打印）：首跑与恢复未命中的日志格式一致，避免「全 MISS」歧义
     if cache is not None and hits:
@@ -356,10 +363,13 @@ def label_hlrs(
             total_labeled=len(labels),
             labels=labels,
         )
-        cache_path.write_text(
-            output.model_dump_json(indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        if cache_context_digest is None:
+            cache_text = output.model_dump_json(indent=2, ensure_ascii=False)
+        else:
+            payload = json.loads(output.model_dump_json())
+            payload["cache_context_digest"] = cache_context_digest
+            cache_text = json.dumps(payload, ensure_ascii=False, indent=2)
+        cache_path.write_text(cache_text, encoding="utf-8")
         print(f"  [label] Labels cached to {cache_path}")
 
     return labels

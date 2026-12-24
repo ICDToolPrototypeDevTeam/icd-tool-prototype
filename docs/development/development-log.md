@@ -51,6 +51,328 @@
 
 ## 3. 开发记录
 
+### 2026-12-23 引用技术内容作为需求侧技术断言（ADR-015 A1）
+
+#### 任务目标
+
+按 ADR-015 A1 把裁判可见范围内父级显式 `explanatory` 引用与章节继承引用（`explanatory`/`referential`）的已核实技术内容统一视为需求侧技术断言，用于与 EoICD 的一致性对照；共识阶段对已证实的引用侧技术矛盾执行后端确定性门控强制 `inconsistent`，未命中、部分提取、指针、诊断等缺口不猜测为矛盾且不单独改判；冻结匹配输入与无引用行为，不实施跨表引用追踪。
+
+#### 完成内容
+
+1. 独立裁判通道：新增 `reference_judge.py`，将父级显式 `explanatory` 已核实引用投射到仅裁判可见的 `context["judge"]["explicit"]`；与既有 `judge.inherited` 统一渲染为需求侧技术断言并提供双通道去重/拷贝合并。不写回父级证据、证据组、`expected_row_keys`、状态、覆盖台账或匹配输入。
+2. 条件化提示词与结构契约：`prompt_section.py` 仅当 `judge.explicit` 或 `judge.inherited` 为非空列表时走 A1 渲染，否则保持旧渲染逐字节一致；A1 路径移除“辅助/非强制”降级措辞，并仅在共识提示词追加结构化 `reference_conflicts` 输出要求。三个基础提示词文件未改。
+3. 共识确定性门控：`models.py` 新增带默认值的 `ReferenceConflict`、`ConsensusResult.reference_conflicts` 与 `InconsistentAttribute.origin`；`reference_verdict.py` 防御性解析冲突、校验合格引用上下文与存活真实 provider（仅规范 `covered`/`inconsistent`/`needs_review` 及其别名），在 `review_agent.py` 缓存命中/未命中两侧一致执行纯幂等门控，有效引用矛盾强制 `final_coverage_status="inconsistent"` 并并入带来源的 `inconsistent_attributes`；无效或被拒的原始冲突由门控深拷贝并清空 `reference_conflicts`，不改原对象及状态/属性/分析；provider 原始输出与调用失败/零存活保守路径不变。
+4. 聚合与报告：`aggregate.py` 双通道上下文透传并合并需求级 `reference_conflicts` 与属性首个非空 `origin`，`report_restricted` 时剥离新冲突与属性；`report_generator.py` 仅在非空时写入 `match_evidence`。`report_view.py`、`analysis_report_builder.py`、`analysis_report_excel_generator.py`、`diff_report_excel_common.py`、`diff_report_excel_generator.py` 按引用上下文切换角色/通知/范围说明/汇总分类口径；`origin` 经报告转换保留，确定性 Excel 在分析报告不一致点与多模型明细属性列仅于非空时显示“来源：引用技术内容…”，保留旧标签兼容、权限脱敏、无引用报告原布局文案与无来源旧渲染。
+5. 权限边界加固：仅模型可见而报告禁显的继承引用若实际生成裁判条目，`units.py` 仅追加既有安全 `REPORT_DISALLOWED` 报告缺口标记，触发 `aggregate.py` 既有报告受限脱敏，来源内容及派生属性/冲突/分析不回显报告。
+6. 工程外验证与旧测试适配：所有 A1 测试、验证脚本、基线和证据均放在工程外；既有外部回归测试初始有 3 个模块因 A1 预期文案/标题/标签及“非空裁判列表即走 A1 结构路径”的有意行为变化更新断言，最终审查修复波次另更新 2 个模块关于门控清理深拷贝与安全 `REPORT_DISALLOWED` 标记的预期；原内容、多行保留、权限、脱敏及边界断言保留，未修改生产代码做适配。
+
+#### 新增/修改文件
+
+1. 新增生产文件：`backend/app/v4/reference_integration/reference_judge.py`、`backend/app/v4/reference_integration/reference_verdict.py`。
+2. 修改生产文件：`backend/app/v4/models.py`、`backend/app/v4/comparison/{review_agent,report_generator}.py`、`backend/app/v4/reference_integration/{units,inherited_judge,prompt_section,aggregate,report_view}.py`、`backend/app/v4/reporting/analysis_report_builder.py`、`backend/app/v4/doc_generators/{analysis_report_excel_generator,diff_report_excel_common,diff_report_excel_generator}.py`。
+3. 测试与证据全部位于工程外：`C:/tmp/icd_a1_tests/`（6 个测试模块、52 项测试，含最终审查修复新增的 `test_reference_a1_fix_pass.py` 14 项）、`C:/tmp/icd_a1_verify/`（基线、冻结/实跑脚本、日志与 JSON 报告）；未向仓库新增或修改任何测试/证据文件。
+4. 文档：`docs/decisions/ADR-015-引用技术内容作为需求侧技术断言.md`、`docs/decisions/ADR-014-章节继承证据升级与裁判使用口径.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/development/development-log.md`、`CHANGELOG.md`；文档复核补充同步了业务流程 Step 4/5/6 与后端模块职责/模块边界约束中的引用技术断言、共识确定性门控和来源展示口径。
+
+#### 验证方式
+
+1. A1 外部测试套件：`cd backend && PYTHONPATH=".;C:/tmp/icd_a1_tests" PYTHONIOENCODING=utf-8 python -m unittest discover -s C:/tmp/icd_a1_tests -p "test_*.py" -v`。
+2. 既有外部回归套件：`cd backend && PYTHONPATH=".;C:/tmp/icd_inherited_step1_tests" PYTHONIOENCODING=utf-8 python -m unittest discover -s C:/tmp/icd_inherited_step1_tests -p "test_*.py" -v`。
+3. 匹配冻结与解析重放：`cd backend && PYTHONIOENCODING=utf-8 python C:/tmp/icd_a1_verify/verify_matching_freeze.py`。
+4. 真实模型目标案例复跑：`cd backend && PYTHONIOENCODING=utf-8 python C:/tmp/icd_a1_verify/replay_real_cases.py`。
+5. 静态检查：`git diff --check`、三个基础 prompt 文件 `git diff --exit-code`、`git status --short`。
+
+#### 验证结果
+
+1. 首次验证（最终审查修复波次前快照）：A1 外部测试 `Ran 38 tests in 0.215s`，`OK`（退出码 0）；适配前既有外部回归 `Ran 141 tests`，22 项失败均为有意 A1 预期变化（非生产回归），适配外部测试后 `Ran 141 tests in 0.346s`，`OK`（退出码 0）；记录见 `a1_tests.log`、`old_regression_before.log`、`old_regression_after1.log` 与 `old_regression_adaptation.json`。
+2. 最终修复波次（单次 TDD）：新增外部 `test_reference_a1_fix_pass.py` 14 项覆盖安全 `REPORT_DISALLOWED` 标记与聚合脱敏、被拒冲突深拷贝清空/缓存剥离、存活 provider 规范状态白名单、`origin` 传播与确定性 Excel 来源展示；先在未改生产代码时运行观察到 12 failures/4 errors（`fix_pass_red.log`，既有 gate/旧权限测试适配前 RED 见 `fix_pass_gate_old_red.log`、`fix_pass_old_red.log`），实施最小修复后新模块 `Ran 14 tests in 0.130s` `OK`（`fix_pass_new_green.log`）。
+3. 最终复验：A1 外部测试 `Ran 52 tests in 0.340s` `OK`（退出码 0，6 模块，`a1_tests_fix_pass.log`）；既有外部回归 `Ran 141 tests in 0.359s` `OK`（退出码 0，`old_regression_fix_pass.log`；修复波次仅外部更新 `test_reference_verdict_gate.py` 与 `test_inherited_report_v2.py` 的清理/安全标记期望，备份 `old_tests_before_a1_fix_pass/`，未放宽内容/权限/脱敏断言）。
+4. 匹配冻结：退出码 0，`units=16 diffs=0 all_frozen=True explicit_only_added=True`，仅新增 `judge.explicit` 共 4 个单元、39 条断言，解析重放结果与保存结果一致；最终日志 `freeze_run_fix_pass.log`、证据 `freeze_report.json`。
+5. 真实模型复跑（修复后）：退出码 0，`live_replay=PASS targets=5 passed=5 elapsed=63.25s`；`JD_FS_0004_HL_57`（REV-0008）由 `covered` 改为 `inconsistent` 并输出带来源的 `Range` 引用矛盾；`JD_FS_0004_HL_1473`（REV-0009）、`JD_FS_0004_HL_2205`（REV-0007）保持 `inconsistent` 并保留/合并冲突属性与来源；仅坐标系差异的 `JD_FS_0004_HL_2204`（REV-0001）与仅指针缺口的 `JD_FS_0004_HL_1406`（REV-0015）均保持 `needs_review` 且无冲突。证据 `live_replay_result.json`、`live_replay_consensus.json`、`live_replay_fix_pass.log`、`a1_verification_summary.json`。
+6. 静态检查：`git diff --check` 退出码 0（仅既有 LF/CRLF 提示）；三个基础 prompt 文件 diff 为空；`git status --short` 仅含本次声明的生产/文档文件，无测试、脚本、基线或日志进入仓库；最终日志 `static_checks_fix_pass.log`。
+
+#### 遗留问题
+
+1. 单模型报告按设计仍展示各 provider 的原始判断状态，不改写 provider 输出；最终合并结论、多模型报告与不一致问题清单以共识门控结果为准。
+2. 已登记的非阻塞小项（本轮不修复）：A1 提示词缺口行仍复用“辅助说明缺口”，后续可改为通用“引用文件技术内容缺口”；模型可见但报告禁显的隐藏继承来源在 `引用核对` 备注中的安全 `REPORT_DISALLOWED` 标记可能因报告缺口与 `gap_codes` 两条既有路径各展示一次，隐私脱敏不受影响。
+3. 未实施跨表引用追踪；未进行前后端页面 / Docker 容器端到端手工验收；本分支改动尚未提交或推送，由用户确认后手动管理 Git/GitHub。
+
+#### 下一步建议
+
+1. 用户核对工作区差异后手动提交本分支并创建 PR。
+2. 如需在交付页面复核 A1 报告展示，可重跑目标真实任务并检查多模型报告/不一致问题清单的引用矛盾条目与 `引用核对` 页。
+
+### 2026-12-23 章节继承单表证据升级（ADR-014 第一步）
+
+#### 任务目标
+
+按 ADR-014 第一步将章节继承单表证据从“仅唯一行 + 身份列 + 表指针”升级为：同对象全部可信匹配行、通用技术列抽取、合并单元格/占位/重复物理行治理、显式未命中缺口与诊断，并让完整证据进入独立只读模型裁判通道及既有非规范辅助展示；同时冻结已验收的匹配链路与结果，不实施第二步跨表引用追踪。
+
+#### 完成内容
+
+1. 表格内核与需求候选：新增纯表格内核 `table_kernel.py`（表快照、逻辑行、列规格、合并范围裁剪与锚点归属、垂直合并仅传播到逻辑锚行、占位/横幅/表头/重复物理行治理与诊断）和词法/结构候选抽取 `inherited_demands.py`（技术 token、引号字面量、枚举项，不含业务词表），不修改旧严格抽取器语义。
+2. 扩展继承证据抽取：新增 `inherited_evidence.py`，组合多行可信匹配、通用技术列、显式 `inherited_unmatched` 缺口及诊断；对发送者/来源归属、标题注解括号、通用要求前缀/后缀及显式“等”与裸后缀采用封闭通用语法判别，避免把结构成分误报为缺失项；`inherited_scope.py` 的旧抽取保持为匹配基线，仅扩展证据结构默认字段。
+3. 解析与安全投影：`models.py` / `resolver.py` / references `__init__.py` 扩展继承侧车字段并升至 `RESOLVE_VERSION "3"`；同步保留旧严格匹配行基线 `inherited_matching_rows`。`resolution.py` 与 `report_view.py` 对扩展 `raw_value` 允许合法换行/制表符、统一 CRLF/CR、拒绝 NUL/其他控制字符与超长/空白值，并保持旧模式严格校验；`units.py` 仅用严格旧基线构建匹配投影，裁判与报告使用扩展完整行，并对缺少基线的历史产物回退重验。
+4. 独立裁判与展示：新增 `inherited_judge.py`，以固定只读提示段把继承条目、逐行技术字段、未命中缺口和诊断写入 `context["judge"]["inherited"]`，多行值续行安全缩进，单行输出保持字节一致；`aggregate.py`、`prompt_section.py` 接线裁判上下文，`report_view.py` 展示扩展字段，不改变旧条目的展示。
+5. 多代理实施与回归修复：并行实施后针对审查发现修复了发送者归属误报、多行 `raw_value` 在投影/裁判/报告中丢失、带注解标题与通用 schema 语法过报/漏报、历史产物纯边界控制字符可通过旧基线泄漏到匹配等问题；外部测试中两条旧期望按显式“等”与裸无“等”后缀拆分更新。
+6. 范围边界：未修改匹配算法、profile、Labeler、评分、阈值、排序、`match_content`、`reference_match_clues`、`model.auxiliary`、文件解析器及规范聚合/阻断语义；未实施跨表追踪。
+
+#### 新增/修改文件
+
+1. 新增生产文件：`backend/app/v4/references/table_kernel.py`、`inherited_demands.py`、`inherited_evidence.py`、`backend/app/v4/reference_integration/inherited_judge.py`。
+2. 修改生产文件：`backend/app/v4/references/{__init__,models,resolver,inherited_scope}.py`、`backend/app/v4/reference_integration/{aggregate,prompt_section,report_view,resolution,units}.py`。
+3. 测试与证据全部位于工程外：`C:/tmp/icd_inherited_step1_tests/`（9 个测试模块、141 项测试，新增 `test_inherited_multiline_projection.py` 17 项与 `test_inherited_step1_targeted.py` 14 项），`C:/tmp/icd_inherited_step1_verify/`（匹配冻结、真实样本核验脚本、冻结基线及结果日志）；未向仓库新增或修改测试文件。
+4. 文档：`docs/decisions/ADR-014-章节继承证据升级与裁判使用口径.md`、`docs/development/development-log.md`、`CHANGELOG.md`；文档复核后补充 `docs/architecture/current-architecture.md` 的引用解析 A/B 侧模块职责、Step 4 只读继承裁判通道与模块边界约束。过程计划/设计保存在 `docs/superpowers/` 仅作过程记录。
+
+#### 验证方式
+
+1. 外部测试套件：`cd backend && PYTHONIOENCODING=utf-8 PYTHONPATH=".;C:/tmp/icd_inherited_step1_tests" python -m unittest discover -s C:/tmp/icd_inherited_step1_tests -p "test_*.py"`。
+2. 匹配冻结核验：`PYTHONIOENCODING=utf-8 python C:/tmp/icd_inherited_step1_verify/verify_matching_freeze.py`。
+3. 真实样本核验：`PYTHONIOENCODING=utf-8 python C:/tmp/icd_inherited_step1_verify/verify_real_sample.py`。
+4. 代码差异检查：`git diff --check` 与 `git status --porcelain=v1`。
+
+#### 验证结果
+
+1. 外部测试套件通过：`Ran 141 tests in 0.350s`，`OK`（退出码 0）。
+2. 匹配冻结核验通过：退出码 0，耗时 13.887s，`diffs=0`、`all_frozen=True`；真实解析 16 条结果/220 项比较、B 侧 16 个单元/320 个字段、反向匹配 16 份 profile/256 字段及 196 个 profile 键、合成单/多行与非继承上下文/提示词均与冻结基线一致。
+3. 真实样本核验通过：退出码 0，`checks=47 passed=47 failed=0`、`all_passed=True`；T3 表 10 个物理行中治理出 3 个真实行、3 个占位行、3 个空行，新证据覆盖 3 个真实信号及技术列，`inherited_unmatched` 恰好为子需求列出但附件未抄录的 5 个信号项。
+4. `git diff --check` 退出码 0；`git status` 仅包含本次预期生产改动、ADR-014 与过程文档，工程内无测试或结果产物。
+
+#### 遗留问题
+
+1. 第二步通用跨表引用追踪尚未实施，需另开 Issue 按 ADR-014 推进。
+2. 当前样例附件只抄录部分表格（T3 仅 3 个真实信号），完整 8 项信号的验收需使用包含完整表内容的附件。
+3. 尚未进行前后端页面 / Docker 容器端到端手工验收；本分支尚未提交或推送（按约定由用户确认后手动管理 Git/GitHub）。
+4. 仓库内既有忽略目录 `backend/reference_tests/test_resolver_inheritance` 仍固守旧契约（期望 `RESOLVE_VERSION "2"` 与旧继承原因/行数），未修改；当前契约验证以工程外新测试套件为准。
+5. 通用语法仍基于封闭的角色/动词/要求词集合，遇到集合外的特殊角色、动词或生僻复合后缀可能保守报告为待核对项；后续可按真实样本反馈扩展通用集合，不引入样例业务词表。
+6. 真实任务复核遗留（2026-12-23，任务 `ad723b47-b6a5-4be7-a8e8-e51ee45e23e7`，另开 Issue 修复，不在 ADR-014 第一步范围）：
+   - LLM Labeler 输出非确定性：同一输入两次运行的 `hlr_labels.json` 有 20 个条目不同；在匹配代码确定的前提下导致匹配结果漂移。
+   - `main:10 JD_FS_0004_HL_1474` 本次被 Labeler 打上 `bus_types=["A429"]`，触发既有 D2 空总线回落门控 `_select_empty_bus_scope_candidates` 的 `if hlr_prof.bus_types: return None` 短路；尽管 `MessageScopeIndex.resolve` 已能唯一锚定 `FCM_3` 组 10 个正确块，最终仍误判为“待确定”并选中 20 个无关块；临时清空 `bus_types` 后该门可返回正确的 10 个键。建议另开 Issue 泛化调整该门控并评估对其他 profile 的影响，不写死业务词表。
+   - `main:1 JD_FS_0004_HL_2204` 同为 20 个已匹配块，但新结果相比旧基线任务 `08230dcd-d488-4d0f-bf67-f23a13ac65cb` 发生 Top20 组成漂移（如换出 `L031` Beacon、`L346` GPWS_Inhibits 相关块，换入 `L270` TAWS 等块），需另行人工复核。
+   - ADR-014 第一步改动本身已确认生效且不改变匹配；上述问题在独立 Issue 中处理，记录时尚未修复、尚未验证修复。
+
+#### 下一步建议
+
+1. 用户复核本次改动与外部验证结果后，手动提交当前分支并发起 PR。
+2. 另开 Issue 设计并实施第二步跨表引用追踪（深度上限、环路检测、断链/冲突保留）。
+3. 获取完整 8 项信号的样例附件后补做完整验收，并按需做页面端到端验证。
+4. 另开 Issue 修复 Labeler 输出 `bus_types` 触发空总线门控导致 `main:10 HL_1474` 误判及匹配稳定性问题，并复核 `main:1 HL_2204` 组成漂移。
+
+### 2026-12-22 反向引用支持章节总引用继承
+
+#### 任务目标
+
+识别“章节开头一条总引用声明绑定对象与外部具体表，后续同章节需求不再重复声明引用”的写法：为物理范围内、没有任何自有检测或锚点链接的兄弟需求生成非规范性侧车继承引用，严格抽取行级/属性证据并按三态降级，同时保持父显式引用、规范证据、覆盖判定和既有业务汇总不变。
+
+#### 完成内容
+
+1. 继承规则与声明配对：新增 `section_inheritance.py`，识别句首中文范围词“本章节 / 本节 / 本章”，按对象—引用触发词—文件—表在局部 span 内配对，支持“其中”对象列表收窄候选，排除文档编号与书名号文件别名误识别；子需求存在任一自有检测或锚点链接（不论角色、目标或成功失败）即整条跳过继承。
+2. 严格证据抽取：新增 `inherited_scope.py`，仅对 `table` / `sheet_region` 做结构校验、标记行过滤、方向/设备/通道限定、唯一身份行校验、属性/定义列选择与空值/公式/错误值剔除，返回 `INHERITED_ROWS` / `INHERITED_PARTIAL` / `INHERITED_POINTER_ONLY`。多行命中不合并；无属性词仅允许身份、名称、标识定义列（含真实表“英文名称 / 中文名称”表头）；纯数字设备/通道值不参与自由文本限定，避免把周期等实测数值误当通道/设备并产出错误行断言。
+3. Resolver 与版本：`resolver.py` 第一遍显式解析保持不变，第二遍仅在父非规范性引用绑定成功且子需求无自有检测时追加继承侧车 ref（`RI*`、`role` 仅 `explanatory` / `referential`、`status=resolved`、`evidence_ids=[]`、`inherited_from` / `inherited_rows`）；`models.py` 仅在继承分支序列化侧车字段。`RESOLVE_VERSION` 由 `"1"` 升至 `"2"`，旧 resolution 缓存失效重算，schema/parse/prompt 版本不变。
+4. B 侧集成：`resolution.py` 白名单清洗侧车字段并生成继承统计；`units.py` 仅将 `explanatory` + `model_allowed` + 已核实行/部分断言的继承证据加入模型参考辅助信息，指针与 `referential` 不进入模型；`report_view.py` / `report_sheet.py` 使用“辅助说明（章节继承）/参考性引用（章节继承）”独立标签、展示已核实值及部分/指针非阻断说明，不改变规范覆盖/阻断判定和既有显式汇总。
+5. 测试与审查修复：补充真实触发词 span 配对、“其中”收窄、通用中英文名称列角色、纯数字限定符回归测试；独立审查发现的“数值周期误命中数字通道”问题已按根因修复并先写失败测试再验证通过。
+
+#### 新增/修改文件
+
+1. 新增生产文件：`backend/app/v4/references/section_inheritance.py`、`backend/app/v4/references/inherited_scope.py`。
+2. 修改生产文件：`backend/app/v4/references/{__init__,models,resolver}.py`、`backend/app/v4/reference_integration/{resolution,units,report_view,report_sheet}.py`。
+3. 测试（位于本地忽略的 `backend/reference_tests/`，不随 Git 跟踪）：新增 `test_inherited_evidence.py`、`test_resolver_inheritance.py`、`test_inheritance_report.py`；修改 `test_section_inheritance.py`、`b/test_store_resume.py`。
+4. 文档：`CHANGELOG.md`、`docs/development/development-log.md`。`docs/architecture/current-architecture.md` 未维护 references/reference_integration 子模块清单，按计划不修改；`docs/project/scope.md`、`docs/architecture/api.md` 的输入边界与 API 契约未变化，不修改。
+
+#### 验证方式
+
+1. 生产模块编译：`cd backend && PYTHONIOENCODING=utf-8 python -W error -m py_compile app/v4/references/section_inheritance.py app/v4/references/inherited_scope.py app/v4/references/resolver.py app/v4/references/models.py app/v4/references/__init__.py app/v4/reference_integration/resolution.py app/v4/reference_integration/units.py app/v4/reference_integration/report_view.py app/v4/reference_integration/report_sheet.py`。
+2. 全量参考测试：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest discover -s reference_tests -p "test_*.py" -q`。
+3. B 侧摘要/聚合/单元接线：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest reference_tests.b.test_reference_summary_wiring reference_tests.b.test_aggregate_gate reference_tests.b.test_units_keys -v`。
+4. 版本回退与缓存隔离：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest reference_tests.b.test_store_resume -q`。
+5. 确定性样本回放：复制原任务输入到全新临时 job 目录，调用 `run_reference_stage` 重跑；旧任务只读取作对照，不写入、不复用其 resolution 缓存。
+
+#### 验证结果
+
+1. 编译通过（退出码 0，无输出）。
+2. 全量参考测试通过：`Ran 196 tests in 3.124s`，`OK`（含约 90 项继承/证据/报告聚焦测试；日志中的失败/取消 traceback 为既有异常路径测试预期输出）。
+3. B 侧接线测试通过：`Ran 33 tests in 0.154s`，`OK`。
+4. 版本回退与缓存测试通过：`Ran 13 tests in 0.949s`，`OK`。
+5. **ISSPU 确定性回放**（原 job `7e2171ce-6650-40cc-9850-cc3ad8541219` 仅对照；最终临时副本 `C:/Users/Migine/AppData/Local/Temp/icd-final-isspu-nlvgxrv0/job`，无 LLM 调用）：
+   - 父/显式投影与旧结果逐条一致：去除新增继承侧车 ref 后，16/16 条 result 全部相等（含父显式 ref、scope、evidence、groups、expected、status/critical）；继承子需求规范聚合不变。
+   - 10 条目标需求均获得侧车继承 ref；统计 `inherited_requirements=10`、`rows_verified_requirements=6`、`partial_requirements=0`、`pointer_only_requirements=4`。
+   - `INHERITED_ROWS` 6 条：`main:2/3/4/5` ← `main:1` `TMP消息【外入】` → `att-0:T0`（分别命中 `TMP主驾TCAS显示控制`、`TMP主驾TCAS模式控制`、`TMP右侧信标编码`、`TMP选择控制` 的英文/中文名称定义列）；`main:12/13` ← `main:11` `AOT_Distributed_Message消息【外入】` → `att-0:T4`（命中 `ICAO_ADDRESS_2` / `AOT国际民航组织地址2`）。断言均仅含表头名称定义列，未写入周期、字节、类型等内容列。
+   - `INHERITED_POINTER_ONLY` 4 条：`main:8/9/10` ← `main:7` `FCS_Output_ADA20消息【外入】` → `att-0:T3`（子需求多个信号名称命中多行/列，不合并多行，保守给表指针，未出现其他对象绑定）；`main:15` ← `main:14` `MA58消息【外出】` → `att-0:T5`（唯一数据行但对象/表题映射未严格确认，保留指针，未强行断言 `Period=200 ms`）。
+6. **FGMC 确定性回放**（原 job `dad40751-f510-4efb-891c-978de082bd2a` 仅对照；最终临时副本 `C:/Users/Migine/AppData/Local/Temp/icd-final-fgmc-sonf3zxl/job`）：7/7 条 result 与旧结果完全相等，7 条规范显式引用不变，新增继承 0，无 `inheritance` 统计项。
+7. **AMS / HSCU / RPDU 本地样本确定性回放**（均使用全新临时副本、仅启用规则检测、不调用 LLM；这些历史任务原无 reference 缓存，故记录的是当前确定性阶段结果而非旧 reference 对照）：
+   - AMS `环控需求2-含表.docx`（profile `ams`）：5 条需求，状态 `none=1`、`missing=4`（`MISSING_TARGET_CONTENT`，无附件），新增继承 0。
+   - HSCU `HSCU软件高层需求-裁剪.docx`（profile `hscu`）：10 条需求均 `none`，无声明，新增继承 0。
+   - RPDU `RPDU软高需求_注入故障v1.0.xlsx`（profile `rpdu`，扁平 Excel）：11 条需求，状态 `none=5`、`missing=6`（`MISSING_TARGET_CONTENT`，无附件），新增继承 0。
+8. **自动化验证阶段尚未覆盖真实 LLM 全链路**：上述离线测试与回放未调用真实 LLM；真实 LLM 任务只读校验结果及发现的问题见下节。
+9. **真实任务只读校验（2026-12-22 补充，任务 `backend/output/v4/e4f11612-0d41-489d-8dbd-92d0c34d4c0d`）**：
+   - 任务 `status=completed`、`use_mock_llm=false`，三个 provider 均有实际 token 消耗；产物 `RESOLVE_VERSION="2"`，`inheritance={inherited_requirements:10, rows_verified_requirements:6, partial_requirements:0, pointer_only_requirements:4}`，确认本次改动已生效。
+   - 6 条 `INHERITED_ROWS` 的继承字段进入 `reference_evidence.json`、多模型/单模型 XLSX“引用核对”页及模型参考上下文；4 条 `INHERITED_POINTER_ONLY` 仅展示表指针，不进入模型 `auxiliary`。原始完整 prompt 未落盘；保存的 `hlr_labels.json`、裁判分析文本与当前代码只读重建结果相互印证。
+   - 最终判定分布：`不一致=3`、`已覆盖=5`、`待确认=2`、`无匹配=6`（共 16 条需求，10 条进入裁判）。机制生效不等于判定可采信：`main:3`、`main:5` 候选错配，5 条继承需求（`main:8/9/10/12/13`）存在明显 EoICD 候选却无匹配，REV-0003 共识状态与文字结论矛盾，REV-0010 裁判依据含 prompt 未提供字段，故本轮判定质量验收未通过，需处理待决策问题后重验。
+
+#### 待决策问题（2026-12-22 真实任务只读校验发现，均未修复）
+
+1. **D1（P0）继承 auxiliary 是否允许进入匹配输入**：`reference_integration/units.py` 的 `_build_effect_unit` 会把 `reference_context["model"]["auxiliary"]` 写入 `requirement.match_content` 的 `[引用说明]`，继承 ROWS 因此进入 labeler 输入而非仅进入裁判。实际 `main:3` 的继承英文名 `L013_TCAS_Mode_Control_SDI_1` 已写入 `hlr_labels.json` 的 `enriched_text`，`labels=["L013"]`，匹配到 `L013_TCAS_Display_Control`，未命中 EoICD 实际存在的 `L016_TCAS_Mode_Control_SDI_1/2`，裁判又引用该继承英文名佐证不一致。隔离实验尚未执行，不能断言其为唯一诱因，但已有实际污染风险。
+   - 方案 A（推荐）：继承 `explanatory` 辅助信息只进入裁判 prompt 与报告，不写入 `match_content`、不参与 labeler/匹配输入。
+   - 方案 B：保持现有路径，允许继承说明影响匹配输入；需明确接受该耦合及对判定结果的影响。
+2. **D2（P1）匹配层错配与漏召回是否另立 Issue**：`main:3` 应命中 `L016_TCAS_Mode_Control` 却命中 `L013_TCAS_Display_Control`；`main:5` 继承给出精确块名 `L277_ISS_Selection_Control`（Subscriber A429 实际存在），却匹配到 `L277_SURVEILLANCE_FUNCTION_STATUS` 的状态块；`main:8/9/10` 的 `HF_FCM_1/2/3` `FCS_Output_ADA20` 与 `main:12/13` 的 `AOT_Distributed_Message`/`ICAO_ADDRESS_2` 在 EoICD 中有明确候选却判无匹配。`main:15` 仅 POINTER_ONLY，不注入继承内容，其 2★ 不一致裁判以 prompt 未提供的周期字段作推断（DeepSeek 重审亦指出信息不足）。
+   - 方案 A（推荐）：匹配层错配/漏召回及裁判证据约束单独建 Issue 修复，不与本次继承机制混改；现有判定结果不直接作为验收依据。
+   - 方案 B：纳入本分支一并修复，需同步扩充范围与回归用例。
+3. **D3（P1）裁判共识状态与文字结论矛盾是否单独修复**：REV-0003 / `main:3` 中 MiniMax 结构化状态为 `covered` 但分析文字结论为 `inconsistent`；共识 `final_coverage_status=needs_review`，`final_analysis` 却写“故 final_coverage_status = inconsistent”，多模型 XLSX“待确认”页亦同时展示待确认判定与 inconsistent 结论文本。需先与基线版本比对确认是否历史缺陷。
+   - 方案 A（推荐）：先复核基线，再单独建 Issue 修复状态解析/共识叙述一致性。
+   - 方案 B：确认由本分支引起或用户要求随本分支处理时，在本分支最小修复并补回归。
+4. **D4（P2）中间投影与未覆盖路径**：`reverse_report.json` 前 10 条已判案例的 `hlr_id`、`hlr_content`、`matched_profiles_summary` 等字段为空，交付的 Excel（多模型、单模型、不一致问题清单）中需求编号、原文、判定、分析完整；是否历史问题需基线比对。本次任务 `resumed=false` 且全部为单 group，未触发 `evidence_view.inheritance` 恢复与多 context 合并保留 `report["inherited"]` 两条路径，不能视为已验证。
+   - 方案 A（推荐）：与基线比对后单独立项处理中间投影字段，并在恢复/多 context 自动化测试中固化两条既有范围外问题。
+   - 方案 B：暂不处理，仅在后续真实任务验收前补恢复与多 context 回归。
+
+#### 遗留问题
+
+1. 继承仅识别句首中文范围词（“本章节 / 本节 / 本章”），无版面锚点时不猜测范围；证据不足一律保守降级为指针，真实样本中部分目标仍为 `INHERITED_POINTER_ONLY` 属预期风险。
+2. 真实 LLM 端到端已完成一轮只读校验（见验证结果第 9 条），机制与报告展示生效，但受 D1～D3 影响本轮判定质量验收未通过；需用户确认决策点后修复并重跑真实任务。
+3. 既有范围外问题待决策：`store.write_reference_artifacts` 持久化的 `evidence_view` 仅保存 `by_req_key` / `coverage`，恢复时可能缺少 `evidence_view.inheritance`（顶层 `statistics.inheritance` 仍存在）；`aggregate._merge_reference_context` 合并多个 context 重建 report 时未保留 `report["inherited"]`（单 context 保留，当前最终 notes 不消费合并后 report）。本次未扩大范围修改，真实任务亦未触发这两条路径。
+4. 新增/扩展的继承测试文件位于 `.gitignore` 覆盖的 `backend/reference_tests/`，当前仅为本地验证资产；是否纳入版本管理需用户决定。
+
+#### 下一步建议
+
+1. 先确认 D1～D4 的修复范围与归属；D1 推荐优先收敛继承 auxiliary 注入边界，避免 explanatory 内容影响匹配上游。
+2. 对 D2/D3 做基线复核并单独立项；修复后重跑真实任务，重点复验 `main:3` 命中 `L016`、`main:5` 命中 `L277_ISS_Selection_Control`、5 条漏匹配进入正常候选流程、REV-0003 状态与文案一致及 REV-0010 裁判证据来源。
+3. 对两个既有范围外发现分别确认是否另开 Issue 修复（持久化 `inheritance` 视图、保留合并 context 的继承报告）；确认测试文件是否纳入 Git 后，再按项目流程提交并创建 PR。
+
+### 2026-12-22 反向匹配错配与漏召回修复（D2）
+
+#### 任务目标
+
+修复章节总引用继承真实任务只读校验暴露的三类反向匹配问题：继承来源 Label 与 EoICD 不一致时 `A429显式` 路由错配、高分单活跃维度精确身份目标被判为待确定、`A429隐式` 空总线被强制总线门控阻断而漏召回。按已确认的三条规则实现，保持既有评分权重、阈值、公式、证据 schema、API 与审计字段不变，不写死系统、信号、消息或 Label 名称。
+
+#### 原因分析
+
+1. **Label 路由错配（`main:3` HL_2059）**：继承英文名 `L013_TCAS_Mode_Control_SDI_1` 进入 `analysis_text` 后，labeler 与 `extract_labels` 得到 `L013`，`build_hlr_profile` 据此强制走 `A429显式`；`_match_path1_label` 仅按当前 `L013/` 前缀粗筛，真正目标 `L016/L016_TCAS_Mode_Control_SDI_1/2` 在评分前被硬排除，而当前 Label 下 `L013_TCAS_Display_Control_SDI_1/2` 得 40 分造成错配。根因是继承来源前缀被当成路由依据，未区分原文显式 Label 与结构化继承线索，也未做跨 Label 完整身份校验。
+2. **单活跃维度精确身份被降级（`main:5` HL_2064）**：目标 `L277/L277_ISS_Selection_Control` 已在 D1 线索进入后升至候选首位且总分 30，但只有 `signal_name=30` 一个活跃维度，既有 `active_dims >= _MIN_ACTIVE_DIMS(2)` 逻辑仍将整条需求判为 `待确定`；根因是完整身份精确命中时仍一刀切要求两个活跃维度。
+3. **空总线隐式路径漏召回（`main:8/9/10/12/13`）**：保存的 `bus_types=[]`、`labels=[]`，分类为 `A429隐式`；`_match_path_semantic` 强制要求 `bus_overlap`，空总线跳过全部候选直接 `无匹配`。原正文中的 `FCS_Output_ADA20` / `AOT_Distributed_Message` 是 EoICD 中真实存在的 A664 MessageName，但 profile block 归并只保留 Label/family 后丢失了消息作用域路径，原 `SignalProfile.entries.signal_name` 中的完整路径未被利用；仅解除 bus gate 又会引入跨设备/跨消息噪声并需要唯一范围准入。
+
+#### 完成内容
+
+1. **共享身份证据模块**：新增纯模块 `identity_evidence.py`，提供通用标识符归一化、保留数字边界的标识符 token、复用既有 `_tokenize_name` 的语义 token、完整块身份提取、结构化线索完整身份提取及精确身份判定；`block_identity_bodies` 除 block 归并后的 family/key 外，同时从 `block.profiles[*].profile_key` 保留带 Label/端口/总线原始前缀的完整叶身份，避免 `build_blocks` 去前缀后丢失完整引用身份；仅支持 profile 可选 `identity_stop_tokens`，不放任何业务/协议默认停用词或名称特判。
+2. **规则 1 — Label 证据溯源纠偏**：`hlr_classifier.py` 新增 `extract_explicit_labels`，沿用既有 `L<num>` 解析并校验 ASCII 标识符边界，只在 HLR 原始正文中识别独立显式 Label；`identity_evidence.py` 新增 `LabelIdentityIndex`，将完整规范化块身份映射到实际 Label token。`reverse_matcher.py` 仅在 `A429显式`、当前有 Label 且开关启用时，依据 `display_text(hlr)` 原文与 D1 结构化 `reference_match_clues` 判定：原文有独立显式 Label 直接锁定；线索必须带当前 Label 前缀、完整身份在当前 Label 下无命中、在唯一另一规范 Label 下命中且该 Label 的实际 token 唯一，才纠正路由；歧义或无命中保持原行为。
+3. **规则 2 — 高置信条件式精确身份豁免**：`reverse_matcher.py` 抽出 `_is_high_confidence_match`，保留原 `top_total >= 25`、`signal_name > 0`、`active_dims >= 2` 判定；仅在开关启用、`active_dims >= 1` 且 top 块完整规范化身份与 `(original_text, *reference_clues, *signal_keywords)` 精确匹配时允许单活跃维度按高置信处理。未改 `_HIGH_SCORE_THRESHOLD`、`_MIN_ACTIVE_DIMS`、`_MIN_SCORE_THRESHOLD`、评分权重或公式。
+4. **规则 3 — 空总线隐式消息作用域回落**：新增纯模块 `message_scope.py`，只读取原始 `SignalProfile.entries.signal_name` / `layer_path_types` 重建 root / scope / leaf 路径，不修改 block_key/family。`MessageScopeIndex` 以归一化作用域身份索引来源叶语义 token；`resolve` 要求证据中存在精确归一化作用域身份、至少一个有效设备锚点（多 token，或单 token 长度不短于 4），将含锚点的非根路径按末级作用域分组，以叶 token 包含关系计算成员命中数，并按 `(成员命中数, 命中锚点数)` 取唯一最高组。`reverse_matcher.py` 新增 `_select_empty_bus_scope_candidates`，仅对 `A429隐式`、空 bus 且开关启用的需求调用；设备锚点优先使用 `HLRMatchProfile.raw_devices` 保留的原始大小写拼写，避免 `HLRLabel.devices_set` 小写化后无法切分 CamelCase 设备名，原有 `devices` 小写集合仍仅用于评分；选中组直接交由既有 `_score_and_rank_blocks`、硬门控、排序与定向软排序处理，否则走原 `_match_path_semantic`。不按 CRC、Freshness 等协议字段名过滤，不修改全局 `extract_direction`。
+5. **配置开关**：`profiles/base.py` 的 `MatcherEnhancementConfig` 新增 `enable_label_conflict_reroute`、`enable_single_dim_exact_identity_exemption`、`enable_message_scope_fallback`（默认 `True`）、`identity_min_tokens`（默认 `2`，正整数校验）、`identity_stop_tokens`（默认空，支持字符串或字符串列表，统一 trim/lower）、`message_scope_min_member_matches`（默认 `1`，正整数校验）；非法配置抛出 `ProfileLoadError`。
+6. **自动化测试**：新增受版本控制的 `backend/app/v4/matching/tests/`（3 个测试文件，共 82 项：`test_identity_evidence.py` 24 项、`test_message_scope.py` 26 项、`test_reverse_matching_d2.py` 32 项），全部使用合成系统/消息/设备/字段名，覆盖标记与停用词、编号边界、大小写/前缀、唯一路由、歧义回退、开关关闭、单维精确身份豁免、路径重建与锚点、组唯一性与平票、空/非空 bus、原语义路径等价性及集成 tiering。按 TDD 先观察 Rule 3 selector 缺失的预期红灯，再实现转绿。
+7. **清理**：删除未使用的私有辅助函数 `_is_specific`（无行为变化），复跑全部测试与检查均通过。
+8. **最终审阅修复**：独立审阅指出两个 Important 集成缺口并补齐 5 条回归测试（先确认红灯 5 failures，再修复转绿）：① `build_blocks` 会剥离原始叶身份中的 Label/端口/总线前缀，`block_identity_bodies` 增补读取 `profile_key`，保证完整前缀身份可参与规则 1 路由与规则 2 精确身份判定；② `devices_set` 小写化会破坏 CamelCase 设备锚点 token 切分，规则 3 改用保留原始大小写的 `raw_devices`，评分仍沿用原 `devices`。同时更新 `profiles/base.py` 与 `reverse_matcher.py` 中关于 D2 开关默认值的过期 docstring。1 条 Minor（显式 Label 边界字符与复合标识符分隔符不完全一致）按保守语义延后记录，见遗留问题。
+
+#### 修改文件
+
+1. `backend/app/v4/matching/hlr_classifier.py`
+2. `backend/app/v4/matching/reverse_matcher.py`
+3. `backend/app/v4/profiles/base.py`
+4. `CHANGELOG.md`
+5. `docs/development/development-log.md`
+6. `docs/development/debug-log.md`
+
+#### 新增文件
+
+1. `backend/app/v4/matching/identity_evidence.py`
+2. `backend/app/v4/matching/message_scope.py`
+3. `backend/app/v4/matching/tests/__init__.py`
+4. `backend/app/v4/matching/tests/test_identity_evidence.py`（24 项）
+5. `backend/app/v4/matching/tests/test_message_scope.py`（26 项）
+6. `backend/app/v4/matching/tests/test_reverse_matching_d2.py`（32 项）
+
+#### 验证方式
+
+1. 新增匹配测试：`cd backend && PYTHONPATH=. PYTHONIOENCODING=utf-8 python -m unittest discover -s app/v4/matching/tests -t . -v > C:/tmp/d2_all_tests_fix1.txt 2>&1; echo EXIT:$?`
+2. 既有正向自测入口：`cd backend && PYTHONPATH=. PYTHONIOENCODING=utf-8 python forward/tests/run_all.py > C:/tmp/d2_forward_tests_fix1.txt 2>&1; echo EXIT:$?`
+3. 编译检查：`cd backend && PYTHONIOENCODING=utf-8 python -m compileall -q app/v4/matching app/v4/profiles/base.py`
+4. 差异格式检查：`git diff --check`
+5. 真实任务保存输入的确定性匹配层回放（本地临时脚本，不进仓库、不调用 LLM）：`python C:/tmp/d2_regression_probe.py snapshot C:/tmp/d2_after_fix.json`，再 `diff C:/tmp/d2_baseline.json C:/tmp/d2_after_fix.json`；同时以 `--disable-d2` 将三个新 flag 全置关闭生成 `C:/tmp/d2_disabled_fix.json` 并与基线 diff；并将审阅修复前启用快照 `C:/tmp/d2_after_final.json` 与 `C:/tmp/d2_after_fix.json` 对比，确认修复未改变真实任务启用结果。
+
+#### 验证结果
+
+1. 匹配测试通过：`Ran 82 tests`，`OK`，`EXIT=0`（24 + 26 + 32 项；审阅修复回归先执行目标文件得到 5 项预期失败，修复后目标 56 项与全量 82 项均通过）。
+2. 正向自测通过：`EXIT=0`，结尾输出 `[OK] 所有自测通过（aggregate / ai_maps / arbitrator / io_reduction / memory_reduction / runner_review_route / thinking_toggle / summary / report / excel）`；日志中 `[Popen 启动失败] ... FileNotFoundError` 为 `run_single_judge` 异常路径自测的预期输出。
+3. `compileall` 退出码 0；`git diff --check` 无输出、退出码 0。
+4. **确定性真实任务回放结果**（基线 `C:/tmp/d2_baseline.json` vs 审阅修复后 `C:/tmp/d2_after_fix.json`；基于各任务已保存的 HLR/labeler 标签、引用解析结果及原始 EoICD 输入重跑反向匹配，不重跑 labeler/裁判、不调用 LLM）：
+   - **其它 5 个既有适配系统零差异**：FGMC（9 条）、AMS（32 条）、AMSint（7 条）、HSCU（10 条）、RPDU（11 条）逐 HLR `hlr_labels` / `match_type` / `matched_profile_keys` / `top_scores` / `match_path` / `summary` 变更数均为 `0`。FSECU 无真实完成 job，未做回归也不宣称已回归。
+   - **ISS 共 16 条，仅以下 7 条按预期变化，其余 9 条零差异**（`TOTAL_CHANGED_HLRS=7`）：
+     1. `JD_FS_0004_HL_2059`（`main:3`）：`hlr_labels` `L013 → L016`；匹配 key 由 4 个 `L013/*` 变为 `L016/L016_TCAS_Mode_Control_SDI_1`、`L016/L016_TCAS_Mode_Control_SDI_2`、`L016/Altitude_Reporting`，不再包含任何 `L013` 候选；两个 SDI 块总分 40（`signal_name=30 + data_type=10`），`Altitude_Reporting` 20，`match_type` 保持 `已匹配`。
+     2. `JD_FS_0004_HL_2064`（`main:5`）：`hlr_labels` 仍为 `L277`，14 个匹配 key、排序与 `top_scores` 均未变；top 为 `L277/L277_ISS_Selection_Control` 总分 30（仅 `signal_name=30` 一个活跃维度），`match_type` 由 `待确定 → 已匹配`。
+     3. `JD_FS_0004_HL_57` / `JD_FS_0004_HL_1473` / `JD_FS_0004_HL_1474`（`main:8/9/10`）：`A429隐式` 由 `无匹配 → 已匹配`，各命中对应 `HFS_I_RX_FCM_1/2/3_Voted_ADS_Data` 组内 10 个 key，无跨 FCM 组混入；其中 4 个块总分 32（`signal_name=30 + device_bus=2`），其余 6 个 26（`signal_name=24 + device_bus=2`）；`Application_CRC_ADS_Data_*` 与 `Freshness_Counter_ADS_Data_*` 未被名称过滤，按既有评分进入结果。
+     4. `JD_FS_0004_HL_1728`（`main:12`）：`A429隐式` 由 `无匹配 → 已匹配`，命中 `HFS_I_Rx_AOT_1_MSG` 组 8 个 key（`AOT_1_ICAO_ADDRESS` 32 分，`AOT_1_Aircraft_Tail_Number_Char_1..7` 各 26 分），未混入 AOT_3。
+     5. `JD_FS_0004_HL_100`（`main:13`）：同为 8 个 key，全部属于 `HFS_I_Rx_AOT_3_MSG`（`AOT_3_ICAO_ADDRESS` 32 分、`AOT_3_Aircraft_Tail_Number_Char_1..7` 各 26 分），未混入 AOT_1。
+     6. 无消息作用域证据的 `main:0`（`JD_FS_0004_HL_50`）保持 `无匹配`；ISS 实施后分布为 `无匹配=1`、`已匹配=15`。
+   - **关闭开关后基线全等**：三个新 flag 全置 `False` 的快照 `C:/tmp/d2_disabled_fix.json` 与 `C:/tmp/d2_baseline.json` 逐 job diff 全部 `changed_hlrs=0`（`TOTAL_CHANGED_HLRS=0`），确认新规则可关闭且关闭后无行为漂移。
+   - **审阅修复前后启用结果一致**：`C:/tmp/d2_after_final.json`（审阅修复前启用）vs `C:/tmp/d2_after_fix.json` 逐 job diff 全部 `changed_hlrs=0`（`TOTAL_CHANGED_HLRS=0`）。
+5. **验证边界**：本轮未调用真实 LLM，未重跑真实任务全链路（labeler/裁判/报告生成）；真实样本结果为匹配层确定性回放。D3 共识状态/文案矛盾、D4 持久化与聚合测试仍不在本轮范围且未修复。
+
+#### 遗留问题
+
+1. 尚未重跑真实任务全链路（含真实 labeler 与裁判）验收最终判定质量；匹配层已按预期修复，但 D3 的共识状态与文本矛盾仍会影响最终报告可采信度。
+2. 范围外后续事项保持未动：全局 `extract_direction` 在正文同时出现接收/发送时返回空；支持任意 Label 前缀语法的统一配置；D3 其它反向匹配缺口；D4 3 条预期红灯测试；新增审计/API 字段。
+3. 已确认的残余风险：原文没有独立显式 Label 且结构化线索中的完整引用名称确实只映射到另一唯一 Label 时允许纠偏；若该完整名称本身引用错误，仍可能改路由。用户已接受该风险，显式 Label 场景由原文锁定不受影响。
+4. 本轮改动均未暂存、未提交。
+5. 审阅次要项延后：`extract_explicit_labels` 的独立 Label 边界仅按 ASCII `[A-Za-z0-9_]` 判断，而 `_IDENTIFIER_RE` 将 `-./` 也视作复合标识符分隔符；`L900-Pump_Valve_Control`、`L900.Pump...`、`L900/Pump...` 目前会被视为存在显式 Label 从而保持原路由（偏保守：可能少纠偏，不会额外误纠偏），与计划边界定义一致，后续如需统一再单独调整。
+
+#### 下一步建议
+
+1. 用户审阅本轮 D2 diff 后，在当前分支作为独立 commit 手工提交（建议信息：`fix：修复反向匹配Label路由、单维精确身份与空总线范围回落(D2)`）。
+2. 需要最终业务验收时再重跑真实任务全链路，重点复核 HL_2059 命中 L016、HL_2064 已匹配、HL_57/1473/1474/1728/100 进入正常候选，以及 D3 报告的共识状态。
+3. D3、D4 及上述范围外事项按用户计划另行开 Issue 处理。
+
+### 2026-12-21 正确性分析上传页系统类型自动识别
+
+#### 任务目标
+
+反向分析已默认启用引用解析增强，后端在任务提交时要求显式 `controller_profile`，但上传页仍保留旧“自动识别”选项。本次在不恢复任务管线内自动识别预读的前提下，通过上传前只读预览保留智能系统类型识别：识别明确时自动预填且可修改，识别不明确/未知/失败时引导人工选择，手动选择始终优先。
+
+#### 完成内容
+
+1. 后端识别领域模块：新增 `app/v4/profile_detection.py`（无 FastAPI/LLM/持久化依赖）。有界读取 `.docx` 表格/段落与 `.xlsx` Sheet，按需求编号前缀、结构约束（强信号）及标题/关键词/文件名（弱信号）加权评分；候选白名单仅 `ams` / `fgmc` / `hscu` / `rpdu`（RPDU 仅 `.xlsx`），`generic` / `fsecu` 永不作为候选；输出 `resolved` / `ambiguous` / `unknown`、最多 3 个候选与安全证据摘要（不回显完整需求正文）；损坏文件抛出 `ProfileDetectionFileError`。
+2. 后端预览接口：新增 `POST /api/v4/hlr/detect-profile`（`app/api/v4/hlr_detection.py`），接收 multipart `file`，仅接受 `.docx` / `.xlsx`；分块写临时文件并限制 50 MB（413）；在线程池运行识别，临时目录请求结束自动清理；不创建任务、不落 `OUTPUT_DIR`、不调用 LLM；`resolved` / `ambiguous` / `unknown` 均返回 200，不支持后缀或损坏文件 422；路由挂 `_business_only` 业务准入。`router.py` / `schemas.py` 同步注册与响应模型。
+3. 识别规则配置：四个内置 profile 的 `auto_detect` 补充 `id_prefixes`（AMS `FSF21`、FGMC `FGMC`、HSCU `FSF29`、RPDU `FSF24`）、`title_keywords`、`domain_keywords`，沿用原有 `cell_patterns`；仅靠文件名不能达到 `resolved`。
+4. 前端上传前识别与选择状态：`CorrectnessPage.tsx` 在 HLR 文件新增/更换/移除时调用预览接口（请求令牌丢弃过期响应、按文件 id 去重），维护 `idle/detecting/resolved/ambiguous/unknown/error` 状态与 `none/auto/manual` 来源；手动选择优先于异步结果；更换/移除文件清除自动预填并保留手动值；提交前校验系统类型及 `generic` 自定义样式，仍始终显式提交 `controller_profile`。
+5. 前端解析规则卡片：`HlrSchemaEditor.tsx` 下拉框移除“自动识别”选项，改为禁用占位提示；`resolved` 时自动预填并标注“自动识别 · 系统”（手动选择显示“手动选择 · 系统”且不覆盖）；`ambiguous` 仅展示候选系统名称与“已选择”状态并支持点击选择/转选“其他系统”；`unknown` 提示手动选择或“其他系统”；`error` 展示错误并支持“重试识别”；`generic` 仍只能手动选择且先配置样式；同步补充 `index.css` 样式与移动端布局。
+6. 测试：新增 `backend/profile_detection_tests/`（9 个领域测试 + 5 个接口测试）覆盖四类内置系统识别、RPDU 仅 Excel、多候选、无关文档、`generic`/`fsecu` 排除、误导性文件名、仅文件名不解析、证据不泄露正文、损坏文件、接口 200/422/413 契约。
+7. 文档：同步更新 API、业务流程、架构、项目范围（`docs/project/scope.md`）、RPDU profile 说明、使用说明与变更记录。
+8. 根据浏览器实测反馈精简展示（2026-12-21）：移除自动识别/候选下方的证据条目（`EvidenceList`）与候选“匹配度 N%”，候选卡片仅显示系统名称与已选状态；手动改选其他系统时提示改为“识别建议为 X”+“使用建议”按钮，不再显示“不会自动覆盖”等实现细节；错误提示不再拼接后端校验细节或重复“系统类型识别失败”，未知错误统一为简短中文提示。后端 `score` / `evidence` 接口字段保留用于诊断与测试，前端不再展示；同步更新 API 文档、业务流程、使用说明与变更记录。
+
+#### 新增/修改文件
+
+1. 新增 `backend/app/v4/profile_detection.py`、`backend/app/api/v4/hlr_detection.py`。
+2. 新增测试目录 `backend/profile_detection_tests/`（`__init__.py`、`support.py`、`test_profile_detection.py`、`test_hlr_detection_api.py`）。
+3. 修改 `backend/app/api/v4/router.py`、`backend/app/api/v4/schemas.py`、`backend/app/v4/profiles/{ams,fgmc,hscu,rpdu}/config.yaml`。
+4. 修改 `frontend/src/types.ts`、`frontend/src/api/index.ts`、`frontend/src/pages/CorrectnessPage.tsx`、`frontend/src/components/HlrSchemaEditor.tsx`、`frontend/src/index.css`。
+5. 文档：`docs/architecture/api.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/project/scope.md`、`frontend/src/content/usage-guide.md`、`frontend/src/content/usage-guide.html`、`backend/app/v4/profiles/rpdu/README.md`、`CHANGELOG.md`、`docs/development/development-log.md`。
+
+#### 验证方式
+
+1. 后端编译：`cd backend && PYTHONIOENCODING=utf-8 python -m compileall -q app/v4/profile_detection.py app/api/v4/hlr_detection.py app/api/v4/schemas.py app/api/v4/router.py`。
+2. 新增测试：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest discover -s profile_detection_tests -p "test_*.py" -v`。
+3. 回归测试：`cd backend && PYTHONIOENCODING=utf-8 python -m unittest discover -s reference_tests -p "test_*.py" -q`。
+4. 路由注册检查：导入 `app.api.v4.router.router`，确认存在 `POST /hlr/detect-profile`。
+5. 前端类型检查：`cd frontend && npx tsc --noEmit`。
+6. 前端构建：`cd frontend && npm run build`。
+
+#### 验证结果
+
+1. 后端编译通过（`COMPILE_OK`）。
+2. 新增测试 14/14 通过（`Ran 14 tests in 0.578s`, `OK`）。
+3. 现有 reference 回归 105/105 通过（`Ran 105 tests in 3.011s`, `OK`；过程中的取消/损坏用例 traceback 为测试预期日志）。
+4. 路由注册检查通过：`[(['POST'], '/hlr/detect-profile')]`。
+5. 前端类型检查通过（退出码 0）。
+6. 前端生产构建通过（`BUILD_EXIT=0`；仅有既有 chunk 体积提示）。
+7. 2026-12-21 展示精简后复验：`cd frontend && npx tsc --noEmit && npm run build` 通过（退出码 0，生产构建 3.62s；仅有既有 chunk 体积提示）；`frontend/src` 中已无 `EvidenceList`、`hlr-detect__evidence`、“匹配度”、“不会自动覆盖”残留。
+8. **尚未验证**：展示精简后的页面尚未重新在浏览器中走查；原版自动识别展示已由用户浏览器实测并反馈，本地运行后端的完整联调仍未验证。
+
+#### 遗留问题
+
+1. 自动识别评分为启发式确定性规则，基于合成 fixture 与 profile 配置验证；对真实历史样例的覆盖率与阈值仍建议用业务样例做一轮冒烟核对。
+2. 前端上传页的自动识别展示已完成初步浏览器实测并按反馈精简；候选点击、切换/移除文件、手动覆盖、错误重试及精简后的展示仍待浏览器手工验收。
+3. 未修改旧版反向管线中用于兼容旧请求的自动识别逻辑；若后续彻底下线旧请求兼容，可另行收敛。
+
+#### 下一步建议
+
+1. 启动前后端后在浏览器中走查：上传真实 AMS/FGMC/HSCU/RPDU 样例确认自动预填、多候选/未识别/损坏或超限文件提示、手动优先与重试，再试跑一次完整反向任务。
+2. 根据真实样例核对四个 profile 的 `id_prefixes` / 关键词配置是否需要微调，并补充对应回归用例。
+
 ### 2026-12-01 登录后使用说明帮助弹层
 
 #### 任务目标
@@ -5621,3 +5943,73 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
 
 1. 在完整依赖环境跑全量回归，并上传真实完整任务走一遍 4 份 Excel 下载与 Excel 客户端打开验证。
 2. 用不同控制器的真实任务复核待确认关键句提取与 ICD 信息长度/行高，必要时调整列宽或块展示上限。
+
+## 2026-12-18 反向管线引用增强 P0：按 A 确认回复完成 B-1～B-7 修复（Issue 待补）
+
+### 任务目标
+
+依据 A《A 对 B 核实回复的确认回复》（v0.1，2026-12-18）确认的范围，完成反向管线引用增强 P0 的 B 侧修复与文档更新；仅处理 B-1～B-7/B-6（C01）冻结口径，不实施 P1，不修改 A 目录/A 实现，不执行 Git 协作操作。当前工作区不存在 A 模块与 A 测试，因此本轮验证限定为 B 离线单测与前端构建，不宣称真实 A+B 联调或 C01–C11 全部通过。
+
+### 完成内容
+
+1. **B-1（仅加固测试）**：A 已撤回原 Critical；新增混合 effect/无 effect 且 `cases` 顺序与单元顺序不同的回归测试，验证匹配/裁判/共识/报告备注对齐。
+2. **B-2（已修复）**：`partial` 引用的已确认证据按模型/报告权限投影并进入约束处理；保留 `PARTIAL` 缺失缺口、`critical=True` 与保守门控，受限证据不泄漏；补充模型/报告/聚合回归。
+3. **B-3/B-7（已修复）**：扩展安全 locator 白名单支持 Word 严格整数 `table_index>=0`、`row/col/header_row/header_col>=1`（拒绝 bool/字符串/浮点/越界）；`reference_evidence.json` 候选保留白名单字段，原 `assertions[].locator`/`chain[]` 保留；报告 `_render_location` 输出 Word 表/行/列/表头，Excel 格式化保持不变；补证据视图/落盘、备注、报告 JSON/分析报告/三份 Excel 回读断言。
+4. **B-4（已同步）**：B-P0 示例与 B 测试夹具更新为冻结短键形状 `{"schema_version":"1","versions":{"schema_version":"1","parse":"...","resolve":"...","prompt":"..."}}`；断言嵌套 `schema_version` 参与解析指纹，A `SCHEMA_VERSION` 变化触发解析/消解失效重建；长键别名仅保留内部兼容。
+5. **B-5（已修复）**：`build_reference_units`/`build_reference_notes` 增加 `main_snapshot`，管线透传；units/report 优先用 `main_snapshot["name"]` 覆盖主文档显示名，缺失时保留 bundle 名称兜底；补单测与管线 AST 接线回归。
+6. **B-6/C01（已修复/确认）**：前端结果页摘要行条件改为 `refSummary?.enabled && (refSummary.affected_count ?? 0) > 0`，零计数不显示但保留字段；补后端零计数安全摘要与前端静态源码回归；四份内部引用 JSON 允许保留且不改变旧输出/业务值/提示词/缓存逻辑。
+7. **文档更新**：`docs/development/reverse-work/B/B-P0.md` 同步签名、冻结示例、C01–C11 状态、测试记录、修复说明与当前完整差异；新增给 A 的修复说明；本开发日志追加记录。
+
+### 修改文件
+
+1. `backend/app/v4/reference_integration/units.py`（B-2、B-3/B-7 locator 复用、B-5 主文档显示名）
+2. `backend/app/v4/reference_integration/resolution.py`（B-3/B-7 安全 locator 白名单与候选保留）
+3. `backend/app/v4/reference_integration/report_view.py`（B-3 Word 定位渲染、B-5 主文档显示名）
+4. `backend/app/v4/pipeline.py`（B-5 向 units/notes 透传 `main_snapshot`）
+5. `frontend/src/components/CorrectnessResultView.tsx`（B-6/C01 零计数摘要行隐藏）
+6. `backend/reference_tests/b/test_units_keys.py`（B-2/B-3/B-4/B-5 回归与夹具）
+7. `backend/reference_tests/b/test_report_view.py`（B-2/B-3/B-5 回归与夹具）
+8. `backend/reference_tests/b/test_store_resume.py`（B-3/B-4/B-7 回归与夹具）
+9. `backend/reference_tests/b/test_aggregate_gate.py`（B-1 回归、B-4 夹具）
+10. `backend/reference_tests/b/test_failure_cancel_resume.py`（B-4 夹具）
+11. `backend/reference_tests/b/test_reference_summary_wiring.py`（B-6/C01 回归）
+12. `docs/development/reverse-work/B/B-P0.md`
+13. `docs/development/development-log.md`（本记录）
+
+> 注：`backend/reference_tests/` 为 B 侧新增本地验证测试目录，当前整个目录在 Git 中仍为未跟踪工作区新增项，未提交。
+
+### 新增文件
+
+1. `docs/development/reverse-work/B/B-对A确认回复的修复说明-v0.1.md`（给 A 的修复结果与联调待办说明）
+
+### 删除文件
+
+无。
+
+### 更新文档
+
+1. `docs/development/reverse-work/B/B-P0.md`
+2. `docs/development/reverse-work/B/B-对A确认回复的修复说明-v0.1.md`（新增）
+3. `docs/development/development-log.md`
+
+### 验证方式与结果
+
+1. `cd backend && PYTHONIOENCODING=utf-8 python -m unittest discover -s reference_tests/b -p "test_*.py"` → `Ran 104 tests in 2.802s`，`OK`，`EXIT=0`（较上一轮 91 项新增 13 项回归；**已验证**）。
+2. `cd frontend && npm run build` → `EXIT=0`，`✓ 2284 modules transformed`，`✓ built in 4.12s`；仅有既有 >500 kB chunk 提示（**已验证**）。
+3. `git diff --check` → `EXIT=0`（**已验证**；`git diff` 仅覆盖已跟踪修改文件，新增测试/文档为未跟踪工作区文件）。
+4. A 真实模块联调未执行：本工作区不存在 `backend/app/v4/references/` 与 `backend/reference_tests/a/`；未运行真实 A 的 C01–C11 联调与真实 Word/Excel 报告回读（**尚未验证**，原因：A 模块尚未同步到本工作区）。
+5. 前端真实浏览器界面未手工验证（**尚未验证**，仅静态断言 + `npm run build` 通过）。
+
+### 遗留问题
+
+1. A 模块与 A 测试未同步到本工作区，B-P0-8、C01–C11 真实 A 联调、真实报告回读与参考路径恢复均待执行。
+2. B-5 主文档显示名覆盖需在 B-P0-8 联调时以 A 实际 bundle 片段（规范化副本名场景）复核。
+3. 真实旧任务样本的基线/关闭/开启无引用三组逐字节对照（提示词 hash、缓存 key、报告业务值）尚未执行。
+4. 前端零计数摘要行隐藏未做真实浏览器手工验收。
+5. 以上新增回归均使用合成文件、替身 A 服务与离线桩，未调用真实模型。
+
+### 下一步建议
+
+1. 待 A 模块合入可运行工作区后执行 B-P0-8：运行 A/B 测试、真实样本 C01–C11 联调与报告回读。
+2. 用真实 Word/Excel 样本复核 B-3 Word 定位与 B-5 原始上传名显示，并补真实旧样本三组逐字节对照。
+3. 在浏览器手工验证启用引用但无引用时页面不显示摘要行及旧路径外观一致。

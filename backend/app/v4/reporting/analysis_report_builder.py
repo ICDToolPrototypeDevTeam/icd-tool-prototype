@@ -39,6 +39,11 @@ from app.v4.models import (
     ReverseMatchOutput,
 )
 from app.v4.prompts.loader import load_prompt
+from app.v4.reference_integration.prompt_section import reference_context_for_case
+from app.v4.reference_integration.report_view import (
+    append_report_note,
+    lookup_reference_note,
+)
 
 ANALYSIS_REPORT_DATA_FILENAME = "analysis_report_data.json"
 
@@ -147,6 +152,7 @@ def _coerce_attributes(raw_attributes: object) -> list[InconsistentAttribute]:
                 attribute=str(raw.get("attribute") or ""),
                 detail=str(raw.get("detail") or ""),
                 providers=_string_list(raw.get("providers")),
+                origin=str(raw.get("origin") or ""),
             )
         )
     return result
@@ -468,20 +474,54 @@ def build_analysis_report_data(
     subscriber_file: str = "",
     system_name: str = "",
     cache: LLMCache | None = None,
+    reference_notes=None,
 ) -> AnalysisReportData:
     """Assemble (and narrate) the human-readable inconsistency report data."""
     consensus_results = consensus_data.get("results") or []
     case_by_id = {case.case_id: case for case in cases}
+    matched_rows = [
+        (row_index, row)
+        for row_index, row in enumerate(match_output.results or [])
+        if row.match_type in ("已匹配", "待确定")
+    ]
 
     entries_with_consensus: list[tuple[AnalysisReportEntry, dict]] = []
-    for raw in consensus_results:
+    note_by_entry_id: dict[int, dict] = {}
+    for consensus_index, raw in enumerate(consensus_results):
         if not isinstance(raw, dict):
             continue
         if raw.get("final_coverage_status") != "inconsistent":
             continue
         case_id = str(raw.get("case_id") or "")
-        entry = _build_entry(raw, case_by_id.get(case_id))
+        case = case_by_id.get(case_id)
+        entry = _build_entry(raw, case)
         entries_with_consensus.append((entry, raw))
+        if reference_notes:
+            context = reference_context_for_case(case)
+            req_key = ""
+            if isinstance(context, dict):
+                req_key = str(context.get("req_key") or "")
+            row_index = consensus_index
+            match_row = None
+            if consensus_index < len(matched_rows):
+                row_index, match_row = matched_rows[consensus_index]
+            if not req_key and match_row is not None:
+                req_key = str(getattr(match_row, "internal_key", "") or "")
+            note = lookup_reference_note(
+                reference_notes,
+                case_id=case_id,
+                req_key=req_key,
+                index=row_index,
+                hlr_id=entry.hlr_id,
+            )
+            if note:
+                note_by_entry_id[id(entry)] = note
+
+    def _apply_reference_notes() -> None:
+        for entry, _ in entries_with_consensus:
+            note = note_by_entry_id.get(id(entry))
+            if note:
+                entry.analysis = append_report_note(entry.analysis, note)
 
     data = AnalysisReportData(
         system_name=system_name,
@@ -506,6 +546,7 @@ def build_analysis_report_data(
         )
         for entry, _ in entries_with_consensus:
             entry.narrative_source = "mock"
+        _apply_reference_notes()
         return data
 
     try:
@@ -515,6 +556,7 @@ def build_analysis_report_data(
         print(f"  [report] narrative model unavailable: {message}")
         for entry, _ in entries_with_consensus:
             entry.narrative_error = message
+        _apply_reference_notes()
         return data
 
     data.narrative_model = str(getattr(llm, "model", "") or "")
@@ -568,6 +610,9 @@ def build_analysis_report_data(
         on_result=_on_result,
     )
 
+    # Reference notes are deterministic and appended after narrative polish so
+    # the model can neither rewrite nor drop them.
+    _apply_reference_notes()
     report_progress(
         case_index=total,
         case_total=total,

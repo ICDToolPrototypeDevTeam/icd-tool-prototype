@@ -48,6 +48,8 @@ backend/app/output/*
 # Local verification test scripts
 
 backend/tests/
+backend/reference_tests/
+backend/profile_detection_tests/
 
 # Superpowers / local process memory
 

@@ -113,6 +113,17 @@ export interface V4JobListItem {
   owner_username?: string | null
 }
 
+/** 引用解析增强安全摘要（仅计数/原因码，无证据正文、文件名或路径）。 */
+export interface V4ReferenceSummary {
+  enabled: boolean
+  affected_count?: number
+  resolved_count?: number
+  gap_count?: number
+  critical_unresolved_count?: number
+  gap_reason_counts?: Record<string, number>
+  all_verified?: boolean
+}
+
 export interface V4JobResultResponse {
   job_id: string
   status: string
@@ -142,6 +153,8 @@ export interface V4JobResultResponse {
   security_levels?: V4FileSecurityLevel[] | null
   /** 密级汇总文案（去重）；未设置时为「未设置」 */
   security_level_label?: string
+  /** 引用解析增强安全摘要；未启用或旧任务为 null/缺省 */
+  reference_summary?: V4ReferenceSummary | null
 }
 
 // ========== V4 Forward (Completeness) Types ==========
@@ -332,6 +345,43 @@ export type HlrSchemaPayload =
   | HlrSchemaConfig
   | { template_id: string }
   | { schema_id: string }
+
+// ========== HLR 系统类型自动识别（上传前预览） ==========
+
+export type HlrProfileDetectionStatus = 'resolved' | 'ambiguous' | 'unknown'
+export type HlrProfileDetectionConfidence = 'high' | 'medium' | 'low'
+
+export interface HlrProfileDetectionEvidence {
+  kind: string
+  text: string
+}
+
+export interface HlrProfileDetectionCandidate {
+  profile: string
+  display_name: string
+  // score / evidence 仅作接口诊断字段，页面不向用户展示。
+  score: number
+  evidence: HlrProfileDetectionEvidence[]
+}
+
+export interface HlrProfileDetectionResult {
+  status: HlrProfileDetectionStatus
+  recommended: string | null
+  confidence: HlrProfileDetectionConfidence
+  candidates: HlrProfileDetectionCandidate[]
+  message: string
+}
+
+/** 系统类型选择来源：自动预填可被手动选择覆盖，并随文件变化重置。 */
+export type HlrProfileSource = 'none' | 'auto' | 'manual'
+
+export type HlrDetectionState =
+  | { phase: 'idle' }
+  | { phase: 'detecting' }
+  | { phase: 'resolved'; result: HlrProfileDetectionResult }
+  | { phase: 'ambiguous'; result: HlrProfileDetectionResult }
+  | { phase: 'unknown'; result: HlrProfileDetectionResult }
+  | { phase: 'error'; message: string }
 
 // ========== Auth Types ==========
 

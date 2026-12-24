@@ -192,6 +192,8 @@ class V4JobResultResponse(BaseModel):
     security_levels: list[V4FileSecurityLevel] = []
     # 去重后的密级汇总文案（如「公开、普通商密」）；旧任务为「未设置」
     security_level_label: str = "未设置"
+    # 引用解析增强安全摘要（仅计数/原因码）；旧任务或未启用为 None
+    reference_summary: Optional[dict] = None
 
 
 # ============================================================================
@@ -486,3 +488,34 @@ class V4HLRSchemaPreviewResponse(BaseModel):
     warnings: list[V4HLRSchemaPreviewWarning]
     parse_warnings: list[dict] = []
     hook_applied: bool = False
+
+
+# ============================================================================
+# HLR 系统类型识别预览
+# ============================================================================
+
+
+class V4HLRDetectionEvidence(BaseModel):
+    """单条识别依据（只包含统计、字段名或配置关键词，不返回需求正文）。"""
+
+    kind: str  # requirement_id_prefix | structure | title | keyword | filename
+    text: str
+
+
+class V4HLRDetectionCandidate(BaseModel):
+    """一个内置系统候选的评分与依据。"""
+
+    profile: str
+    display_name: str
+    score: float
+    evidence: list[V4HLRDetectionEvidence] = Field(default_factory=list)
+
+
+class V4HLRDetectionResponse(BaseModel):
+    """POST /api/v4/hlr/detect-profile 响应。"""
+
+    status: str  # resolved | ambiguous | unknown
+    recommended: Optional[str] = None
+    confidence: str  # high | medium | low
+    candidates: list[V4HLRDetectionCandidate] = Field(default_factory=list)
+    message: str

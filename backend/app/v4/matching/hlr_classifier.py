@@ -10,6 +10,7 @@ import re
 from typing import TYPE_CHECKING
 
 from app.v4.models import HLRLabel, HLRRequirement
+from app.v4.reference_integration.keys import analysis_text, req_internal_key
 
 if TYPE_CHECKING:
     from app.v4.profiles.base import ClassifierKeywords
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
 
 # ——— Default keywords (AMS-equivalent) ———
 
-_DEFAULT_ANALOG = ("ADC", "模拟量", "电压", "电流", "传感器", "采样", "量程",
+_DEFAULT_ANALOG = ("ADC", "模拟量", "电压", "电流", "传感器", "采样",
                    "[Vv]oltage", "[Cc]urrent", "[Ss]ensor", "A/D", "AD转换", "ADCIN")
 _DEFAULT_DISCRETE = ("微动", "开关", "[Tt]rue", "[Ff]alse", "故障", "跳变", "触点",
                      "离散量", "开关量", "BOOL", "BOOLEAN", "DISCRETE", "状态位", "有效位")
@@ -158,6 +159,33 @@ def extract_labels(text: str) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for m in _LABEL_RE.finditer(text):
+        lab = f"L{m.group(1)}"
+        if lab not in seen:
+            seen.add(lab)
+            out.append(lab)
+    return out
+
+
+def extract_explicit_labels(text: str) -> list[str]:
+    """Extract standalone L<num> tokens from original requirement text.
+
+    Reuses the existing platform label grammar (``_LABEL_RE``) and only adds
+    token-boundary checks; compound identifiers such as ``L900_Field`` are
+    not treated as standalone Label assertions.
+    """
+    source = text or ""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _ident_char(ch: str) -> bool:
+        return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
+
+    for m in _LABEL_RE.finditer(source):
+        start, end = m.span()
+        if start > 0 and _ident_char(source[start - 1]):
+            continue
+        if end < len(source) and _ident_char(source[end]):
+            continue
         lab = f"L{m.group(1)}"
         if lab not in seen:
             seen.add(lab)
@@ -438,7 +466,7 @@ def enrich_label(
     label: HLRLabel,
     keywords: "ClassifierKeywords | None" = None,
 ) -> HLRLabel:
-    text = hlr.content
+    text = analysis_text(hlr)
     label.signal_category = classify_hlr(text, keywords=keywords)
     label.bit_fields = extract_bit_fields(text)
     label.sdi_value = extract_sdi(text)
@@ -468,7 +496,7 @@ def enrich_all_labels(
     keywords: "ClassifierKeywords | None" = None,
 ) -> dict[str, HLRLabel]:
     for hlr in hlr_reqs:
-        lbl = ai_labels.get(hlr.requirement_id)
+        lbl = ai_labels.get(req_internal_key(hlr))
         if lbl is not None:
             enrich_label(hlr, lbl, keywords=keywords)
     return ai_labels

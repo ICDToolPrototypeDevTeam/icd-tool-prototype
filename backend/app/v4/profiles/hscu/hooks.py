@@ -281,6 +281,8 @@ def _extract_label_meta(
     label_cfg,
     table_index: int | None = None,
     warnings: list[dict] | None = None,
+    *,
+    document=None,
 ) -> dict[str, dict]:
     """Open ``source_file`` (HLR Word), auto-detect ALL LBL catalog tables,
     and return a ``{name: {"octal": str, "sdi": str, "ssm": str}}`` dict.
@@ -327,29 +329,32 @@ def _extract_label_meta(
     table, or all rows lack valid (LBL, octal) pairs.
     """
     result: dict[str, dict] = {}
-    p = Path(source_file)
-    if not p.exists():
-        _append_warning(
-            warnings,
-            {
-                "kind": "label_catalog_not_found",
-                "reason": f"源文件不存在，无法解析目录表：{p.name}",
-            },
-        )
-        return result
+    if document is not None:
+        d = document
+    else:
+        p = Path(source_file)
+        if not p.exists():
+            _append_warning(
+                warnings,
+                {
+                    "kind": "label_catalog_not_found",
+                    "reason": f"源文件不存在，无法解析目录表：{p.name}",
+                },
+            )
+            return result
 
-    try:
-        from docx import Document  # local import to keep hook import-time cheap
-        d = Document(str(p))
-    except Exception:
-        _append_warning(
-            warnings,
-            {
-                "kind": "label_catalog_not_found",
-                "reason": f"docx 打不开，无法解析目录表：{p.name}",
-            },
-        )
-        return result
+        try:
+            from docx import Document  # local import to keep hook import-time cheap
+            d = Document(str(p))
+        except Exception:
+            _append_warning(
+                warnings,
+                {
+                    "kind": "label_catalog_not_found",
+                    "reason": f"docx 打不开，无法解析目录表：{p.name}",
+                },
+            )
+            return result
 
     chosen_indices: list[int]
     if table_index is not None:
@@ -475,6 +480,8 @@ def _extract_label_meta(
 def preprocess_hlr_requirements(
     profile: ControllerProfile,
     hlr_out,
+    *,
+    document=None,
 ) -> int:
     """Rewrite HSCU HLR ``content`` to expose octal-form label aliases.
 
@@ -514,12 +521,15 @@ def preprocess_hlr_requirements(
     # e.g., a 12-col RDCU1 inbound catalog plus a 4-col HSCU outbound
     # catalog, with different column layouts). Acts as the base; explicit
     # extra_mappings extend/override below.
-    if cfg.auto_parse_hlr_table_0 and hlr_out and getattr(hlr_out, "source_file", None):
+    if cfg.auto_parse_hlr_table_0 and hlr_out and (
+        document is not None or getattr(hlr_out, "source_file", None)
+    ):
         meta.update(
             _extract_label_meta(
                 hlr_out.source_file,
                 cfg.label_catalog,
                 warnings=warnings,
+                document=document,
             )
         )
 

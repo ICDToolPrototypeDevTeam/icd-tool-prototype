@@ -100,11 +100,16 @@ RPDU 是首个非 `.docx` HLR 的 profile；`create_hlr_parser` 工厂函数按�
 auto_detect:
   min_rows: 4                 # 故障注入样本 13 行 / 全量样本 581 行，无法用单一精确 required_rows
   required_cols: 7            # 与 3 个 .docx profile 的 2 列天然隔离
+  id_prefixes: ["FSF24"]     # 上传前预览识别：需求编号前缀强信号
+  title_keywords: ["配电", "功率分配", "汇流条", "接触器", "远程功率分配"]  # 标题 / Sheet 名弱信号
+  domain_keywords: ["配电", "功率分配", "汇流条", "接触器", "RPDU"]  # 正文领域关键词弱信号
   cell_patterns:
     "0":
       row: 2                  # Excel 行 3 = 第一行数据（行 1=标题 / 行 2=表头 / 行 3+=数据）
       starts_with: "FSF24"    # RPDU controller number 前缀
 ```
+
+`id_prefixes` / `title_keywords` / `domain_keywords` 由上传前预览识别（`POST /api/v4/hlr/detect-profile` → `app/v4/profile_detection.py`）读取，与 `cell_patterns` 结构约束共同参与确定性评分；RPDU 仅在 `.xlsx` 时作为候选。该预览只读、不创建任务，前端只展示识别结论与候选系统，不展示匹配度或依据条目。历史 `_detect_system_type` 仍用于未提交 `reference_options` / `attachment_files_options` 的旧请求兼容，不读取新增的 `id_prefixes` / `title_keywords` / `domain_keywords`。
 
 选用 FSF24 前缀（`col 0 row 2 starts_with`）而非「需求编号/模块名称」列头文本的原因：列头为通用中文关键字不可靠；FSF24 是 RPDU 项目控制器唯一标识前缀，与其他系统的 controller-distinguishing prefix 模式对齐（AMS 用 FSF21、HSCU 用 FSF29、FGMC 用 FGMC）。
 
