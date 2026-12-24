@@ -285,9 +285,11 @@ fi
 if grep -q '__ICD_INSTANCE_SUFFIX__' "$BUNDLE/docker-compose.server.yml"; then
   die "docker-compose.server.yml 中的 __ICD_INSTANCE_SUFFIX__ 未被替换"
 fi
-cp "$ROOT/部署说明.md" "$BUNDLE/"
+# 包内文档强转 LF：Windows 工作区（core.autocrlf=true）检出为 CRLF，直接拷进包
+# 会导致同一文档与上一版仅因行尾不同而被误判为「已变化」，且服务器上编辑 / 比对不便
+sed 's/\r$//' "$ROOT/部署说明.md" > "$BUNDLE/部署说明.md"
 # 更新说明.md：面向运维的「本版 vs 上一版」部署变化说明；发布前必须人工更新到本版
-cp "$ROOT/更新说明.md" "$BUNDLE/"
+sed 's/\r$//' "$ROOT/更新说明.md" > "$BUNDLE/更新说明.md"
 mkdir -p "$BUNDLE/frontend" "$BUNDLE/backend/output"
 cp -r "$ROOT/frontend/dist" "$BUNDLE/frontend/dist"
 # .env.example 随包给出；正式 backend/.env 含密钥，由出包人显式放入并按受控渠道传递
