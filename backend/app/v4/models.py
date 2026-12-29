@@ -270,14 +270,41 @@ class ReverseCase(BaseModel):
 
 
 class MultiJudgeResult(BaseModel):
-    """One case judged by multiple providers."""
+    """One case judged by multiple providers.
+
+    F3-04 additive authoritative adoption metadata (all optional; old JSON and
+    old constructors keep working).  ``adopted_order is None`` means legacy /
+    unknown history; an explicit list (including ``[]`` for K=0) marks an
+    authoritative new-path result whose ``judgments`` hold exactly the actual
+    adopted valid successes in that order.  ``candidate_providers`` /
+    ``failures`` are non-secret audit diagnostics only and never vote sources.
+    """
 
     case_id: str
     judgments: dict[str, dict] = Field(default_factory=dict)  # provider_name → judgment dict
+    adopted_order: list[str] | None = None   # authoritative actual adopted instance ids (success order); None = legacy
+    target: int | None = None                # frozen target successes min(3, len(candidates)); None = legacy
+    candidate_providers: list[str] = Field(default_factory=list)  # frozen candidate instance ids (audit only)
+    failures: list[dict] = Field(default_factory=list)  # sanitized failure/unadopted diagnostics (never votes)
+    attempt_id: str | None = None            # real per-case execution attempt id (None only for explicit aggregate composite)
+    decision: str | None = None              # scheduler decision reason value (audit only; "merged" for composite)
+    # R3a composite provenance (additive default []): non-empty is the ONLY explicit
+    # aggregate-composite marker. Each row exactly {"case_id": nonempty real source
+    # case id, "attempt_id": nonempty real W2 per-case attempt id} in matched-unit
+    # order; requires len>=2, unique case_id and attempt_id, decision=="merged" and
+    # attempt_id is None. Absent/[] keeps ordinary strict non-empty attempt_id rules.
+    aggregate_sources: list[dict] = Field(default_factory=list)
 
 
 class MultiJudgeOutput(BaseModel):
-    """Top-level output from multi-agent judging panel."""
+    """Top-level output from multi-agent judging panel.
+
+    F3-04 additive attempt metadata.  ``providers`` keeps legacy meaning;
+    new-path adoption is never inferred from it (use
+    ``panel_contract.resolve_multi_output_panel``).  ``adopted_order`` is the
+    ordered union of per-case adopted instance ids (case order, then adoption
+    order); ``metadata`` is JSON-safe non-secret audit data.
+    """
 
     generated_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
@@ -285,6 +312,11 @@ class MultiJudgeOutput(BaseModel):
     total_cases: int
     providers: list[str] = Field(default_factory=list)
     results: list[MultiJudgeResult] = Field(default_factory=list)
+    candidates: list[str] | None = None      # frozen run candidates; None = legacy
+    target: int | None = None                # frozen target min(3, len(candidates)); None = legacy
+    attempt_id: str | None = None            # execution attempt id; None = legacy
+    adopted_order: list[str] | None = None   # overall ordered union of per-case adopted ids
+    metadata: dict = Field(default_factory=dict)  # JSON-safe non-secret attempt metadata
 
 
 class InconsistentAttribute(BaseModel):
@@ -348,10 +380,32 @@ class ConsensusResult(BaseModel):
     confidence: float = 0.0
     consistent_agents: list[str] = Field(default_factory=list)
     divergent_agents: list[str] = Field(default_factory=list)
+    # ── F3-04 additive authoritative reviewer attribution ──────────────────
+    # Defaults are None/[] so legacy JSON/history is never mistaken for a real
+    # new-path reviewer success.  Reviewer identity never enters model_results,
+    # judge votes or head-count statistics.
+    review_source: str | None = None              # "fresh" | "cache" | "fallback" | "conservative" | "mock"
+    reviewer_instance_id: str | None = None       # actual frozen reviewer instance id (None: legacy/terminal fallback/conservative/mock)
+    reviewer_configured_model: str | None = None  # frozen effective configured model of that instance
+    reviewer_returned_model: str | None = None    # only when the provider response actually supplied a non-conflicting returned model
+    reviewer_model: str | None = None             # attributed model: returned if supplied else configured; None when unknown (returned_model_conflict); "mock" for synthetic mock
+    reviewer_model_source: str | None = None      # "returned" | "configured" | "unknown" (trusted transport reported conflict) | "synthetic" (explicit mock runtime) | None
+    reviewer_mock: bool = False                   # synthetic mock reply; never a real provider success
+    adopted_order: list[str] | None = None        # authoritative actual adopted judge ids; None = legacy
+    adopted_count: int | None = None              # actual adopted K used for caps; None = legacy
+    judge_failures: list[dict] = Field(default_factory=list)  # sanitized non-secret judge failure diagnostics (never votes)
+    role_usage: list[dict] = Field(default_factory=list)      # JSON-safe reviewer attempt/settlement events
 
 
 class ConsensusOutput(BaseModel):
-    """Top-level output from review agent."""
+    """Top-level output from review agent.
+
+    F3-04 additive audit projection: ``authoritative`` is True only for the
+    frozen-snapshot new path; ``actual_reviewers`` lists unique reviewer
+    instance ids that actually produced/reused a successful result (never
+    mock, terminal fallback or K=0); ``role_usage`` aggregates all per-case
+    events; ``metadata`` is JSON-safe non-secret summary data.
+    """
 
     generated_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
@@ -359,6 +413,10 @@ class ConsensusOutput(BaseModel):
     total_cases: int
     summary: dict = Field(default_factory=dict)  # {star_distribution, agreement_stats, etc.}
     results: list[ConsensusResult] = Field(default_factory=list)
+    authoritative: bool = False
+    actual_reviewers: list[str] = Field(default_factory=list)
+    role_usage: list[dict] = Field(default_factory=list)
+    metadata: dict = Field(default_factory=dict)
 
 
 # ============================================================

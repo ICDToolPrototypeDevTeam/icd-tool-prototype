@@ -13,6 +13,20 @@ channels and never into ``model.*``, gaps, status or coverage.  Unit
 ``reference_conflicts`` are merged into the requirement-level consensus result
 (and stripped together with inconsistent attributes when report display is
 restricted).
+
+F3-04 W3b: when the frozen W3a authoritative metadata is present on the
+multi-judge and consensus inputs, aggregation projects only the actually
+adopted live judges of each unit, applies the head-count caps from that
+authoritative actual K (never from candidates, ``multi_out.providers``, dict
+keys or failures) and preserves the authoritative projection on the merged
+outputs.  Legacy inputs without those markers keep the historical behavior
+exactly, including its provider-survivor cap counting.  Multi-unit composite
+requirement rows use the ordered union of the units' actual adopted judges
+and explicit R3a composite provenance (``attempt_id=None``, ``decision="merged"``,
+``aggregate_sources=[{case_id, attempt_id}, ...]`` with the real source rows
+only; never a borrowed or synthesized attempt id); when that union exceeds the
+frozen per-case target the aggregation is refused explicitly instead of
+truncating adopted votes.
 """
 from __future__ import annotations
 
@@ -21,6 +35,8 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from app.v4.comparison import panel_contract as pc
+from app.v4.degradation.config import DegradationConfig
 from app.v4.models import (
     ConsensusOutput,
     ConsensusResult,
@@ -796,6 +812,49 @@ def merge_units_for_judging(
     return merged_units, merged_match_output
 
 
+def _validate_authoritative_unit_pair(
+    mr: MultiJudgeResult,
+    cr: ConsensusResult | None,
+    panel: pc.CasePanel,
+) -> ConsensusResult:
+    """Cross-check one unit's frozen multi-judge and consensus projections.
+
+    Both outputs were produced from the same frozen adopted panel; any
+    disagreement (e.g. late/unadopted judgments injected into one side) is
+    inconsistent authoritative metadata and is rejected before merging.
+    """
+    case_id = panel.case_id
+    if cr is None:
+        raise pc.PanelContractError(
+            f"case {case_id!r}: authoritative multi-judge result has no consensus result"
+        )
+    if getattr(cr, "adopted_order", None) is None:
+        raise pc.PanelContractError(
+            f"case {case_id!r}: authoritative consensus result lacks adopted_order"
+        )
+    if list(cr.adopted_order) != list(panel.adopted_order):
+        raise pc.PanelContractError(
+            f"case {case_id!r}: consensus adopted_order differs from the frozen actual adopted panel"
+        )
+    if getattr(cr, "adopted_count", None) != panel.k:
+        raise pc.PanelContractError(
+            f"case {case_id!r}: consensus adopted_count differs from the frozen actual adopted count"
+        )
+    model_results = getattr(cr, "model_results", None)
+    if not isinstance(model_results, dict):
+        raise pc.PanelContractError(f"case {case_id!r}: consensus model_results must be a mapping")
+    if list(model_results.keys()) != list(panel.adopted_order):
+        raise pc.PanelContractError(
+            f"case {case_id!r}: consensus model_results keys differ from the frozen actual adopted judges"
+        )
+    for provider in panel.adopted_order:
+        if not pc.is_live_judgment(model_results.get(provider)):
+            raise pc.PanelContractError(
+                f"case {case_id!r}: consensus model_results[{provider!r}] is not a live adopted judgment"
+            )
+    return cr
+
+
 def aggregate_reference_stage(
     *,
     units: list[Any],
@@ -829,6 +888,29 @@ def aggregate_reference_stage(
         unit_by_key[key] = unit
     if len(match_results) != len(units):
         raise ReferenceAdapterError("resolution_schema_invalid")
+
+    # ── F3-04 authority discriminator ─────────────────────────────────────
+    # Legacy inputs (no W3a authoritative metadata anywhere) keep the exact
+    # historical code path below.  New-path inputs must be consistently
+    # authoritative on both the multi-judge output and the consensus output;
+    # mixed/partial metadata is rejected explicitly rather than guessed.
+    multi_panel = pc.resolve_multi_output_panel(multi_out)
+    authoritative = bool(multi_panel.authoritative) or bool(
+        getattr(consensus_out, "authoritative", False)
+    )
+    if authoritative:
+        multi_panel = pc.resolve_multi_output_panel(multi_out, require_authoritative=True)
+        if getattr(consensus_out, "authoritative", None) is not True:
+            raise pc.PanelContractError(
+                "authoritative aggregation requires an authoritative ConsensusOutput "
+                "(consensus_out.authoritative=True)"
+            )
+        panel_by_case_id: dict[str, pc.CasePanel] = {}
+        for item, case_panel in zip(multi_out.results, multi_panel.cases):
+            panel_by_case_id[item.case_id] = case_panel
+    else:
+        panel_by_case_id = {}
+
     aligned_results: dict[str, Any] = {}
     for result in match_results:
         result_key = getattr(result, "internal_key", "") or ""
@@ -1021,7 +1103,21 @@ def aggregate_reference_stage(
             case = unit_case_map.get(unit.unit_key)
             old_cid = case.case_id if case is not None else ""
             old_mr = multi_by_old_id.get(old_cid) if old_cid else None
-            if result.match_type != "无匹配" and old_mr is not None:
+            if authoritative:
+                # Only the frozen actual adopted live judgments vote.  Judge
+                # failures are diagnostics, never error-placeholder votes and
+                # never a reason to downgrade an otherwise valid consensus.
+                if result.match_type != "无匹配":
+                    if case is None or old_mr is None:
+                        raise pc.PanelContractError(
+                            f"requirement {req_key!r}: matched unit {unit.unit_key!r} lacks an authoritative multi-judge case"
+                        )
+                    _validate_authoritative_unit_pair(
+                        old_mr,
+                        consensus_by_old_id.get(old_cid),
+                        panel_by_case_id[old_cid],
+                    )
+            elif result.match_type != "无匹配" and old_mr is not None:
                 for judgment in (old_mr.judgments or {}).values():
                     if isinstance(judgment, dict) and (
                         judgment.get("coverage_status") == "error"
@@ -1108,40 +1204,76 @@ def aggregate_reference_stage(
             new_cases.append(merged_case)
 
         # ── Merged per-provider judgments ──
-        providers: list[str] = []
-        for provider in multi_out.providers or []:
-            if isinstance(provider, str) and provider not in providers:
-                providers.append(provider)
-        for _, _, _, _, old_cid in unit_entries:
-            old_mr = multi_by_old_id.get(old_cid) if old_cid else None
-            if old_mr is not None:
-                for provider in (old_mr.judgments or {}):
-                    if isinstance(provider, str) and provider not in providers:
-                        providers.append(provider)
-        if not providers:
-            providers = ["deepseek", "minimax", "qwen"]
+        adopted_union: list[str] = []
+        if authoritative:
+            # Actual adopted judges only: never multi_out.providers, never the
+            # frozen candidate list, never dict keys of failures/late outputs,
+            # never a hard-coded legacy roster or a synthetic default.
+            for _, _, result, _, old_cid in unit_entries:
+                if result.match_type == "无匹配":
+                    continue
+                for provider in panel_by_case_id[old_cid].adopted_order:
+                    if provider not in adopted_union:
+                        adopted_union.append(provider)
+            providers = list(adopted_union)
+            provider_surviving: dict[str, bool] = {provider: True for provider in providers}
+        else:
+            providers = []
+            for provider in multi_out.providers or []:
+                if isinstance(provider, str) and provider not in providers:
+                    providers.append(provider)
+            for _, _, _, _, old_cid in unit_entries:
+                old_mr = multi_by_old_id.get(old_cid) if old_cid else None
+                if old_mr is not None:
+                    for provider in (old_mr.judgments or {}):
+                        if isinstance(provider, str) and provider not in providers:
+                            providers.append(provider)
+            if not providers:
+                providers = ["deepseek", "minimax", "qwen"]
 
-        # Track which providers actually returned non-error judgments somewhere.
-        provider_surviving: dict[str, bool] = {provider: False for provider in providers}
-        for _, _, result, _, old_cid in unit_entries:
-            if result.match_type == "无匹配":
-                continue
-            old_mr = multi_by_old_id.get(old_cid) if old_cid else None
-            if old_mr is None:
-                continue
-            for provider, judgment in (old_mr.judgments or {}).items():
-                if provider in provider_surviving and isinstance(judgment, dict):
-                    if judgment.get("coverage_status") != "error":
-                        provider_surviving[provider] = True
+            # Track which providers actually returned non-error judgments somewhere.
+            provider_surviving = {provider: False for provider in providers}
+            for _, _, result, _, old_cid in unit_entries:
+                if result.match_type == "无匹配":
+                    continue
+                old_mr = multi_by_old_id.get(old_cid) if old_cid else None
+                if old_mr is None:
+                    continue
+                for provider, judgment in (old_mr.judgments or {}).items():
+                    if provider in provider_surviving and isinstance(judgment, dict):
+                        if judgment.get("coverage_status") != "error":
+                            provider_surviving[provider] = True
 
         merged_providers: dict[str, dict] = {}
         for provider in providers:
             provider_statuses: list[str] = []
             raw_judgments: list[dict | None] = []
+            raw_units: list[int] = []
             provider_has_error = False
             own_error_type = ""
             own_error_analysis = ""
-            for _, unit, result, _, old_cid in unit_entries:
+            for unit_idx, unit, result, _, old_cid in unit_entries:
+                if authoritative:
+                    if result.match_type == "无匹配":
+                        continue
+                    panel = panel_by_case_id[old_cid]
+                    if provider not in panel.adopted_order:
+                        # This judge was not actually adopted for this unit:
+                        # it contributes no status, vote or error placeholder.
+                        continue
+                    old_mr = multi_by_old_id.get(old_cid)
+                    judgment = (
+                        (old_mr.judgments or {}).get(provider)
+                        if old_mr is not None else None
+                    )
+                    if not isinstance(judgment, dict) or not pc.is_live_judgment(judgment):
+                        raise pc.PanelContractError(
+                            f"case {old_cid!r}: adopted judge {provider!r} has no live frozen judgment"
+                        )
+                    raw_judgments.append(judgment)
+                    raw_units.append(unit_idx)
+                    provider_statuses.append(_norm_status(judgment.get("coverage_status")))
+                    continue
                 if result.match_type == "无匹配":
                     provider_statuses.append("unmatched")
                     raw_judgments.append(None)
@@ -1220,9 +1352,14 @@ def aggregate_reference_stage(
             else:
                 base = copy.deepcopy(raw_judgments[0]) if raw_judgments and isinstance(raw_judgments[0], dict) else {}
                 analysis_items: list[tuple[int, str]] = []
-                for idx, raw in enumerate(raw_judgments):
-                    if isinstance(raw, dict):
-                        analysis_items.append((idx, str(raw.get("analysis") or "")))
+                if authoritative:
+                    for unit_idx, raw in zip(raw_units, raw_judgments):
+                        if isinstance(raw, dict):
+                            analysis_items.append((unit_idx, str(raw.get("analysis") or "")))
+                else:
+                    for idx, raw in enumerate(raw_judgments):
+                        if isinstance(raw, dict):
+                            analysis_items.append((idx, str(raw.get("analysis") or "")))
                 merged_analysis = _merge_analysis_text(analysis_items)
                 if not merged_analysis and own_error_analysis:
                     merged_analysis = own_error_analysis
@@ -1273,9 +1410,63 @@ def aggregate_reference_stage(
             merged_providers[provider] = merged_judgment
 
         if need_case and merged_case is not None:
-            new_multi_results.append(
-                MultiJudgeResult(case_id=new_case_id, judgments=merged_providers)
-            )
+            if authoritative:
+                matched_mrs = [
+                    multi_by_old_id[old_cid]
+                    for _, _, result, _, old_cid in unit_entries
+                    if result.match_type != "无匹配"
+                ]
+                merged_failures: list[dict] = []
+                for matched_mr in matched_mrs:
+                    for failure in matched_mr.failures or []:
+                        if isinstance(failure, dict) and failure not in merged_failures:
+                            merged_failures.append(copy.deepcopy(failure))
+                matched_attempt_ids = [matched_mr.attempt_id for matched_mr in matched_mrs]
+                out_target = multi_panel.target
+                if out_target is None or len(adopted_union) > out_target:
+                    raise pc.PanelContractError(
+                        f"requirement {req_key!r}: merged actual adopted judges ({len(adopted_union)}) "
+                        f"exceed the frozen per-case target ({out_target}); an authoritative result cannot represent them"
+                    )
+                for matched_mr in matched_mrs:
+                    if getattr(matched_mr, "aggregate_sources", None) or matched_mr.attempt_id is None:
+                        raise pc.PanelContractError(
+                            f"requirement {req_key!r}: nested aggregate-composite input rows are not supported"
+                        )
+                if len(matched_mrs) == 1:
+                    # Ordinary single-unit row: keep its real W2 per-case attempt id.
+                    merged_attempt_id = matched_mrs[0].attempt_id
+                    merged_decision = matched_mrs[0].decision
+                    merged_aggregate_sources: list[dict] = []
+                else:
+                    # Explicit aggregate composite over >=2 real matched units:
+                    # never borrow one source attempt id and never fabricate an id.
+                    # The merged row has attempt_id=None + decision="merged" +
+                    # exact per-unit source rows in matched-unit order; W3a's
+                    # strict resolver accepts None only with this provenance.
+                    merged_attempt_id = None
+                    merged_decision = "merged"
+                    merged_aggregate_sources = [
+                        {"case_id": matched_mr.case_id, "attempt_id": matched_mr.attempt_id}
+                        for matched_mr in matched_mrs
+                    ]
+                new_multi_results.append(
+                    MultiJudgeResult(
+                        case_id=new_case_id,
+                        judgments=merged_providers,
+                        adopted_order=list(adopted_union),
+                        target=out_target,
+                        candidate_providers=list(multi_panel.candidates),
+                        failures=merged_failures,
+                        attempt_id=merged_attempt_id,
+                        decision=merged_decision,
+                        aggregate_sources=merged_aggregate_sources,
+                    )
+                )
+            else:
+                new_multi_results.append(
+                    MultiJudgeResult(case_id=new_case_id, judgments=merged_providers)
+                )
 
         # ── Merged consensus result ──
         consensus_unit_statuses: list[str] = []
@@ -1330,7 +1521,30 @@ def aggregate_reference_stage(
             confidence = 0.0
 
         # Apply degradation caps conservatively (never upgrade a unit result).
-        if degradation_ctx is not None and getattr(degradation_ctx, "config", None) is not None:
+        k_group: int | None = None
+        if authoritative:
+            # Caps come from the authoritative actual adopted count only
+            # (never candidates, multi_out.providers, dict keys or failures).
+            k_group = len(adopted_union)
+            raw_cfg = getattr(degradation_ctx, "config", None) if degradation_ctx is not None else None
+            cfg_panel = raw_cfg if raw_cfg is not None else DegradationConfig()
+            caps = pc.resolve_panel_caps(k_group, cfg_panel)
+            capped = pc.apply_panel_caps(
+                star_rating=star_rating,
+                agreement_level=agreement,
+                final_coverage_status=final_status,
+                confidence=confidence,
+                caps=caps,
+            )
+            star_rating = capped.star_rating
+            agreement = capped.agreement_level
+            confidence = float(capped.confidence)
+            # Aggregate-level status vocabulary stays the historical canonical
+            # English set (K=0 forced conservative "待确认" == needs_review).
+            final_status = _norm_status(capped.final_coverage_status)
+            if k_group == 0:
+                reasons = _sort_reasons(reasons + ["DEGRADED"])
+        elif degradation_ctx is not None and getattr(degradation_ctx, "config", None) is not None:
             cfg = degradation_ctx.config
             surviving = sum(1 for provider in providers if provider_surviving.get(provider))
             if surviving == 0:
@@ -1427,20 +1641,70 @@ def aggregate_reference_stage(
         ])
 
         if need_case and merged_case is not None:
-            consensus_result = ConsensusResult(
-                case_id=new_case_id,
-                model_results=copy.deepcopy(merged_providers),
-                agreement_level=agreement,
-                star_rating=star_rating,
-                inconsistent_attributes=merged_attributes,
-                reference_conflicts=merged_conflicts,
-                field_disagreements=merged_field_disagreements,
-                final_coverage_status=final_status,
-                final_analysis=final_analysis,
-                confidence=confidence,
-                consistent_agents=consistent_agents,
-                divergent_agents=divergent_agents,
-            )
+            if authoritative:
+                merged_role_usage: list[dict] = []
+                for cr in existing_crs:
+                    merged_role_usage.extend(copy.deepcopy(ev) for ev in (cr.role_usage or []))
+                if len(unit_entries) == 1 and len(existing_crs) == 1:
+                    # Pure single-unit requirement: the frozen W3a reviewer
+                    # attribution still describes exactly this result.
+                    src_cr = existing_crs[0]
+                    reviewer_projection = {
+                        "review_source": src_cr.review_source,
+                        "reviewer_instance_id": src_cr.reviewer_instance_id,
+                        "reviewer_configured_model": src_cr.reviewer_configured_model,
+                        "reviewer_returned_model": src_cr.reviewer_returned_model,
+                        "reviewer_model": src_cr.reviewer_model,
+                        "reviewer_model_source": src_cr.reviewer_model_source,
+                        "reviewer_mock": src_cr.reviewer_mock,
+                    }
+                else:
+                    # Composite of several unit reviewer outcomes: no single
+                    # reviewer attribution is truthful at requirement level;
+                    # per-unit events remain in role_usage.
+                    reviewer_projection = {
+                        "review_source": None,
+                        "reviewer_instance_id": None,
+                        "reviewer_configured_model": None,
+                        "reviewer_returned_model": None,
+                        "reviewer_model": None,
+                        "reviewer_model_source": None,
+                        "reviewer_mock": False,
+                    }
+                consensus_result = ConsensusResult(
+                    case_id=new_case_id,
+                    model_results=copy.deepcopy(merged_providers),
+                    agreement_level=agreement,
+                    star_rating=star_rating,
+                    inconsistent_attributes=merged_attributes,
+                    reference_conflicts=merged_conflicts,
+                    field_disagreements=merged_field_disagreements,
+                    final_coverage_status=final_status,
+                    final_analysis=final_analysis,
+                    confidence=confidence,
+                    consistent_agents=consistent_agents,
+                    divergent_agents=divergent_agents,
+                    adopted_order=list(adopted_union),
+                    adopted_count=k_group,
+                    judge_failures=copy.deepcopy(merged_failures),
+                    role_usage=merged_role_usage,
+                    **reviewer_projection,
+                )
+            else:
+                consensus_result = ConsensusResult(
+                    case_id=new_case_id,
+                    model_results=copy.deepcopy(merged_providers),
+                    agreement_level=agreement,
+                    star_rating=star_rating,
+                    inconsistent_attributes=merged_attributes,
+                    reference_conflicts=merged_conflicts,
+                    field_disagreements=merged_field_disagreements,
+                    final_coverage_status=final_status,
+                    final_analysis=final_analysis,
+                    confidence=confidence,
+                    consistent_agents=consistent_agents,
+                    divergent_agents=divergent_agents,
+                )
             new_consensus_results.append(consensus_result)
             # Keep merged case reference context gap codes aligned with final reasons.
             merged_case.hlr_requirement["reference_context"] = _merge_reference_context(
@@ -1495,21 +1759,136 @@ def aggregate_reference_stage(
         eoicd_unmatched_profile_keys=list(match_result.eoicd_unmatched_profile_keys or []),
     )
 
-    new_multi_output = MultiJudgeOutput(
-        generated_at=multi_out.generated_at,
-        total_cases=len(new_multi_results),
-        providers=list(multi_out.providers or []),
-        results=new_multi_results,
-    )
-
     from app.v4.comparison.review_agent import _build_summary as _consensus_summary
 
-    new_consensus_output = ConsensusOutput(
-        generated_at=consensus_out.generated_at,
-        total_cases=len(new_consensus_results),
-        summary=_consensus_summary(new_consensus_results),
-        results=new_consensus_results,
-    )
+    consensus_summary = _consensus_summary(new_consensus_results)
+    if authoritative:
+        # Preserve authoritative metadata/projection through aggregation:
+        # only actual adopted judges appear as providers / adopted_order.
+        aggregate_providers: list[str] = []
+        for item in new_multi_results:
+            for provider in item.adopted_order or []:
+                if provider not in aggregate_providers:
+                    aggregate_providers.append(provider)
+        # W3a R3a final contract: ordinary rows carry their real per-case W2
+        # attempt id; explicit aggregate-composite rows carry attempt_id=None
+        # plus aggregate_sources=[{real source case_id, real source attempt_id}].
+        # Any composite row forces the output-level attempt_id to None (never
+        # borrow a source id, never synthesize an "aggregate:..." identifier).
+        composite_sources_by_case: dict[str, list[dict]] = {
+            item.case_id: [copy.deepcopy(row) for row in item.aggregate_sources]
+            for item in new_multi_results
+            if getattr(item, "aggregate_sources", None)
+        }
+        composite_source_attempt_ids: list[str] = []
+        for item in new_multi_results:
+            for row in getattr(item, "aggregate_sources", None) or []:
+                if row["attempt_id"] not in composite_source_attempt_ids:
+                    composite_source_attempt_ids.append(row["attempt_id"])
+        if composite_sources_by_case:
+            aggregate_attempt_id = None
+        elif len(new_multi_results) == 0:
+            aggregate_attempt_id = None
+        elif len(new_multi_results) == 1:
+            aggregate_attempt_id = new_multi_results[0].attempt_id
+        else:
+            result_attempt_ids = {item.attempt_id for item in new_multi_results}
+            aggregate_attempt_id = (
+                next(iter(result_attempt_ids)) if len(result_attempt_ids) == 1 else None
+            )
+        merged_multi_metadata = copy.deepcopy(dict(multi_panel.metadata or {}))
+        merged_multi_metadata["aggregate"] = {
+            "authoritative": True,
+            "source_cases": len(multi_out.results),
+            "merged_cases": len(new_multi_results),
+            "source_attempt_id": multi_panel.attempt_id,
+            "composite_cases": len(composite_sources_by_case),
+            "source_attempt_ids": list(composite_source_attempt_ids),
+            "source_attempts_by_case": copy.deepcopy(composite_sources_by_case),
+        }
+        new_multi_output = MultiJudgeOutput(
+            generated_at=multi_out.generated_at,
+            total_cases=len(new_multi_results),
+            providers=list(aggregate_providers),
+            results=new_multi_results,
+            candidates=list(multi_panel.candidates),
+            target=multi_panel.target,
+            attempt_id=aggregate_attempt_id,
+            adopted_order=list(aggregate_providers),
+            metadata=merged_multi_metadata,
+        )
+
+        actual_reviewers: list[str] = []
+        merged_role_usage: list[dict] = []
+        source_counts = {"fresh": 0, "cache": 0, "fallback": 0, "conservative": 0, "mock": 0}
+        k_distribution = {"0": 0, "1": 0, "2": 0, "3": 0}
+        failed_role_attempts = 0
+        for cr in new_consensus_results:
+            events = cr.role_usage or []
+            merged_role_usage.extend(copy.deepcopy(ev) for ev in events)
+            src = cr.review_source
+            if src in source_counts:
+                source_counts[src] += 1
+            if src in ("fresh", "cache") and cr.reviewer_instance_id:
+                if cr.reviewer_instance_id not in actual_reviewers:
+                    actual_reviewers.append(cr.reviewer_instance_id)
+            k_key = str(cr.adopted_count) if cr.adopted_count is not None else "0"
+            if k_key in k_distribution:
+                k_distribution[k_key] += 1
+            failed_role_attempts += sum(
+                1
+                for ev in events
+                if ev.get("event") == pc.EVENT_ATTEMPT and ev.get("outcome") == pc.OUTCOME_FAILED
+            )
+        consensus_metadata = copy.deepcopy(dict(consensus_out.metadata or {}))
+        consensus_metadata.update(
+            {
+                "actual_reviewers": list(actual_reviewers),
+                "sources": source_counts,
+                "k_distribution": k_distribution,
+                "failed_role_attempts": failed_role_attempts,
+            }
+        )
+        aggregate_info = consensus_metadata.get("aggregate")
+        aggregate_info = dict(aggregate_info) if isinstance(aggregate_info, dict) else {}
+        consensus_composite_cases = sum(
+            1 for cr in new_consensus_results if cr.case_id in composite_sources_by_case
+        )
+        aggregate_info.update(
+            {
+                "authoritative": True,
+                "source_cases": len(consensus_out.results),
+                "merged_cases": len(new_consensus_results),
+                "composite_cases": consensus_composite_cases,
+                "source_attempt_id": multi_panel.attempt_id,
+                "source_attempt_ids": list(composite_source_attempt_ids),
+                "source_attempts_by_case": copy.deepcopy(composite_sources_by_case),
+            }
+        )
+        consensus_metadata["aggregate"] = aggregate_info
+        new_consensus_output = ConsensusOutput(
+            generated_at=consensus_out.generated_at,
+            total_cases=len(new_consensus_results),
+            summary=consensus_summary,
+            results=new_consensus_results,
+            authoritative=True,
+            actual_reviewers=actual_reviewers,
+            role_usage=merged_role_usage,
+            metadata=consensus_metadata,
+        )
+    else:
+        new_multi_output = MultiJudgeOutput(
+            generated_at=multi_out.generated_at,
+            total_cases=len(new_multi_results),
+            providers=list(multi_out.providers or []),
+            results=new_multi_results,
+        )
+        new_consensus_output = ConsensusOutput(
+            generated_at=consensus_out.generated_at,
+            total_cases=len(new_consensus_results),
+            summary=consensus_summary,
+            results=new_consensus_results,
+        )
 
     total_expected = sum(item.get("expected_rows", 0) for item in coverage_by_req.values())
     total_processed = sum(item.get("processed_rows", 0) for item in coverage_by_req.values())

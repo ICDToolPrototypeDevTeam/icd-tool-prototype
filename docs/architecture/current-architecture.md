@@ -552,10 +552,12 @@ backend/app/
     ├── matching/           # 反向匹配、信号画像、HLR 分类、entry filter、case 术语索引
     ├── references/         # 引用解析增强 A 侧：提取/检测/证据/章节继承与单表多行、技术列扩展证据
     ├── reference_integration/ # 引用解析增强 B 侧：白名单投影、上下文单元、显式/继承裁判段、引用冲突门控、报告展示与聚合
-    ├── comparison/         # multi_judge + review_agent + 报告生成
+    ├── comparison/         # multi_judge + review_agent + re_review + 报告生成；panel_contract.py 为冻结路径的采用面板／归因／角色事件契约
+    ├── orchestration/      # F3-04 后端编排：shared_scheduler.py 进程共享执行池与任务限额；decision_store.py 缓存→账本→原子决定；step4.py 严格绑定／取消桥／持久化阶段
+    ├── reporting/          # 分析叙述构建；按冻结角色链实际成功归属并在全失败时确定性回退
     ├── doc_generators/     # xlsx 报告生成（反向）
     ├── prompts/            # reverse_judge / consensus / re_review .md
-    ├── llm/                # factory / deepseek_client / minimax_client / qwen_client / mock_llm
+    ├── llm/                # factory / deepseek_client / minimax_client / qwen_client / mock_llm；streaming 保留返回模型归因
     ├── traceability/       # 追溯表预筛选（独立零耦合模块）
     ├── refine/             # RPDU 专属：无关 block 过滤 + 精确/同义词补采
     ├── degradation/        # Provider 健康跟踪 / Case 超时 / 熔断 / Review 降级
@@ -601,30 +603,50 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
    未命中 case 保持空列表；匹配评分不使用该索引
    模块: matching/glossary_index.py
 
-4. 多智能体裁判
-   3 Agent 平行裁判（DeepSeek/MiniMax/Qwen）
-   初判 prompt 追加 case 命中的「文档术语与缩略语」段（非 EoICD 依据）
-   涉及 SSM 的 case 追加 A429 SSM 先验知识（prompts/a429_ssm.md）
-   模块: comparison/{multi_judge,semantic_judge}.py
-   LLM 抽象: llm/factory.py → get_llm(provider)
+4. 多智能体裁判（新任务／CLI 冻结路径；历史任务兼容路径仍保留）
+   入口与清单持久化版本化 judge_selection 和冻结 TaskModelSnapshot：显式单实例不扩张，
+   缺标记旧任务保持历史默认、不改写旧 manifest；恢复在本机按同一实例严格重绑定。
+   按冻结实例 ID／有效模型／思考／提示版本调用，只有通过结构及语义校验的实质成功才准入账本；
+   入缓存前提交整套尝试：持久缓存 → 冻结账本 → 原子决定标记。缺项或损坏整体作为新 attempt 重算。
+   返回模型严格校验后记录真实归因；失败尝试可保留返回归因但不计票／不缓存，配置模型仅作审计。
+   一个 Python 进程只有一个共享物理池；任务作用域绑定各自冻结每模型／角色限额与账本，
+   请求超过既有物理容量时安全收紧并记录 requested/effective/warnings，无法容纳整组则零调用失败。
+   取消根令牌传播到子调用；最后一个提交前取消检查之后提交即胜出，独立 I/O／回调错误不被误标取消。
+   初判 prompt 追加 case 命中的「文档术语与缩略语」段（非 EoICD 依据）；
+   涉及 SSM 的 case 追加 A429 SSM 先验知识（prompts/a429_ssm.md）。
+   新路径模块: orchestration/{shared_scheduler,decision_store,step4}.py、
+              comparison/panel_contract.py、llm/{factory,streaming}.py
+   历史路径模块: comparison/{multi_judge,semantic_judge}.py；LLM 抽象: llm/factory.py → get_llm(provider)
 
-5. Review Agent 共识
-   综合复核 + 星级评价（1-3★）；低星复查 prompt 复用同一段 case 命中术语与 SSM 先验知识
-   模块: comparison/{review_agent,re_review}.py
+5. Review Agent 共识与低星复查（实际采用面板）
+   仅对实际采用且合格的成功裁判计票：K=3 正常；K=2 上限 2★；K=1 single_source 上限 1★；
+   K=0 保守待确认且不调用 Review；两名成功也按双源上限。提示词只列真实采用者、模型与票数。
+   按冻结角色链记录实际成功、失败尝试与回退，失败模型不显示为实际生成者。
+   低星复查只使用冻结且已采用的合格裁判（同伴 K−1；K=1 无同伴；K=0 不调用），
+   只更新真实成功维度后按实际票数部分重算共识；新命名空间与校验版本与旧缓存隔离。
+   ADR-014 只读继承证据、引用技术断言及 ADR-015 确定性冲突门控在新算／缓存命中／重共识保持；
+   零成功、忽略或迟到输出不能把保守结论改为不一致。
+   提交边界与 Step 4 一致：角色缓存首个实际 put（无 put 时首个报告写）成功后取消不打断或回滚，
+   外层随后映射 Job 状态；独立异常原样传播，中途 I/O 错误前已完整写入的有效缓存条目可保留。
+   模块: comparison/{review_agent,re_review}.py、reference_integration/{aggregate,reference_verdict}.py
 
 6. 报告生成
-   6 份 xlsx：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 1 份不一致问题清单
+   后端沿用 6 份 xlsx 与默认文件名：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析
+   + 只含不一致条目的分析报告；动态清单／下载／API 告警留 F3-05，前端留 F3-06。
    三份单模型与一份多模型报告统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 /
-   已覆盖 / 无匹配），明细含需求原文与详细 ICD 信息；分析摘要保持不变，不一致点与
-   待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红
+   已覆盖 / 无匹配），明细含需求原文、详细 ICD 信息及实际采用来源；分析摘要不一致点与
+   待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红。
    不一致问题清单只收 final_coverage_status=inconsistent 的条目：固定六列（需求编号 / 原文 /
-   ICD信息 / 差异类型 / 不一致点 / 分析），不一致位置用红色加粗富文本标出；每条一次 DeepSeek 调用
-   合成不一致性分析（并发 3；单条失败回退属性明细文字），条目数据落盘
-   analysis_report_data.json（任务完成后保留）
+   ICD信息 / 差异类型 / 不一致点 / 分析）；合成叙述按冻结角色链调用并记录实际成功／失败尝试，
+   全失败时回退确定性事实文本，不展示失败模型为生成者；条目数据落盘 analysis_report_data.json。
    模块: doc_generators/{excel_generator,diff_report_excel_common,
          diff_report_excel_generator,analysis_report_excel_generator}.py
    + comparison/report_generator.py + reporting/analysis_report_builder.py
 ```
+
+F3-04 的持久化采用“先提交可恢复事实、后发布决定”顺序：成功尝试的缓存先持久化，账本保留不可变尝试与归因审计，冻结账本归档后才原子写决定标记。恢复只接受每个已采用数据都完整有效的整套尝试；未知、缺失或损坏的残留不复用也不删除旧尝试，整案以新 `attempt_id` 计算。恢复只在本机重绑同一冻结实例（同实例轮换凭证可用当前安全绑定）；实例缺失、禁用或非秘密绑定变化给出明确不可恢复提示，不切换实例或回落环境变量。账本、决定与诊断标记不写凭证。重复的目录级 `StageDurabilityError` 通过任务目录失败标记在后续重试／CLI／直接管线入口尽早阻断，原始错误不被标记写入失败掩盖；换新目录或人工修复后重启。commit-wins 指进入成功提交后不再因取消回滚，并不吞掉独立提交／回调异常；调用方在回收返回值后自行检查取消并映射任务状态。
+
+共享调度器在未决竞态中区分两个时刻：工作线程返回或抛错后在调度锁外立即采样 `finished_at`，仅用于账本中的实际完成及晚到背景审计；在条件锁内、发布完成事件前采样 `published_at`，仅用于 `RaceState` 的采用排序、宽限／截止资格与决定时刻。实际先返回但较晚发布的合格成功不会因其他结果先推进逻辑时间而被当作过期结果丢弃；若终结决定已先发布，后到结果仍仅记录背景，不回写已冻结决定。
 
 ### 12.3 V4 输出文档结构
 
@@ -651,8 +673,15 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
     ├── reverse_matches.json             # 内部（Step 3 输出；历史结果页可只读查看，见 api.md 14.4）
     ├── multi_judge_results.json         # 内部（Step 4 输出；mock_models 也从此文件提取）
     ├── consensus_results.json           # 内部（Step 5 输出）
-    └── reverse_report.json              # 内部（Step 6 输出）
+    ├── reverse_report.json              # 内部（Step 6 输出）
+    ├── judge_selection.json             # CLI 新任务冻结选择；已有标记只读恢复，不含凭证／端点
+    ├── adopted_judgments.jsonl          # F3-04 仅合格成功裁判的角色缓存（不是历史 llm_cache.jsonl）
+    ├── judge_decisions.json             # F3-04 冻结算定结果与逐案 attempt_id／归因，原子发布
+    ├── judge_attempt_ledgers/           # F3-04 不可变逐次尝试账本归档，仅完整有效尝试可恢复
+    └── task_directory_durability_failed.json # 仅在目录级持久化失败后尽力落盘；后续同目录重试明确拒绝
 ```
+
+API 任务的 `judge_selection` 同时随任务清单持久化；上述账本、决定、选择与诊断文件均为内部事实或审计产物，不新增下载 API。不可打断的旧调用即使返回也只是迟到结果，不写角色缓存或票；目录失败标记不能替代磁盘修复或备份。
 
 6 类对外下载对应 `V4_OUTPUT_FILES` 常量（`backend/app/api/v4/runner.py`），是 SSoT。8 个 JSON 中间产物按 ADR-001 D7 不作为下载 API 暴露；唯一例外是 `reverse_matches.json` 的**只读查看**子路由（`GET /jobs/{job_id}/intermediates/reverse-matches`，浏览器内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节），其余 7 类仍不暴露。
 

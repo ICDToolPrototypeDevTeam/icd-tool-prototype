@@ -44,17 +44,48 @@ def compute_key(
     system_prompt: str,
     user_prompt: str,
     params: dict | None = None,
+    thinking: bool | None = None,
+    namespace: str | None = None,
 ) -> str:
     """对完整调用载荷取内容寻址 key。
 
-    思考模式关闭时追加 provider 级 ``_thinking=disabled``：同一 prompt 在
-    「开 / 关」下结果不同，不能复用缓存。开启路径不加任何标记，升级后默认
-    配置的 key 与改动前逐字节一致，仍可命中历史缓存。
+    旧调用（``thinking`` 与 ``namespace`` 均省略 / 为 ``None``）保持字节级
+    兼容，规范输入与历史 key 完全一致：
+        思考模式关闭时追加 provider 级 ``_thinking=disabled``：同一 prompt 在
+        「开 / 关」下结果不同，不能复用缓存。开启路径不加任何标记，升级后默认
+        配置的 key 与改动前逐字节一致，仍可命中历史缓存。
+
+    F3-04 新路径显式缓存身份（``thinking`` 为 bool 或 ``namespace`` 非空时启用）：
+        - ``provider``/``model`` 分别是冻结的模型实例 ID 与生效 configured model；
+        - ``thinking`` 是冻结的显式思考开关（True/False 各自成为不同变体）；
+        - ``namespace`` 是提示结构/结果语义版本命名空间（与旧 seed 隔离）；
+        - 新格式**不再读取**进程 env 的旧 thinking 开关（``cache_variant``），
+          因此环境变量变更不会覆盖冻结变体；
+        - 规范输入追加一个显式身份标记对象，任何一项变化都会改变 key。
     """
     effective_params = dict(params or {})
-    effective_params.update(cache_variant(provider))
+    legacy_format = thinking is None and namespace is None
+    if legacy_format:
+        effective_params.update(cache_variant(provider))
+        canonical = json.dumps(
+            [CACHE_VERSION, kind, provider, model, effective_params, system_prompt, user_prompt],
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    if thinking is not None and not isinstance(thinking, bool):
+        raise ValueError("explicit frozen thinking must be a bool or None")
+    if namespace is not None:
+        if not isinstance(namespace, str) or not namespace.strip():
+            raise ValueError("explicit cache namespace must be a non-empty string or None")
+    identity = {
+        "key_format": "explicit_v1",
+        "namespace": namespace,
+        "frozen_thinking": thinking,
+    }
     canonical = json.dumps(
-        [CACHE_VERSION, kind, provider, model, effective_params, system_prompt, user_prompt],
+        [CACHE_VERSION, kind, provider, model, effective_params, system_prompt, user_prompt, identity],
         ensure_ascii=False,
         sort_keys=True,
     )

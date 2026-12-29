@@ -64,6 +64,103 @@ def _build_cli_run_snapshot(
     )
 
 
+def _requested_cli_candidates(requested_judges) -> list[str]:
+    """CLI 显式候选 ID 的请求顺序（去重保序）；未指定/空 = 默认模式。"""
+    from app.v4.pipeline import JudgeSelectionError
+
+    if not requested_judges:
+        return []
+    if isinstance(requested_judges, str) or not isinstance(
+        requested_judges, (list, tuple)
+    ):
+        raise JudgeSelectionError("--judge-providers 必须是模型实例 ID 列表")
+    ordered: list[str] = []
+    for item in requested_judges:
+        if not isinstance(item, str) or not item.strip():
+            raise JudgeSelectionError("--judge-providers 含非法模型实例 ID")
+        if item not in ordered:
+            ordered.append(item)
+    return ordered
+
+
+def _resolve_cli_judge_selection(
+    requested_judges,
+    *,
+    use_mock_llm=None,
+    output_dir,
+    registry=None,
+    runtime_settings=None,
+    degradation_config=None,
+):
+    """F3-04 CLI：新输出目录冻结并落盘 ``judge_selection.json``；已有标记只读恢复。
+
+    标记只含模式/候选顺序/快照修订号/mock 布尔，不含凭证或端点。恢复时按当前
+    注册表严格重建同一快照（允许同实例凭证轮换）；实例缺失、禁用、模型/角色链
+    或竞速策略变化、mock 位不一致 → 明确不可恢复错误，不改写标记、不换模型。
+    返回 ``(snapshot, marker, marker_path)``。
+    """
+    from app.model_registry import load_registry
+    from app.runtime_settings import get_runtime_settings
+    from app.v4.degradation.config import DegradationConfig
+    from app.v4.pipeline import (
+        JUDGE_SELECTION_FILENAME,
+        JudgeSelectionError,
+        build_judge_selection_marker,
+        read_judge_selection_file,
+        rebuild_snapshot_from_judge_selection,
+        write_judge_selection_file,
+    )
+
+    effective_mock = (
+        os.getenv("USE_MOCK_LLM", "0") == "1"
+        if use_mock_llm is None
+        else bool(use_mock_llm)
+    )
+    marker_path = Path(output_dir) / JUDGE_SELECTION_FILENAME
+    existing = read_judge_selection_file(marker_path)
+    if existing is not None:
+        requested_ids = _requested_cli_candidates(requested_judges)
+        if requested_ids and requested_ids != list(existing["candidates"]):
+            raise JudgeSelectionError(
+                "输出目录已有裁判选择标记，恢复任务不能更改候选集合或顺序："
+                f"冻结候选={list(existing['candidates'])}；如确需新的选择，"
+                "请使用新的 --output-dir。原标记未被修改。"
+            )
+        reg = load_registry() if registry is None else registry
+        settings = (
+            get_runtime_settings(registry=reg)
+            if runtime_settings is None
+            else runtime_settings
+        )
+        config = (
+            DegradationConfig.from_env()
+            if degradation_config is None
+            else degradation_config
+        )
+        snapshot = rebuild_snapshot_from_judge_selection(
+            existing,
+            registry=reg,
+            runtime_settings=settings,
+            mock=effective_mock,
+            degradation_config=config,
+        )
+        return snapshot, existing, marker_path
+
+    # 新任务：冻结本次启动解析出的实际候选；显式单/双/三保持请求顺序。
+    snapshot = _build_cli_run_snapshot(
+        requested_judges,
+        use_mock_llm=use_mock_llm,
+        registry=registry,
+        runtime_settings=runtime_settings,
+        degradation_config=degradation_config,
+    )
+    marker = build_judge_selection_marker(
+        snapshot, requested_judges=requested_judges, mock=effective_mock
+    )
+    write_judge_selection_file(marker_path, marker)
+    return snapshot, marker, marker_path
+
+
 def _parse_eoicd(
     publisher_path: Path | None,
     subscriber_path: Path | None,
@@ -240,7 +337,10 @@ def _cmd_reverse_match(args: argparse.Namespace) -> None:
 
 def _cmd_reverse_analyze(args: argparse.Namespace) -> None:
     """reverse-analyze: full reverse pipeline — match → judge → report."""
-    from app.v4.pipeline import run_reverse_pipeline
+    from app.v4.pipeline import (
+        _raise_if_task_directory_durability_failed,
+        run_reverse_pipeline,
+    )
     from app.job_manager import job_manager
     from pathlib import Path as _P
     from app.v4.profiles import ProfileRegistry
@@ -255,6 +355,8 @@ def _cmd_reverse_analyze(args: argparse.Namespace) -> None:
     subscriber = Path(args.subscriber) if args.subscriber else None
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    # F3-04：已 poison 的输出目录在创建 Job、解析选择标记或改动任何产物前拒绝。
+    _raise_if_task_directory_durability_failed(output_dir)
 
     if not hlr_path:
         print("Error: --hlr is required")
@@ -272,20 +374,30 @@ def _cmd_reverse_analyze(args: argparse.Namespace) -> None:
     refine = (profile.profile_id == "rpdu") and (
         not getattr(args, "no_refine", False)
     )
-    # F3-02：CLI 任务请求数据 = 显式候选 ID（无则 None）+ 模式；真正开始时构造
-    # 冻结快照并绑定到本线程 RuntimeContext，不临时改任何全局 env。
+    # F3-04：CLI 也是新版本任务 —— 旧参数组合（未传 --judge-providers /
+    # --use-mock-llm）按新默认冻结并落盘 judge_selection.json。输出目录已有
+    # 标记时只读恢复该任务：同实例轮换凭证可继续，实例缺失/变更明确报错。
     from app.model_registry import InvalidModelConfig, InvalidModelSelection
     from app.runtime_context import RuntimeContext, bind_runtime, restore_runtime
+    from app.v4.pipeline import JudgeSelectionError, JudgeSelectionUnrecoverable
 
     requested_judges = getattr(args, "judge_providers", None)
     requested_mock = getattr(args, "use_mock_llm", None)
     prev_runtime = bind_runtime(RuntimeContext(use_mock_llm=requested_mock))
     try:
         try:
-            snapshot = _build_cli_run_snapshot(
-                requested_judges, use_mock_llm=requested_mock
+            snapshot, _judge_selection, _marker_path = _resolve_cli_judge_selection(
+                requested_judges,
+                use_mock_llm=requested_mock,
+                output_dir=output_dir,
             )
-        except (InvalidModelConfig, InvalidModelSelection) as exc:
+        except (
+            InvalidModelConfig,
+            InvalidModelSelection,
+            JudgeSelectionError,
+            JudgeSelectionUnrecoverable,
+            OSError,
+        ) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
         bind_runtime(

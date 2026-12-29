@@ -2,6 +2,12 @@
 
 本文档记录 ICD工具原型 的版本级变化。
 
+## [Unreleased] - 2026-12-29
+
+### Added
+
+- **反向多模型裁判后端接入冻结实例、共享准入与可恢复尝试（F3-04）**：反向新任务与 CLI 在启动时持久化版本化 `judge_selection`，冻结实际裁判实例、角色链与竞速策略；显式单模型不扩张，缺标记的旧任务保持历史默认语义，恢复只在本机重绑同一冻结实例。Step 4 使用进程级共享执行池和任务作用域限额，保留请求值、生效值及收紧告警；多个任务复用同一物理池，不因配置不一致另建池，无法容纳整组候选时零调用显式失败。每次尝试使用唯一 `attempt_id`，仅在裁决成功后按“持久缓存 → 冻结账本 → 原子决定标记”恢复整套尝试；不完整或未知残留整案重算。只有绑定实例返回且通过结构、语义校验的实质判断计票或入缓存，返回模型与配置模型分开审计，失败、占位与迟到输出不计票；未决并发按发布线性化顺序计票，工作线程实际返回时刻仍单独保留在账本审计中，先返回但后发布的合格成功不会丢失。取消与提交采用一致边界：提交前观察取消则零效果中止，提交开始后完成整套持久化并交调用方转换任务状态，独立 I/O／回调异常不被改写为取消。共识、Review、低星重审与报告叙述全部按实际采用者及其冻结角色链运行，保留 ADR-014／ADR-015 的引用证据、门控与独立缓存版本；K=0 不调用评审且保守待确认。后端沿用旧 Excel 与默认文件名，动态报表／API 告警及前端选择属后续 F3-05／F3-06；目录级持久化故障通过任务目录诊断标记阻断同目录重试，恢复应换新目录或人工处理 — `backend/app/v4/orchestration/{shared_scheduler,decision_store,step4}.py`、`backend/app/v4/comparison/{panel_contract,review_agent,re_review}.py`、`reference_integration/aggregate.py`、`reporting/analysis_report_builder.py`、`llm/{factory,streaming}.py`、`llm_cache.py`、`models.py`、`pipeline.py`、`cli.py`、`prompts/{consensus,re_review}.md`、`api/v4/runner.py`。
+
 ## [Unreleased] - 2026-12-23
 
 ### Added

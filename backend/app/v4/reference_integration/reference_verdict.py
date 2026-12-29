@@ -144,11 +144,19 @@ def context_has_reference_assertions(context: dict | None) -> bool:
     return False
 
 
-def _real_provider_lookup(consensus: ConsensusResult) -> dict[str, str]:
+def _real_provider_lookup(consensus: ConsensusResult) -> tuple[str, ...]:
+    """Return the live surviving provider IDs as exact case-sensitive keys.
+
+    Resolution (shared semantics with panel_contract.resolve_panel_provider):
+    an exact frozen-ID match always wins, so distinct IDs such as ``Alpha`` and
+    ``alpha`` never collide; a case-insensitive alias is honoured only when it
+    identifies exactly one live provider.  Legacy unique-name behavior is
+    therefore unchanged.
+    """
     model_results = consensus.model_results
     if not isinstance(model_results, dict):
-        return {}
-    lookup: dict[str, str] = {}
+        return ()
+    live: list[str] = []
     for key, value in model_results.items():
         if not isinstance(key, str) or not key:
             continue
@@ -157,13 +165,21 @@ def _real_provider_lookup(consensus: ConsensusResult) -> dict[str, str]:
         status = _normalize_status(value.get("coverage_status"))
         if status not in _LIVE_STATUSES:
             continue
-        lookup.setdefault(key.lower(), key)
-    return lookup
+        live.append(key)
+    return tuple(live)
+
+
+def _resolve_live_provider(cleaned: str, live_providers: tuple[str, ...]) -> str | None:
+    if cleaned in live_providers:
+        return cleaned
+    folded = cleaned.casefold()
+    matches = [key for key in live_providers if key.casefold() == folded]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _canonical_valid_conflicts(
     raw_conflicts: Any,
-    provider_lookup: dict[str, str],
+    provider_lookup: tuple[str, ...],
 ) -> list[ReferenceConflict]:
     if not isinstance(raw_conflicts, (list, tuple)):
         return []
@@ -195,7 +211,7 @@ def _canonical_valid_conflicts(
                 cleaned = _clean_text(provider)
                 if not cleaned:
                     continue
-                canonical = provider_lookup.get(cleaned.lower())
+                canonical = _resolve_live_provider(cleaned, provider_lookup)
                 if canonical is None:
                     continue
                 if canonical not in providers:

@@ -7,8 +7,12 @@ ADR-001 Issue A 修正 #2（多输入批量并行 Step 1 收口）：
 - F3-02：显式候选 ID（无则 None）与 mock 模式作为任务请求数据保存/传递；任务
   真正开始时由本地注册表 + 运行时设置构造不可变的 TaskModelSnapshot 并放入
   RuntimeContext（随 ``bind_thread_context`` 传入子线程）。runner 不再为传候选
-  临时改写 ``JUDGE_PROVIDERS`` 等进程环境变量。F3-04 之前生产 Step 4 仍由旧
-  pipeline 读取其 import 期常量，判定行为保持不变。
+  临时改写 ``JUDGE_PROVIDERS`` 等进程环境变量。
+- F3-04：新任务在提交时冻结裁判选择标记 ``params.judge_selection``（默认/显式
+  候选、顺序、快照修订号、mock 位，无凭证/端点）；worker 与 relaunch 只按该
+  标记重建同一快照。完全缺少该标记的历史任务只读兼容：不补标记、不把旧的
+  ``judge_providers`` 表单默认值当成新的显式选择，按默认候选走新 Step 4。
+  绑定快照存在时 pipeline 走最快三裁判 + 实际采用者下游角色路径。
 
 多输入批量并行 Step 2：``launch_*_pipeline`` 不再直接起 daemon 线程，改为交给
 :mod:`app.job_scheduler` 的进程内队列（并发上限 ``MAX_CONCURRENT_JOBS``，默认 2）。
@@ -48,7 +52,14 @@ from app.v4.parsers.hlr_schema import (
     build_profile_with_schema,
     validate_schema_payload,
 )
-from app.v4.pipeline import run_reverse_pipeline
+from app.v4.pipeline import (
+    JUDGE_SELECTION_KEY,
+    _raise_if_task_directory_durability_failed,
+    build_judge_selection_marker,
+    normalize_judge_selection,
+    rebuild_snapshot_from_judge_selection,
+    run_reverse_pipeline,
+)
 from app.v4.profiles import ControllerProfile, ProfileRegistry
 from app.v4.reference_integration.options import normalize_reference_options
 from app.v4.reference_integration.report_view import build_safe_reference_summary
@@ -726,6 +737,52 @@ def _build_reverse_model_snapshot(
     )
 
 
+def _effective_mock_for_new_task(use_mock_llm: Optional[bool]) -> bool:
+    """解析新任务在「此刻」生效的 mock 布尔值（与 _begin_job_run 同口径）。
+
+    显式 ``use_mock_llm`` 优先；未传时继承当前运行时绑定/容器环境。该值写入
+    冻结快照与 ``judge_selection.mock``：续跑时环境不一致会显式不可恢复，而不是
+    静默换用真实调用或模拟输出。
+    """
+    previous = bind_runtime(RuntimeContext(use_mock_llm=use_mock_llm))
+    try:
+        return bool(mock_mode_enabled())
+    finally:
+        restore_runtime(previous)
+
+
+def _rebuild_reverse_model_snapshot_from_marker(
+    marker: Optional[dict],
+    *,
+    mock: bool,
+    registry=None,
+    runtime_settings=None,
+    degradation_config=None,
+):
+    """按已落盘的 ``judge_selection`` 标记严格重建冻结快照（F3-04）。
+
+    只有同一实例凭证轮换/私有端点重绑定可被接受（快照对外身份不变，执行时
+    使用当前绑定的新凭证）；实例缺失/禁用/模型/适配器/思考/角色链/竞速策略
+    任一变化 → :class:`JudgeSelectionUnrecoverable`（含修复指引，无回落）。
+    """
+    from app.model_registry import load_registry
+    from app.runtime_settings import get_runtime_settings
+    from app.v4.degradation.config import DegradationConfig
+
+    reg = load_registry() if registry is None else registry
+    settings = (
+        get_runtime_settings(registry=reg) if runtime_settings is None else runtime_settings
+    )
+    config = DegradationConfig.from_env() if degradation_config is None else degradation_config
+    return rebuild_snapshot_from_judge_selection(
+        marker,
+        registry=reg,
+        runtime_settings=settings,
+        mock=bool(mock),
+        degradation_config=config,
+    )
+
+
 def run_v4_pipeline_thread(
     job: Job,
     job_dir: Path,
@@ -741,6 +798,8 @@ def run_v4_pipeline_thread(
     reference_options: Optional[dict] = None,
     attachment_snapshots: Optional[list[dict]] = None,
     main_snapshot: Optional[dict] = None,
+    judge_selection: Optional[dict] = None,
+    legacy_manifest: bool = False,
 ) -> None:
     """在后台线程内跑 V4 反向管线；线程内绑定运行上下文；异常 → job.status=FAILED。
 
@@ -748,6 +807,10 @@ def run_v4_pipeline_thread(
     全部可用裁判）。执行开始时构建 :class:`TaskModelSnapshot` 并绑定到本任务
     线程的 ``RuntimeContext``；不修改 ``os.environ``。快照构建失败（例如没有任何
     已配置可用裁判）走统一失败收尾并给出清晰配置错误。
+
+    F3-04 ``judge_selection``：新任务/新标记续跑只按冻结标记重建快照；``legacy_manifest=True``
+    表示历史 manifest 完全没有标记，忽略旧原始 ``judge_providers`` 并按默认候选
+    解析（不写回旧文件）。两者都未给时保留直接调用者的 F3-02 入口语义。
     """
     output_dir = job_dir / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -763,6 +826,14 @@ def run_v4_pipeline_thread(
     prev_runtime = bind_runtime(RuntimeContext(use_mock_llm=use_mock_llm))
     prev_binding = None
     try:
+        # F3-04 W4b durability boundary: a StageDurabilityError from an earlier
+        # attempt poisoned this task output directory.  Fail every later API
+        # run (same process or restarted) before logs/parsing/model/cache work;
+        # never auto-retry in place or report cached recovery as success.  The
+        # operator must use a fresh task/output directory or manually inspect
+        # and remediate this scene first (removing the marker is deliberate).
+        _raise_if_task_directory_durability_failed(output_dir)
+
         # 自定义表格样式只在解析之前套用一次，后续各阶段复用同一份 profile。
         # 必须放在 try 内：损坏的快照（如字符串 / 缺 schema）抛出的异常要落到
         # failed，否则会逃逸出工作线程，任务永远停在「等待开始」。
@@ -771,12 +842,19 @@ def run_v4_pipeline_thread(
         # 必须在绑定运行上下文之后调用：_begin_job_run 读取生效后的 mock 模式
         prev_binding = _begin_job_run(job, job_dir, use_mock_llm)
 
-        # F3-02：任务真正开始时冻结快照（显式候选 ID / mock 模式 / 本地注册表 +
-        # 运行时设置 + 竞速策略），绑定到本线程新的 RuntimeContext 供后续读取；
-        # 不再为传候选临时改写 JUDGE_PROVIDERS 等全局 env。
-        snapshot = _build_reverse_model_snapshot(
-            judge_providers, mock=bool(mock_mode_enabled())
-        )
+        # F3-04：新任务按冻结标记严格重建快照；历史 manifest 缺标记时忽略旧
+        # judge_providers 表单默认值，按默认候选解析。标记缺失/不可恢复抛错走
+        # 下方统一失败收尾（FAILED + 明确修复指引），绝不回落环境默认或换模型。
+        # 直接调用且未带这两个新参数时保持 F3-02 请求候选语义。
+        effective_mock = bool(mock_mode_enabled())
+        if judge_selection is not None:
+            snapshot = _rebuild_reverse_model_snapshot_from_marker(
+                judge_selection, mock=effective_mock
+            )
+        elif legacy_manifest:
+            snapshot = _build_reverse_model_snapshot(None, mock=effective_mock)
+        else:
+            snapshot = _build_reverse_model_snapshot(judge_providers, mock=effective_mock)
         bind_runtime(RuntimeContext(use_mock_llm=use_mock_llm, model_snapshot=snapshot))
 
         job.update(JobStatus.RUNNING, "Step 1/6: Parsing input files")
@@ -934,6 +1012,16 @@ def build_reverse_run_kwargs(job: Job, job_dir: Path) -> dict:
         requested_judges = [str(item) for item in raw_judge_providers] if raw_judge_providers else None
     else:
         raise ValueError("manifest judge_providers must be a list or null")
+    # F3-04：标记存在即以它为准（结构严格校验）；完全缺失才是历史任务兼容。
+    # 保留上方旧字段解析供既有调用方读取 judge_providers，但执行入口只消费标记。
+    if JUDGE_SELECTION_KEY in params:
+        judge_selection: Optional[dict] = normalize_judge_selection(
+            params.get(JUDGE_SELECTION_KEY)
+        )
+        legacy_manifest = False
+    else:
+        judge_selection = None
+        legacy_manifest = True
     return {
         "hlr_path": hlr_path,
         "publisher_path": publisher_path,
@@ -947,6 +1035,8 @@ def build_reverse_run_kwargs(job: Job, job_dir: Path) -> dict:
         "reference_options": reference_options,
         "attachment_snapshots": attachment_snapshots,
         "main_snapshot": params.get("reference_main"),
+        "judge_selection": judge_selection,
+        "legacy_manifest": legacy_manifest,
     }
 
 
@@ -976,6 +1066,8 @@ def launch_v4_pipeline(
     reference_options: Optional[dict] = None,
     main_snapshot: Optional[dict] = None,
     attachment_snapshots: Optional[list[dict]] = None,
+    judge_selection: Optional[dict] = None,
+    legacy_manifest: bool = False,
 ) -> None:
     """工厂：落盘参数快照 + 登记，然后按执行模式入队。
 
@@ -1012,6 +1104,36 @@ def launch_v4_pipeline(
     # 这些非秘密 ID/布尔值，不包含任何凭证、端点或完整快照绑定。Celery 消息
     # 只传 job_id + run_token，worker 启动时按本地注册表重建绑定并沿用请求 ID。
     requested_judges = list(judge_providers) if judge_providers else None
+    # F3-04：新任务在此刻冻结实际生效候选（默认 = 启动解析结果；显式单/双/三
+    # 保持请求顺序；显式单裁判绝不自动扩为三）。续跑只复用已有标记，不按当前
+    # 请求/环境重新选择；完全无标记的历史 manifest 才走只读兼容。
+    marker: Optional[dict] = None
+    manifest_judges = requested_judges
+    if judge_selection is not None:
+        marker = normalize_judge_selection(judge_selection)
+        # 已有标记是唯一权威：忽略原始 judge_providers 覆盖值（防篡改/旧字段漂移）。
+        if marker["mode"] == "explicit":
+            requested_judges = list(marker["candidates"])
+        else:
+            requested_judges = None
+        manifest_judges = (
+            list(marker["candidates"]) if marker["mode"] == "explicit" else None
+        )
+    elif legacy_manifest:
+        # 保留历史文件原有表单字段字面值；不补标记，执行按默认候选。
+        previous = job.params or {}
+        raw_legacy = previous.get("judge_providers")
+        manifest_judges = list(raw_legacy) if isinstance(raw_legacy, (list, tuple)) else raw_legacy
+    else:
+        effective_mock = _effective_mock_for_new_task(use_mock_llm)
+        frozen_snapshot = _build_reverse_model_snapshot(
+            requested_judges, mock=effective_mock
+        )
+        marker = build_judge_selection_marker(
+            frozen_snapshot,
+            requested_judges=requested_judges,
+            mock=effective_mock,
+        )
     # 落盘参数快照（供进程重启后按原参数继续执行）；必须在入队之前完成，
     # 保证 POST 返回时 manifest 已存在。
     manifest_params = {
@@ -1019,7 +1141,7 @@ def launch_v4_pipeline(
         "publisher_path": _rel_path(job_dir, publisher_path),
         "subscriber_path": _rel_path(job_dir, subscriber_path),
         "trace_dir": _rel_path(job_dir, trace_dir),
-        "judge_providers": requested_judges,
+        "judge_providers": manifest_judges,
         "use_mock_llm": use_mock_llm,
         "controller_profile": controller_profile,
         "no_refine": no_refine,
@@ -1027,6 +1149,8 @@ def launch_v4_pipeline(
         "security_levels": list(security_levels or []),
         "attachment_files": attachments_snapshot,
     }
+    if marker is not None:
+        manifest_params[JUDGE_SELECTION_KEY] = marker
     # 旧客户端/旧 manifest 不写新增引用键，保持原记录形状。
     if normalized_ref_options is not None:
         manifest_params["reference_options"] = normalized_ref_options
@@ -1057,6 +1181,8 @@ def launch_v4_pipeline(
         reference_options=normalized_ref_options,
         attachment_snapshots=attachments_snapshot if normalized_ref_options is not None else None,
         main_snapshot=main_snapshot,
+        judge_selection=marker,
+        legacy_manifest=(legacy_manifest and marker is None),
     ))
 
 

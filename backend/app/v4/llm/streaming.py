@@ -51,11 +51,30 @@ class StreamAborted(StreamError):
         super().__init__(message, "STREAM_ABORTED")
 
 
+_RETURNED_MODEL_MAX_LENGTH = 256
+
+
 def _response_text(resp: Any) -> str:
     try:
         return resp.text or ""
     except Exception:  # noqa: BLE001 — body text is diagnostic only
         return ""
+
+
+def _declared_returned_model(value: Any) -> str | None:
+    """Validate provider-declared model metadata without synthesizing a value.
+
+    Accept only a non-empty string after trimming surrounding whitespace.
+    Case, aliases and inner characters are left untouched. Malformed or
+    overlong values are ignored as absent; the raw value is never logged or
+    included in an exception.
+    """
+    if not isinstance(value, str):
+        return None
+    model = value.strip()
+    if not model or len(model) > _RETURNED_MODEL_MAX_LENGTH:
+        return None
+    return model
 
 
 def _completion_from_json(
@@ -69,9 +88,11 @@ def _completion_from_json(
         reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
         finish_reason = choice.get("finish_reason") or ""
         usage = data.get("usage") or {}
+        declared_model = data.get("model")
     except (AttributeError, IndexError, KeyError, TypeError) as exc:
         raise StreamInterrupted(f"invalid response shape: {exc}", "BAD_OUTPUT") from exc
 
+    returned_model = _declared_returned_model(declared_model)
     record_token_usage(usage, provider=provider)
     return ChatResponse(
         content=content,
@@ -79,6 +100,8 @@ def _completion_from_json(
         finish_reason=finish_reason,
         reasoning_content=reasoning,
         streamed=streamed,
+        returned_model=returned_model,
+        returned_model_conflict=False,
     )
 
 
@@ -289,6 +312,8 @@ def _stream(
         reasoning_parts: list[str] = []
         usage: dict = {}
         finish_reason = ""
+        first_declared_model: str | None = None
+        returned_model_conflict = False
 
         for raw in resp.iter_lines():
             # Chunk boundary: a blocking next-chunk read cannot be interrupted
@@ -319,6 +344,16 @@ def _stream(
             if not isinstance(chunk, dict):
                 continue
 
+            # Provenance is success metadata from every parsed chunk, including
+            # the final usage-only chunk (which has no choices). Invalid values
+            # never erase an earlier valid declaration or interrupt the stream.
+            declared_model = _declared_returned_model(chunk.get("model"))
+            if declared_model is not None:
+                if first_declared_model is None:
+                    first_declared_model = declared_model
+                elif declared_model != first_declared_model:
+                    returned_model_conflict = True
+
             if chunk.get("usage"):
                 usage = chunk["usage"]
 
@@ -344,6 +379,10 @@ def _stream(
             finish_reason=finish_reason,
             reasoning_content="".join(reasoning_parts),
             streamed=True,
+            returned_model=(
+                None if returned_model_conflict else first_declared_model
+            ),
+            returned_model_conflict=returned_model_conflict,
         )
         raise_if_cancelled(cancel)
         return response

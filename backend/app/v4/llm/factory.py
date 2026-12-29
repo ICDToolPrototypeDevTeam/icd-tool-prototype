@@ -20,12 +20,27 @@ MAX_TOKEN_CAP = 16384
 DEFAULT_MODELS = dict(LEGACY_DEFAULT_MODELS)
 
 
-class ChatResponse(TypedDict):
+class _ChatResponseRequired(TypedDict):
     content: str
     usage: dict
     finish_reason: str
     reasoning_content: str
     streamed: bool
+
+
+class ChatResponse(_ChatResponseRequired, total=False):
+    """Five legacy fields stay required; provenance is additive both here and at runtime.
+
+    Successful provider transport responses include both optional fields:
+    ``returned_model`` is the unique non-empty model name declared by the
+    provider's top-level response/chunks (``None`` when absent, invalid,
+    ambiguous, or locally mocked), and ``returned_model_conflict`` is true
+    only when distinct valid declarations disagree. They are never populated
+    from the requested/configured model, binding, or usage-instance tag.
+    """
+
+    returned_model: str | None
+    returned_model_conflict: bool
 
 
 class LLMClient(Protocol):

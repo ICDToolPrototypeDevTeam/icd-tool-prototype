@@ -9,6 +9,7 @@ Public API:
 * :mod:`race_state`     pure single-case race state machine (stdlib only)
 * :mod:`quotas`         whole-group atomic quota accounting (stdlib only)
 * :mod:`scheduler`      worker pool, FIFO admission, timers, cancellation, ledger wiring
+* :mod:`shared_scheduler` opt-in process-shared pool: task quota groups + per-ledger scopes (stdlib only)
 * :mod:`ledger`         thread-safe call ledger with atomic JSON persistence
 
 Nothing in this package imports FastAPI, Pydantic, openpyxl, provider SDKs,
@@ -46,6 +47,12 @@ from app.v4.orchestration.ledger import (
 from app.v4.orchestration.quotas import QuotaManager
 from app.v4.orchestration.race_state import RaceState
 from app.v4.orchestration.scheduler import JudgeScheduler
+from app.v4.orchestration.shared_scheduler import (
+    JudgeTaskGroup,
+    JudgeTaskScope,
+    ProcessJudgeScheduler,
+    get_process_judge_scheduler,
+)
 
 __all__ = [
     "CallCancelled",
@@ -62,9 +69,12 @@ __all__ = [
     "InvokeFn",
     "JudgeLedger",
     "JudgeScheduler",
+    "JudgeTaskGroup",
+    "JudgeTaskScope",
     "LedgerError",
     "LedgerSchemaError",
     "MAX_TARGET_SUCCESSES",
+    "ProcessJudgeScheduler",
     "QuotaManager",
     "RacePolicy",
     "RaceRequest",
@@ -72,6 +82,7 @@ __all__ = [
     "UnknownCallError",
     "UnsupportedSchemaVersion",
     "cancel_requested",
+    "get_process_judge_scheduler",
     "load_ledger",
     "race_revision",
     "raise_if_cancelled",

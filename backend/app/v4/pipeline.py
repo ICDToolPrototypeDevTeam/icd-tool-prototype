@@ -10,11 +10,17 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import hashlib
 import json
+import os
+import re
 import sys
 import textwrap
+import threading
 import time
+import types
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -25,7 +31,7 @@ from app.v4.comparison.multi_judge import (
 )
 from app.v4.comparison.report_generator import generate_consensus_reverse_report
 from app.v4.comparison.re_review import re_review_judgments
-from app.v4.comparison.review_agent import review_judgments, _build_summary
+from app.v4.comparison.review_agent import merge_authoritative_consensus, review_judgments, _build_summary
 from app.v4.config import JUDGE_PROVIDERS
 from app.v4.concurrency import DynamicConcurrency, run_parallel_ordered
 from app.v4.degradation import DegradationConfig, DegradationContext
@@ -46,6 +52,7 @@ from app.v4.reporting.analysis_report_builder import (
     build_analysis_report_data,
 )
 from app.job_manager import Job, JobStatus, raise_if_cancelled, report_progress
+from app.runtime_context import current_model_snapshot
 from app.v4.matching.glossary_index import (
     attach_glossary_hits,
     build_glossary_index,
@@ -57,7 +64,7 @@ from app.v4.matching.reverse_case_builder import build_reverse_cases
 from app.v4.matching.reverse_matcher import match_reverse
 from app.v4.matching.signal_profiler import build_profiles, build_blocks, ICDBlock
 from app.v4.matching.entry_filter import should_keep
-from app.v4.llm_cache import ReuseTracker, open_llm_cache
+from app.v4.llm_cache import LLMCache, ReuseTracker, open_llm_cache
 from app.v4.models import (
     ConsensusOutput,
     EoICDOutput,
@@ -126,6 +133,298 @@ def _write_text_atomic(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)  # POSIX/Windows 均为原子替换
+
+
+# Filesystem durability is fatal to a task/output directory, not just one
+# process-local stage instance.  W4a raises StageDurabilityError for W2
+# begin/commit OSError; W4b records that fact in the owned task directory so
+# an API retry, a restarted process or a direct pipeline invocation cannot
+# silently reuse the same directory as if it were clean.  The marker holds
+# only safe identifiers/remediation, never an exception message, binding or
+# secret.  Writing the marker is best-effort; the original fatal error is
+# always re-raised even if the filesystem cannot record it.
+TASK_DIRECTORY_DURABILITY_FAILURE_FILENAME = "task_directory_durability_failed.json"
+_TASK_DIRECTORY_DURABILITY_NAMESPACE = "f3-04.task-directory-durability-failure.v1"
+
+
+def _durability_failure_marker_path(output_dir: Path | str) -> Path:
+    return Path(output_dir) / TASK_DIRECTORY_DURABILITY_FAILURE_FILENAME
+
+
+def _raise_if_task_directory_durability_failed(output_dir: Path | str) -> None:
+    """Fail closed on a directory previously poisoned by StageDurabilityError."""
+    from app.v4.orchestration.step4 import StageDurabilityError
+
+    marker = _durability_failure_marker_path(output_dir)
+    try:
+        raw = marker.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise StageDurabilityError(
+            "durability_marker_read", error_type=type(exc).__name__
+        ) from None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    error = StageDurabilityError(
+        data.get("operation") if isinstance(data.get("operation"), str) else "directory_previously_failed",
+        case_id=data.get("case_id") if isinstance(data.get("case_id"), str) else None,
+        attempt_id=data.get("attempt_id") if isinstance(data.get("attempt_id"), str) else None,
+        error_type=data.get("error_type") if isinstance(data.get("error_type"), str) else "OSError",
+    )
+    error.from_persisted_task_failure = True
+    raise error
+
+
+def _record_task_directory_durability_failure(output_dir: Path | str, exc: BaseException) -> None:
+    """Persist safe failure evidence after StageDurabilityError; never mask it."""
+    from app.v4.orchestration.step4 import StageDurabilityError
+
+    marker = _durability_failure_marker_path(output_dir)
+    tmp = None
+    try:
+        if marker.exists():
+            return
+        payload = {
+            "schema_version": 1,
+            "namespace": _TASK_DIRECTORY_DURABILITY_NAMESPACE,
+            "failed": True,
+            "operation": getattr(exc, "operation", "artifact_write"),
+            "error_type": getattr(exc, "error_type", "OSError"),
+            "case_id": getattr(exc, "case_id", None),
+            "attempt_id": getattr(exc, "attempt_id", None),
+            "remediation": getattr(exc, "remediation", StageDurabilityError.REMEDIATION),
+            "recorded_at_unix": time.time(),
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        tmp = marker.with_name(marker.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        with open(tmp, "x", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, marker)
+    except Exception as marker_exc:  # noqa: BLE001 - diagnostic persistence must not mask the fatal error
+        print(
+            f"[durability] could not record task-directory failure marker ({type(marker_exc).__name__}); "
+            "original failure is preserved; use a fresh task/output directory or manual remediation",
+            file=sys.stderr,
+        )
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+# ============================================================================
+# F3-04: 裁判选择冻结标记（任务清单 params.judge_selection / CLI 输出目录文件）
+# ============================================================================
+# 新任务启动时只解析一次模型选择并冻结 TaskModelSnapshot；这里持久化的是
+# 「选择了哪些已启用的裁判实例 + 冻结快照修订号 + 是否 mock」，不含凭证、
+# endpoint 或任何 ClientBinding 内容。续跑/重放必须按该标记严格重建同一快照，
+# 不允许回落到环境默认值或改用其它模型。
+
+JUDGE_SELECTION_KEY = "judge_selection"
+JUDGE_SELECTION_FILENAME = "judge_selection.json"
+JUDGE_SELECTION_SCHEMA_VERSION = 1
+JUDGE_SELECTION_MODES = ("default", "explicit")
+_JUDGE_SELECTION_FIELDS = frozenset({
+    "schema_version", "mode", "candidates", "snapshot_revision", "mock",
+})
+_JUDGE_SELECTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_JUDGE_SELECTION_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_JUDGE_SELECTION_MAX_CANDIDATES = 64
+
+
+class JudgeSelectionError(ValueError):
+    """冻结的裁判选择标记缺失字段、类型错误、版本不支持或候选不合法。"""
+
+
+class JudgeSelectionUnrecoverable(RuntimeError):
+    """标记存在且格式合法，但本机现状无法重建出完全相同的冻结快照。"""
+
+
+def normalize_judge_selection(raw: object) -> dict:
+    """严格校验版本化的裁判选择标记，返回一份全新的纯 dict/list 副本。"""
+    if not isinstance(raw, Mapping):
+        raise JudgeSelectionError("judge_selection 标记必须是 JSON 对象")
+    keys = set(raw.keys())
+    if keys != _JUDGE_SELECTION_FIELDS:
+        missing = sorted(_JUDGE_SELECTION_FIELDS - keys)
+        extra = sorted(str(k) for k in (keys - _JUDGE_SELECTION_FIELDS))
+        parts = []
+        if missing:
+            parts.append("缺少字段: " + ", ".join(missing))
+        if extra:
+            parts.append("未知字段: " + ", ".join(extra[:8]))
+        raise JudgeSelectionError("judge_selection 标记字段不合法（" + "；".join(parts) + "）")
+    version = raw.get("schema_version")
+    if isinstance(version, bool) or not isinstance(version, int) or version != JUDGE_SELECTION_SCHEMA_VERSION:
+        raise JudgeSelectionError(
+            f"不支持的 judge_selection.schema_version（仅支持 {JUDGE_SELECTION_SCHEMA_VERSION}）"
+        )
+    mode = raw.get("mode")
+    if not isinstance(mode, str) or mode not in JUDGE_SELECTION_MODES:
+        raise JudgeSelectionError("judge_selection.mode 只能是 default 或 explicit")
+    candidates = raw.get("candidates")
+    if not isinstance(candidates, (list, tuple)):
+        raise JudgeSelectionError("judge_selection.candidates 必须是模型实例 id 列表")
+    if not candidates or len(candidates) > _JUDGE_SELECTION_MAX_CANDIDATES:
+        raise JudgeSelectionError("judge_selection.candidates 必须是非空且数量有界的列表")
+    clean: list[str] = []
+    for index, item in enumerate(candidates):
+        if not isinstance(item, str) or not item.strip() or not _JUDGE_SELECTION_ID_RE.match(item):
+            raise JudgeSelectionError(
+                f"judge_selection.candidates[{index}] 不是合法的模型实例 id"
+            )
+        if item in clean:
+            raise JudgeSelectionError("judge_selection.candidates 不允许重复实例")
+        clean.append(item)
+    revision = raw.get("snapshot_revision")
+    if not isinstance(revision, str) or not _JUDGE_SELECTION_REVISION_RE.match(revision):
+        raise JudgeSelectionError(
+            "judge_selection.snapshot_revision 必须是 sha256:<64位十六进制> 形式的快照修订号"
+        )
+    mock_flag = raw.get("mock")
+    if not isinstance(mock_flag, bool):
+        raise JudgeSelectionError("judge_selection.mock 必须是布尔值")
+    return {
+        "schema_version": JUDGE_SELECTION_SCHEMA_VERSION,
+        "mode": mode,
+        "candidates": clean,
+        "snapshot_revision": revision,
+        "mock": mock_flag,
+    }
+
+
+def build_judge_selection_marker(
+    snapshot,
+    *,
+    requested_judges: list[str] | tuple[str, ...] | None = None,
+    mock: bool = False,
+) -> dict:
+    """从冻结快照生成标记。
+
+    - 请求为空/未给（None 或空列表）→ ``mode="default"``：冻结启动时默认解析出的
+      全部候选（不是运行时再取默认集）。
+    - 显式给出实例 id → ``mode="explicit"``：按请求顺序冻结（去重后不得重排），
+      单个裁判永远保持 1 个候选，不扩成默认全员。
+    """
+    if snapshot is None:
+        raise JudgeSelectionError("生成 judge_selection 标记需要冻结的 TaskModelSnapshot")
+    if isinstance(requested_judges, str):
+        raise JudgeSelectionError("requested_judges 必须是实例 id 列表，不能是字符串")
+    requested: list[str] = []
+    for item in (requested_judges or []):
+        if not isinstance(item, str):
+            raise JudgeSelectionError("requested_judges 只能包含字符串实例 id")
+        if item not in requested:
+            requested.append(item)
+    candidates = list(getattr(snapshot, "judge_candidates", None) or ())
+    mode = "explicit" if requested else "default"
+    if mode == "explicit" and requested != candidates:
+        raise JudgeSelectionError(
+            "冻结快照的裁判候选与实际请求的选择不一致，拒绝生成可能错误的标记"
+        )
+    marker = {
+        "schema_version": JUDGE_SELECTION_SCHEMA_VERSION,
+        "mode": mode,
+        "candidates": candidates,
+        "snapshot_revision": getattr(snapshot, "revision", None),
+        "mock": bool(mock),
+    }
+    return normalize_judge_selection(marker)
+
+
+def rebuild_snapshot_from_judge_selection(
+    marker: Mapping,
+    *,
+    registry,
+    runtime_settings=None,
+    mock: bool,
+    degradation_config=None,
+):
+    """按已落盘标记严格重建冻结快照；任何偏差显式失败，不回落、不换模型。
+
+    判定口径：快照修订号覆盖实际启用的适配器/模型/思考配置、角色链与竞速策略
+    （以及候选集合及其顺序）。同一实例内轮换凭证/私有 endpoint 重绑定不改变
+    对外模型身份，重建后使用当前绑定里的新凭证，这是唯一允许的差异。
+    """
+    frozen = normalize_judge_selection(marker)
+    frozen_mock = frozen["mock"]
+    if bool(mock) != frozen_mock:
+        raise JudgeSelectionUnrecoverable(
+            "模型冻结快照无法重建：任务创建时冻结 mock="
+            f"{str(frozen_mock).lower()}，当前执行环境解析为 mock={str(bool(mock)).lower()}。"
+            "修复建议：恢复任务创建时的 --use-mock-llm / USE_MOCK_LLM 设置后重试续跑，"
+            "或新建任务；不会改用其他模型、环境默认值或静默降级。"
+        )
+    from app.model_registry import InvalidModelConfig, InvalidModelSelection
+    from app.model_snapshot import build_run_snapshot
+
+    try:
+        snapshot = build_run_snapshot(
+            registry,
+            requested_judges=list(frozen["candidates"]),
+            runtime_settings=runtime_settings,
+            mock=frozen_mock,
+            degradation_config=degradation_config,
+        )
+    except (InvalidModelConfig, InvalidModelSelection) as exc:
+        raise JudgeSelectionUnrecoverable(
+            "模型冻结快照无法重建：任务冻结的模型实例/角色配置在当前注册表或运行时设置中不可用"
+            f"（{type(exc).__name__}: {exc}）。"
+            "修复建议：恢复任务创建时冻结的模型实例（保持启用并配置；同一实例允许轮换凭证），"
+            "以及当时冻结的注册表/运行时设置后重试续跑，或新建任务；"
+            "不会改用其他模型、环境默认值或静默降级。"
+        ) from exc
+    if tuple(snapshot.judge_candidates) != tuple(frozen["candidates"]):
+        raise JudgeSelectionUnrecoverable(
+            "模型冻结快照无法重建：重建得到的裁判候选集合或顺序与任务冻结的 "
+            f"{frozen['candidates']} 不一致。修复建议：恢复原注册表/运行时设置后重试续跑，"
+            "或新建任务；不会改用其他模型、环境默认值或静默降级。"
+        )
+    if snapshot.revision != frozen["snapshot_revision"]:
+        raise JudgeSelectionUnrecoverable(
+            "模型冻结快照无法重建：任务创建时冻结的配置（"
+            f"{frozen['snapshot_revision'][:23]}…）与本机注册表/运行时设置当前重建结果"
+            f"（{snapshot.revision[:23]}…）不一致。"
+            "修复建议：恢复任务创建时的模型/适配器、思考配置、角色链与竞速策略设置"
+            "（同一实例仅允许轮换凭证或重绑定私有 endpoint）后重试续跑，或新建任务；"
+            "不会改用其他模型、环境默认值或静默降级。"
+        )
+    return snapshot
+
+
+def read_judge_selection_file(path: Path) -> dict | None:
+    """读取 CLI 输出目录中的冻结标记；不存在返回 None，损坏则显式报错。"""
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise JudgeSelectionError(
+            f"无法读取冻结的裁判选择文件 {path.name}（{type(exc).__name__}）；"
+            "请恢复该文件或换用新的输出目录，不会回落到默认模型。"
+        ) from exc
+    return normalize_judge_selection(raw)
+
+
+def write_judge_selection_file(path: Path, marker: Mapping) -> dict:
+    """把校验后的标记原子写入输出目录。"""
+    frozen = normalize_judge_selection(marker)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_text_atomic(
+        path,
+        json.dumps(frozen, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
+    return frozen
 
 
 _JSON_CHUNK_ROWS = 2000  # 每块约 1.4MB，12 万条 → 62 块
@@ -1054,6 +1353,526 @@ def _extract_frozen_providers(multi_out: MultiJudgeOutput, all_providers: list[s
     return [p for p in all_providers if p in successful_providers]
 
 
+# F3-04 snapshot 路径的角色审计与隔离缓存
+# ---------------------------------------------------------------
+# 新路径的裁判决定/采用缓存由 W4a 直接通过 W2 store 落盘；下游三个实际角色共用
+# 一份独立的角色结果缓存（新 v2 namespace 由 W3 负责），绝不复用 legacy
+# llm_cache.jsonl（那份旧缓存会在 COMPLETED 清理）。任务级角色审计只投影各阶段
+# 已脱敏、已持久化的事件与真实成功实例，不是 JudgeLedger，也不写任何绑定/凭证。
+ROLE_RUNTIME_CACHE_FILENAME = "role_runtime_cache.jsonl"
+ROLE_USAGE_AUDIT_FILENAME = "role_usage_audit.json"
+ROLE_USAGE_AUDIT_NAMESPACE = "f3-04.task-role-usage.v1"
+ROLE_USAGE_AUDIT_SCHEMA_VERSION = 1
+
+
+def _ordered_unique_strings(values: object) -> list[str]:
+    result: list[str] = []
+    if not isinstance(values, (list, tuple)):
+        return result
+    for value in values:
+        if isinstance(value, str) and value and value not in result:
+            result.append(value)
+    return result
+
+
+def _build_role_usage_audit(
+    *,
+    snapshot,
+    multi_out: MultiJudgeOutput,
+    consensus_out: ConsensusOutput,
+    analysis_report_data=None,
+) -> dict:
+    """Build the additive, JSON-safe task role audit from persisted role outputs.
+
+    Actual instance ids are counted only for real successful outputs: restored
+    decisions carry canonical attributions with ``model_source`` ``returned`` or
+    ``unknown``; synthetic mock, failed attempts, K=0 conservative results and
+    terminal fallbacks are never listed as actual. Event streams are copied as
+    produced by the role stages (already redacted) and keep failed diagnostics.
+    """
+    multi_meta = multi_out.metadata if isinstance(multi_out.metadata, Mapping) else {}
+    judge_events = copy.deepcopy(multi_meta.get("judge_usage") or [])
+    judge_actual: list[str] = []
+    raw_cases = multi_meta.get("cases")
+    if isinstance(raw_cases, list):
+        for case_meta in raw_cases:
+            if not isinstance(case_meta, Mapping):
+                continue
+            attributions = case_meta.get("attributions")
+            if not isinstance(attributions, Mapping):
+                continue
+            for instance_id in _ordered_unique_strings(case_meta.get("adopted_order")):
+                attr = attributions.get(instance_id)
+                if not isinstance(attr, Mapping):
+                    continue
+                if attr.get("model_source") in ("returned", "unknown"):
+                    if instance_id not in judge_actual:
+                        judge_actual.append(instance_id)
+
+    rr_meta = multi_meta.get("re_review")
+    rr_audit = copy.deepcopy(rr_meta) if isinstance(rr_meta, Mapping) else {}
+    rr_actual = _ordered_unique_strings(rr_audit.get("actual_rereviewers"))
+    rr_events = copy.deepcopy(rr_audit.get("role_usage") or [])
+
+    reviewer_meta = consensus_out.metadata if isinstance(consensus_out.metadata, Mapping) else {}
+    reviewer_actual = _ordered_unique_strings(consensus_out.actual_reviewers)
+    reviewer_events = copy.deepcopy(consensus_out.role_usage or [])
+
+    narrator_available = analysis_report_data is not None
+    narrator_events: list[dict] = []
+    narrator_actual: list[str] = []
+    narrator_models: list[str] = []
+    narrator_entries: list[dict] = []
+    narrator_uniform = False
+    narrator_model_source = None
+    if narrator_available:
+        narrator_events = copy.deepcopy(getattr(analysis_report_data, "role_usage", None) or [])
+        narrator_actual = _ordered_unique_strings(
+            getattr(analysis_report_data, "narrator_actual_instances", None)
+        )
+        narrator_models = _ordered_unique_strings(
+            getattr(analysis_report_data, "narrator_actual_models", None)
+        )
+        narrator_uniform = bool(
+            getattr(analysis_report_data, "narrator_attribution_uniform", False)
+        )
+        narrator_model_source = getattr(analysis_report_data, "narrator_model_source", None)
+        for entry in getattr(analysis_report_data, "entries", None) or []:
+            narrator_entries.append({
+                "case_id": getattr(entry, "case_id", None),
+                "hlr_id": getattr(entry, "hlr_id", None),
+                "narrative_source": getattr(entry, "narrative_source", None),
+                "narrator_instance_id": getattr(entry, "narrator_instance_id", None),
+                "narrator_configured_model": getattr(entry, "narrator_configured_model", None),
+                "narrator_returned_model": getattr(entry, "narrator_returned_model", None),
+                "narrator_model": getattr(entry, "narrator_model", None),
+                "narrator_model_source": getattr(entry, "narrator_model_source", None),
+                "narrator_mock": bool(getattr(entry, "narrator_mock", False)),
+            })
+
+    audit = {
+        "schema_version": ROLE_USAGE_AUDIT_SCHEMA_VERSION,
+        "namespace": ROLE_USAGE_AUDIT_NAMESPACE,
+        "snapshot_revision": getattr(snapshot, "revision", None),
+        "candidates": list(getattr(snapshot, "judge_candidates", ()) or ()),
+        "task_run_id": multi_meta.get("task_run_id"),
+        "roles": {
+            "judge": {
+                "role": "judge",
+                "stage": "fast_judge",
+                "actual_instances": judge_actual,
+                "role_usage": judge_events,
+            },
+            "re_review": {
+                "role": "re_review",
+                "stage": "re_review",
+                "executed": bool(rr_audit),
+                "actual_instances": rr_actual,
+                "role_usage": rr_events,
+                "audit": rr_audit,
+            },
+            "reviewer": {
+                "role": "reviewer",
+                "stage": "review",
+                "actual_instances": reviewer_actual,
+                "role_usage": reviewer_events,
+                "metadata": copy.deepcopy(dict(reviewer_meta)),
+            },
+            "narrator": {
+                "role": "narrator",
+                "stage": "narrate",
+                "available": narrator_available,
+                "actual_instances": narrator_actual,
+                "actual_models": narrator_models,
+                "attribution_uniform": narrator_uniform,
+                "model_source": narrator_model_source,
+                "role_usage": narrator_events,
+                "entries": narrator_entries,
+            },
+        },
+    }
+    # Fail before writing anything if an upstream audit accidentally carried a
+    # non-JSON / non-finite value; never sanitise by dropping provenance here.
+    json.dumps(audit, ensure_ascii=False, allow_nan=False)
+    return audit
+
+
+def _run_frozen_reverse_tail(
+    *,
+    job: Job,
+    hlr: Path,
+    publisher: Path | None,
+    subscriber: Path | None,
+    output_dir: Path,
+    resolved_profile: ControllerProfile,
+    eoicd_out: EoICDOutput,
+    hlr_out: HLROutput,
+    match_result: ReverseMatchOutput,
+    cases: list,
+    analysis_units,
+    reference_units,
+    reference_stage,
+    reference_effect: bool,
+    reference_enabled: bool,
+    attachment_snapshots: list[dict] | None,
+    main_snapshot: dict | None,
+    dynamic: DynamicConcurrency | None,
+    tracker: ReuseTracker | None,
+    clock: _StepClock,
+    review_contexts_by_case: dict[str, dict] | None,
+    snapshot,
+) -> PipelineResult:
+    """Frozen-snapshot reverse tail (Steps 4–6) for F3-04.
+
+    Only this branch uses the fastest-three stage and the actual-adopter
+    downstream roles.  The legacy tail below stays byte-for-byte dormant for
+    snapshot-bearing runs: no old drain, degradation override, placeholder
+    backfill or legacy role cache is entered here.  Exceptions from a stage
+    (including StageDurabilityError and JobCancelled) propagate unchanged to
+    the runner/CLI; a partial decision is never promoted to task success.
+    """
+    from app.v4.orchestration.step4 import StageDurabilityError, run_fast_judge_stage
+
+    # A prior durability failure poisons this task directory across processes:
+    # fail before any new model work, cache operation or artifact overwrite.
+    _raise_if_task_directory_durability_failed(output_dir)
+    cfg = DegradationConfig.from_env()
+    role_cache = LLMCache(output_dir / ROLE_RUNTIME_CACHE_FILENAME)
+    frozen_providers = list(snapshot.judge_candidates)
+
+    # Step 4: shared fastest-three stage.  W4a owns the process singleton,
+    # task group, per-case recovery/commit and the frozen race policy.
+    print()
+    print("=" * 50)
+    print(f"Step 4/6: Multi-agent judging ({len(cases)} cases, candidates={frozen_providers})")
+    print("=" * 50)
+    report_progress(
+        message="Step 4/6: Fastest-three judging",
+        stage="multi_judge",
+        stage_index=4,
+        stage_total=6,
+        force_flush=True,
+    )
+    job.update(JobStatus.RUNNING, "Step 4/6: Multi-agent judging")
+    try:
+        multi_out = run_fast_judge_stage(
+            cases,
+            snapshot=snapshot,
+            output_dir=output_dir,
+            profile=resolved_profile,
+            use_mock=None,
+            cancel_event=job.cancel_event,
+            config=cfg,
+            dynamic=dynamic,
+            tracker=tracker,
+        )
+    except StageDurabilityError as exc:
+        # W2 begin/commit durability failure is fatal to this task directory,
+        # including future explicit/API attempts.  Never rollback committed
+        # decisions or delete the scene; mark only, then surface unchanged.
+        _record_task_directory_durability_failure(output_dir, exc)
+        raise
+    raise_if_cancelled()
+    multi_path = output_dir / "multi_judge_results.json"
+    _write_text_atomic(
+        multi_path,
+        multi_out.model_dump_json(indent=2, ensure_ascii=False),
+    )
+    print(f"  Output: {multi_path}")
+
+    # Step 5: first-pass consensus through the frozen reviewer role chain.
+    print()
+    print("=" * 50)
+    print(f"Step 5/6: Review agent consensus ({len(multi_out.results)} cases)")
+    print("=" * 50)
+    clock.mark("Step 4/6: Multi-agent judging + drain")
+    raise_if_cancelled()
+    job.update(JobStatus.RUNNING, "Step 5/6: Review agent consensus")
+    consensus_out = review_judgments(
+        multi_out.results,
+        cache=role_cache,
+        tracker=tracker,
+        dynamic=dynamic,
+        reference_context_by_case_id=review_contexts_by_case,
+        snapshot=snapshot,
+        degradation_config=cfg,
+    )
+    raise_if_cancelled()
+    consensus_path = output_dir / "consensus_results.json"
+    _write_text_atomic(
+        consensus_path,
+        consensus_out.model_dump_json(indent=2, ensure_ascii=False),
+    )
+    print(f"  Output: {consensus_path}")
+    print(f"  Summary: {consensus_out.summary}")
+
+    # Step 5.5: re-review only actual adopted judges of low-confidence cases.
+    print()
+    print("=" * 50)
+    print("Step 5.5/6: Re-review low-confidence cases (1★/2★)")
+    print("=" * 50)
+    clock.mark("Step 5/6: Review agent consensus")
+    raise_if_cancelled()
+    job.update(JobStatus.RUNNING, "Step 5.5/6: Re-review low-confidence cases")
+    multi_out, re_reviewed_ids = re_review_judgments(
+        multi_out=multi_out,
+        consensus_out=consensus_out,
+        cases=cases,
+        output_dir=output_dir,
+        providers=frozen_providers,
+        cache=role_cache,
+        tracker=tracker,
+        dynamic=dynamic,
+        snapshot=snapshot,
+    )
+    raise_if_cancelled()
+
+    # Step 5.6: re-consensus only for cases with at least one applied update.
+    print()
+    print("=" * 50)
+    print("Step 5.6/6: Re-run consensus after re-review")
+    print("=" * 50)
+    clock.mark("Step 5.5/6: Re-review")
+    raise_if_cancelled()
+    job.update(JobStatus.RUNNING, "Step 5.6/6: Re-run consensus after re-review")
+    if re_reviewed_ids:
+        mr_map = {item.case_id: item for item in multi_out.results}
+        target_ids = [cid for cid in sorted(re_reviewed_ids) if cid in mr_map]
+        if len(target_ids) != len(re_reviewed_ids):
+            raise RuntimeError("re-review returned an unknown case id")
+        if target_ids:
+            refreshed = review_judgments(
+                [mr_map[cid] for cid in target_ids],
+                cache=role_cache,
+                tag="consensus(5.6)",
+                tracker=tracker,
+                dynamic=dynamic,
+                reference_context_by_case_id=review_contexts_by_case,
+                snapshot=snapshot,
+                degradation_config=cfg,
+            )
+            raise_if_cancelled()
+            refreshed_ids = [item.case_id for item in refreshed.results]
+            if len(refreshed_ids) != len(target_ids) or set(refreshed_ids) != set(target_ids):
+                raise RuntimeError("re-consensus result ids do not match targeted re-review cases")
+            # W3a public pure helper: preserve first-pass order, replace only
+            # the freshly reviewed targets, and rebuild the aggregate authority
+            # (summary, actual_reviewers, flattened role usage, metadata).
+            consensus_out = merge_authoritative_consensus(consensus_out, refreshed)
+            _write_text_atomic(
+                consensus_path,
+                consensus_out.model_dump_json(indent=2, ensure_ascii=False),
+            )
+            print(f"  Updated {len(target_ids)} case(s): {target_ids}")
+            print(f"  Summary: {consensus_out.summary}")
+    else:
+        print("  No cases re-reviewed, skipping consensus update")
+        print(f"  Summary: {consensus_out.summary}")
+
+    # Reference aggregation (ADR-014/015): new authoritative mode preserves
+    # actual adopted judges, attribution, events, caps and the evidence gate.
+    reference_notes = None
+    if reference_effect:
+        merged_stage = aggregate_reference_stage(
+            units=analysis_units,
+            match_result=match_result,
+            cases=cases,
+            multi_out=multi_out,
+            consensus_out=consensus_out,
+            resolution=getattr(reference_stage, "resolution", None),
+            attachments=attachment_snapshots or [],
+            coverage=None,
+            degradation_ctx=types.SimpleNamespace(config=cfg),
+        )
+        match_result = merged_stage.match_output
+        cases = merged_stage.cases
+        multi_out = merged_stage.multi_out
+        consensus_out = merged_stage.consensus_out
+        reference_notes = build_reference_notes(
+            units=reference_units,
+            resolution=getattr(reference_stage, "resolution", None),
+            attachments=attachment_snapshots or [],
+            coverage=merged_stage.coverage,
+            merged_notes=merged_stage.reference_notes_by_req,
+            main_snapshot=main_snapshot,
+            bundle=getattr(reference_stage, "bundle", None),
+        ) or None
+        _write_text_atomic(
+            output_dir / "reverse_matches.json",
+            match_result.model_dump_json(indent=2, ensure_ascii=False),
+        )
+        _write_text_atomic(
+            multi_path,
+            multi_out.model_dump_json(indent=2, ensure_ascii=False),
+        )
+        _write_text_atomic(
+            consensus_path,
+            consensus_out.model_dump_json(indent=2, ensure_ascii=False),
+        )
+        safe_stats = merged_stage.statistics or {}
+        print(
+            "  [reference] merged: "
+            f"requirements={safe_stats.get('total_requirements', 0)} "
+            f"cases={safe_stats.get('merged_cases', 0)} "
+            f"status_counts={safe_stats.get('final_status_counts', {})}"
+        )
+    else:
+        reference_notes = None
+
+    # Step 6: deliverables.  The narrator runs in this same pipeline thread,
+    # which the runner bound to the real Job; concurrent entries inherit it,
+    # so the narrator's cooperative cancel token reflects job.cancel_event.
+    print()
+    print("=" * 50)
+    print("Step 6/6: Generating report")
+    print("=" * 50)
+    clock.mark("Step 5.6/6: Re-run consensus")
+    raise_if_cancelled()
+    job.update(JobStatus.RUNNING, "Step 6/6: Generating report")
+    report_progress(case_index=0, case_total=0, message="Step 6/6: Generating report")
+    report = generate_consensus_reverse_report(
+        consensus_out,
+        match_output=match_result,
+        reference_notes=reference_notes,
+    )
+    report_path = output_dir / "reverse_report.json"
+    _write_text_atomic(
+        report_path,
+        report.model_dump_json(indent=2, ensure_ascii=False),
+    )
+    print(f"  Report: {report_path}")
+    print(f"  Total: {report.total_cases}")
+    print(f"  Summary: {report.summary}")
+
+    # Actual-panel narration.  Unexpected contract/storage errors are fatal in
+    # the new path (ordinary model failures already become truthful factual
+    # fallback entries inside the builder); never swallow them as old path did.
+    if hlr.suffix.lower() == ".json":
+        system_name = resolved_profile.display_name
+        hlr_file_name = ""
+    else:
+        system_name = hlr.stem
+        hlr_file_name = hlr.name
+    consensus_data = json.loads(
+        consensus_out.model_dump_json(indent=2, ensure_ascii=False)
+    )
+    analysis_report_data = build_analysis_report_data(
+        cases=cases,
+        consensus_data=consensus_data,
+        match_output=match_result,
+        hlr_file=hlr_file_name,
+        publisher_file=publisher.name if publisher is not None else "",
+        subscriber_file=subscriber.name if subscriber is not None else "",
+        system_name=system_name,
+        cache=role_cache,
+        reference_notes=reference_notes,
+        snapshot=snapshot,
+    )
+    raise_if_cancelled()
+    analysis_data_path = output_dir / ANALYSIS_REPORT_DATA_FILENAME
+    # Dump the returned subclass itself so narrator additive fields survive.
+    _write_text_atomic(
+        analysis_data_path,
+        analysis_report_data.model_dump_json(indent=2, ensure_ascii=False),
+    )
+    print(f"  Analysis report data: {analysis_data_path}")
+
+    # Redacted task-level role projection.  This is additive task metadata,
+    # not the W1 JudgeLedger (which has no public role-event writer).
+    role_usage_audit = _build_role_usage_audit(
+        snapshot=snapshot,
+        multi_out=multi_out,
+        consensus_out=consensus_out,
+        analysis_report_data=analysis_report_data,
+    )
+    audit_path = output_dir / ROLE_USAGE_AUDIT_FILENAME
+    _write_text_atomic(
+        audit_path,
+        json.dumps(role_usage_audit, indent=2, ensure_ascii=False, allow_nan=False),
+    )
+    print(f"  Role usage audit: {audit_path}")
+
+    if getattr(job, "token_usage_tracked", False):
+        token_snapshot, tokens_by_model = job.token_usage_snapshot()
+    else:
+        token_snapshot, tokens_by_model = None, {}
+
+    # Keep the existing deliverable generators and their best-effort Excel
+    # behavior.  Dynamic/arbitrary-roster Excel presentation belongs to F3-05.
+    try:
+        print("  → 不一致性分析报告")
+        generate_analysis_report(
+            analysis_report_data,
+            output_dir / "EoICD与SWHLR不一致问题清单.xlsx",
+            total_tokens=token_snapshot,
+            reference_notes=reference_notes,
+        )
+    except Exception as exc:  # noqa: BLE001 — xlsx failure does not invalidate truth artifacts
+        print(
+            "  [report] analysis xlsx generation failed: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+
+    model_display = {"deepseek": "DeepSeek", "minimax": "MiniMax", "qwen": "Qwen"}
+    for model in ("deepseek", "minimax", "qwen"):
+        display = model_display[model]
+        print(f"  → {display} 单模型报告")
+        generate_consistency_report(
+            report_path,
+            output_dir / f"EoICD与SWHLR单模型差异分析报告_{display}.xlsx",
+            model=model,
+            total_tokens=(
+                tokens_by_model.get(model, 0) if token_snapshot is not None else None
+            ),
+            cases=cases,
+            consensus_path=consensus_path,
+            system_name=system_name,
+            hlr_file=hlr_file_name,
+            publisher_file=publisher.name if publisher is not None else "",
+            subscriber_file=subscriber.name if subscriber is not None else "",
+            reference_notes=reference_notes,
+        )
+
+    print("  → 多模型报告")
+    gen_consensus_report(
+        consensus_path,
+        output_dir / "reverse_matches.json",
+        output_dir / "EoICD与SWHLR多模型差异分析报告.xlsx",
+        total_tokens=token_snapshot,
+        cases=cases,
+        system_name=system_name,
+        hlr_file=hlr_file_name,
+        publisher_file=publisher.name if publisher is not None else "",
+        subscriber_file=subscriber.name if subscriber is not None else "",
+        reference_notes=reference_notes,
+    )
+
+    # A cancel observed while reports were being rendered must not be turned
+    # into COMPLETED by this tail or by the runner's post-return bookkeeping.
+    raise_if_cancelled()
+    print()
+    print("Reverse pipeline complete.")
+
+    clock.mark("Step 6/6: Generating report")
+    report_progress(force_flush=True)
+    job.update(JobStatus.COMPLETED, "Reverse pipeline complete")
+    reference_summary = None
+    if reference_enabled:
+        reference_summary = build_safe_reference_summary(
+            {"enabled": True}, reference_notes
+        )
+    return PipelineResult(
+        parsed_count=len(hlr_out.requirements),
+        match_count=len(match_result.results),
+        judged_count=len(consensus_out.results),
+        report_path=str(report_path),
+        eoicd_count=eoicd_out.total_after_dedup,
+        hlr_count=len(hlr_out.requirements),
+        reference_summary=reference_summary,
+    )
+
+
 def run_reverse_pipeline(
     hlr: Path,
     eoicd_json: Path | None,
@@ -1086,6 +1905,8 @@ def run_reverse_pipeline(
     cases for the standard Step 4-6. ``refine=False`` keeps byte-identical
     original behaviour.
     """
+    # F3-04：poisoned 输出目录必须在 profile/解析/Job 状态或任何产物变更前失败。
+    _raise_if_task_directory_durability_failed(output_dir)
     clock = _StepClock()
     if not (eoicd_json or publisher or subscriber):
         raise ValueError("need eoicd (parsed JSON) or publisher/subscriber (Excel)")
@@ -1376,6 +2197,32 @@ def run_reverse_pipeline(
 
     clock.mark("Step 3/6: Reverse matching")
     raise_if_cancelled()
+    snapshot = current_model_snapshot()
+    if snapshot is not None:
+        return _run_frozen_reverse_tail(
+            job=job,
+            hlr=hlr,
+            publisher=publisher,
+            subscriber=subscriber,
+            output_dir=output_dir,
+            resolved_profile=resolved_profile,
+            eoicd_out=eoicd_out,
+            hlr_out=hlr_out,
+            match_result=match_result,
+            cases=cases,
+            analysis_units=analysis_units,
+            reference_units=reference_units,
+            reference_stage=reference_stage,
+            reference_effect=reference_effect,
+            reference_enabled=reference_enabled,
+            attachment_snapshots=attachment_snapshots,
+            main_snapshot=main_snapshot,
+            dynamic=dynamic,
+            tracker=tracker,
+            clock=clock,
+            review_contexts_by_case=review_contexts_by_case,
+            snapshot=snapshot,
+        )
     report_progress(message="Step 4/6: Multi-agent judging", stage="multi_judge", stage_index=4, stage_total=6, force_flush=True)
     # Step 4: Multi-agent judging (with degradation)
     print()

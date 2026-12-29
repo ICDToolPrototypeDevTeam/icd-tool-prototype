@@ -51,6 +51,57 @@
 
 ## 3. 开发记录
 
+### 2026-12-29 F3-04 多模型裁判后端接入冻结实例、共享准入与可恢复尝试
+
+#### 任务目标
+
+按用户确认的 Step 4 契约修订实施计划并完成后端 F3-04：新任务冻结实际裁判实例、角色链与竞速策略，进程内共享执行池与任务限额，尝试级持久化、恢复与取消，按实际采用结果驱动共识、评审、重审与叙述，并保持 ADR-014／ADR-015 证据、门控和缓存隔离。范围仅 F3-04；保留旧 Excel 与默认命名，F3-05／F3-06 不顺带实现，不执行 Git 提交、推送、Docker 或真实模型调用。用户于 22:10 要求暂停并保存完整检查点，22:48 从工程外检查点继续。
+
+#### 完成内容
+
+1. 选择、快照与归属：新任务持久化带版本的 `judge_selection {mode,candidates}`；显式单模型保持单模型，旧任务缺标记继续历史默认语义且不改写旧清单。快照冻结实例、角色链、策略；结果与审计区分请求／配置模型和实际返回模型，只有通过结构与语义校验的实质成功计票或缓存，失败、占位、截断、超时、取消和晚到输出不计票。
+2. 共享调度：新增纯标准库 `shared_scheduler.py`，进程级唯一物理线程池、FIFO 准入与任务级共享限额；任务作用域绑定各自账本。默认严格取得进程池，Step 4 显式选择复用既有容量；逻辑请求超出生效容量时安全收紧并保留 requested／effective／warning，整组候选无法准入时零调用显式失败且不提交部分候选。根取消传播到子令牌；已开始但不可打断调用保留真实线程与额度占用，未启动调用释放额度，晚到仅作账本背景事实。最终修复了实际返回早于、发布晚于其他成功所导致的过期丢弃竞态，详见 `docs/development/debug-log.md` BUG-20261229-001。
+3. 持久化与恢复：新增 `decision_store.py` 与严格 Step 4 调度接线。每次尝试使用唯一 `attempt_id`，按“持久缓存 → 冻结账本 → 归档 → 原子决定标记”提交；恢复仅接受每个已采用数据完整有效的整套尝试，缺失、损坏或未知残留不删除旧尝试、不拼装部分成功，而是整案新尝试重算。恢复只在本机重绑同一冻结实例，轮换凭据可使用当前安全绑定，实例缺失、禁用或非秘密绑定变化明确不可恢复；不落盘密钥、不切换实例或回落环境变量。成功提交后取消不回滚、不吞独立提交／回调异常，调用方在回收权威结果后映射任务状态；目录级持久化故障写诊断标记，CLI、直接管线和后续同目录重试在解析／改动输出前阻断。
+4. 实际采用者驱动下游：共识、Review、低星重审和报告叙述仅使用实际冻结采用者；K=3 走正常三模型路径，K=2 采用两星上限，K=1 为 `single_source`，K=0 不调用评审并保守待确认；K=2 与两星上限同样限制叙述。重审只面向冻结采用的合格裁判，peer 数为 K−1，K=1 无 peer；实际角色链记录成功、失败尝试和事实回退，全失败叙述回退确定性事实文本，零成功不被模型输出改成不一致。保留引用技术断言、章节继承证据、确定性引用冲突门控与报告受限脱敏。
+5. 复合归属与缓存隔离：`MultiJudgeResult` 保留逐案真实尝试号；普通聚合保持真实逐案号，只有显式合并多案时才使用非空 `aggregate_sources`，多案复合输出总体 `attempt_id=None`，拒绝畸形、嵌套或旧伪归属。动态裁判或角色提示结构更换命名空间，缓存身份绑定冻结实例、生效模型／思考策略、提示与校验版本；有效成功缓存与决定、账本一致。
+6. 验证资产全部位于工程外：新增和更新后端隔离测试、确定性故障注入、真实本地线程压力与临时目录模拟；未向仓库加入测试脚本、探针、日志或证据。多轮独立复审发现的问题已修复并先以失败测试复现；共享调度器最终独立复审与控制器分组结果见下。中间被伪延迟掩盖的测试、错误的在锁采样候选及仅覆盖部分模块的绿色结果均不作为最终验收依据。
+
+#### 新增/修改文件
+
+1. 新增生产文件：`backend/app/v4/orchestration/{shared_scheduler,decision_store,step4}.py`、`backend/app/v4/comparison/panel_contract.py`。
+2. 修改生产文件：`backend/app/v4/{pipeline,cli,models,llm_cache}.py`、`backend/app/api/v4/runner.py`、`backend/app/v4/llm/{factory,streaming}.py`、`backend/app/v4/comparison/{review_agent,re_review}.py`、`backend/app/v4/reference_integration/{aggregate,reference_verdict}.py`、`backend/app/v4/reporting/analysis_report_builder.py`、`backend/app/v4/orchestration/__init__.py`、`backend/app/v4/prompts/{consensus,re_review}.md`。
+3. 文档：`CHANGELOG.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`docs/development/development-log.md`、`docs/development/debug-log.md`。工程外权威边界及过程记录 `C:/tmp/icd_fast3_sdd/step4-contract-decisions.md`、`progress.md` 与暂停检查点不作为正式工程规格。
+4. 删除文件：无。未提交、未推送、未部署。
+
+#### 验证方式
+
+1. 最终控制器新功能及共享调度分组（Git Bash，工程根目录）：`PYTHONPATH='backend;C:/tmp/icd_fast3_tests' PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 /c/Python314/python -m unittest test_shared_scheduler test_decision_resume test_review_dynamic test_degradation_caps test_rereview_dynamic test_reference_caps_gate test_narrator_roles test_returned_model_provenance test_step4_adapter test_step4_production_wiring test_step4_e2e_wiring -v`。
+2. 最终旧后端模型／设置／额度／账本／取消回归：同环境运行 `test_model_registry test_thinking_policy test_compatible_client test_degradation_extra_wait test_task_snapshot test_runtime_settings test_settings_api test_runtime_boundary test_race_state test_judge_ledger test_scheduler_quotas test_cancel_clients`。
+3. 最终 ADR-014／015 回归：在 `backend` 与原 A1／继承工程外测试目录构成的 `PYTHONPATH` 下运行 `test_reference_a1_fix_pass test_reference_aggregate_a1 test_reference_judge_channel test_reference_prompt_a1 test_reference_report_a1 test_reference_verdict_gate test_inherited_demands test_inherited_evidence_v2 test_inherited_judge test_inherited_matching_freeze test_inherited_multiline_projection test_inherited_report_v2 test_inherited_step1_targeted test_resolver_inherited_step1 test_table_kernel`。
+4. 静态检查：17 个改动／新增 Python 文件以 Python 3.14.5 的 `ast.parse(feature_version=(3,11))` 和 `compile` 检查，两个改动提示词 UTF-8 解码；`git diff --check`、`git status --porcelain`。
+5. 独立复审：R4a 对共享调度器最终候选执行未修改 W1 套件、原始无 stagger 容量并发测试重复 20 次、确定性双时刻回归及真实线程探针；R4b 独立复核容量／进程单例、发布竞态、取消与不可打断占用、外层提交异常与重试；W3a／W3b 最终文件经对应独立复审及 W4b 生产接入／毒化早停测试。证据统一在 `C:/tmp/icd_fast3_verify/F3-04/` 及 `C:/tmp/icd_fast3_sdd/f3-04/` 工程外报告。
+
+#### 验证结果
+
+1. 最终控制器新功能及共享调度分组 `Ran 417 tests in 40.098s`、`OK`（退出码 0），日志 `controller-dual-new11.log`；模块计数为 shared_scheduler 39、decision_resume 60、review_dynamic 63、degradation_caps 22、rereview_dynamic 38、reference_caps_gate 20、narrator_roles 44、returned_model_provenance 21、step4_adapter 67、step4_production_wiring 28、step4_e2e_wiring 15。其中重审门控与动态重审合计 58 项通过。
+2. 最终旧后端分组 `Ran 325 tests in 7.223s`、`OK`；ADR 分组 `Ran 193 tests in 0.934s`、`OK`，日志 `controller-dual-legacy12.log`、`controller-dual-reference15.log`。三组分别运行，不能把一次混合运行中的导入顺序污染计作产品失败或通过。
+3. 静态检查：17 个 Python 文件按 3.11 语法解析并编译成功，两个提示词 UTF-8 正常；`git diff --check` 退出码 0，仅提示既有文件将来 LF→CRLF 转换。最终状态仅声明的 19 个生产文件及正式文档改动，无测试或证据进入仓库。最终关键哈希：`shared_scheduler.py 3976a686…`、`step4.py 864a3a36…`、`pipeline.py 7d05ccee…`、`review_agent.py c094abb3…`、`re_review.py 788720df…`、`aggregate.py 95ca0e4c…`，完整值见 `controller-dual-hashes.log`、`controller-dual-static.log`。
+4. 共享调度器最终候选：未修改外部 W1 套件 39 项通过（含 FinishGateClock 实际完成早于记入背景的审计）；原始无 stagger 的容量并发套件 20 次各 5 项全通过；确定性回归冻结 alpha 在锁外原始返回采样，beta／gamma 先发布，alpha 后发布仍成为第三票，最终 `target_reached`、采用顺序 `(beta,gamma,alpha)`、实际完成时刻保留 `alpha=1.0 / beta=2.0 / gamma=3.0`。R4a 独立复审对精确最终哈希的容量增量及双时刻发布排序给出 CLEAN，无已确认产品阻断：发布六类确定性情形（早完成晚发布、超时后发布、不可冻结载荷、协作取消、宽限边界同刻与过界）重复 20 轮全部通过，原 W1 套件及最终适配器 67 项各 10 次重复通过、容量与取消／归属探针也通过；R4b 独立发布乱序／取消占用探针得到一致结果，并对精确最终哈希给出 READY（无已确认 Critical／Important／Minor）。共享调度器修复前真实失败、被拒绝候选和复审记录见 debug-log。
+5. W4b 最终接入在精确上游候选上复验：模拟 CLI 创建新目录并生成既有默认命名报告、毒化目录在解析前失败且不改变输出树；其正式报告给出最终哈希和分项计数。R4b 同时复验同一进程内先配置 6 再配置 10 只复用既有 6 线程池，第二任务报告 requested=10／effective=6 及收紧告警；三候选任务仍请求 2 时零调用显式拒绝。提交阶段 OSError 加取消仍暴露 `StageDurabilityError` 并毒化，回调 RuntimeException 不被改写成取消；首轮重审缓存写入开始后取消以完整提交及恢复收尾。
+6. 历史独立复审结论仅适用于其固定哈希：W3a 实际采用者／缓存冻结与 W3b 重审提交边界由其审阅者判 CLEAN；W4a 初版问题和生产接入问题已修复并重新验证。尚未做真实付费模型/内网网关、真实设置/凭据、Docker／Celery／Redis 实机、断电／POSIX fsync 持久性、Python3.11 实际解释器运行或浏览器手工验收；这些是未验证项，不以隔离测试代替。
+
+#### 遗留问题
+
+1. 延续已确认的 F3-05／F3-06 范围：旧 Excel 及默认模型命名未动态改造，运行清单／API 动态告警投影与前端选择未完成；过渡期旧设置页对部分注册表保存仍可能 422。R-1／R-2 边缘脱敏加固仍按原决策延后，不宣称覆盖任意自定义输入形状。
+2. 共享调度器新语义：未决并发以发布线性化时刻决定采用顺序、宽限锚点与截止资格，账本 `finished_at` 保留真实返回时刻，因此采用顺序不必等于原始完成时间顺序；终结发布后晚到仍只记背景。此区分已写入架构文档，不视为待修复竞态。
+3. 进程物理池大小由首次单例获取固定，后续任务请求更大池只复用现有容量并如实收紧／告警，不在运行中重建或扩容；若先创建了过小池（即使首次过小预检失败），需要等占用归零并显式重置后才能改变大小。发布排序假定注入时钟单调；生产路径每项完成均写发布标记，直接构造且不带发布标记的旧辅助事件才回退到原始完成时刻。真实 W1 FinishGateClock 契约通过，任意在锁内阻塞每次调用的自定义回调不在验证范围。
+4. 真实环境验收、后续阶段及 Git 协作动作由用户决定；当前改动未自动提交、推送或部署。
+
+#### 下一步建议
+
+1. 先审阅工作树与 debug-log，再按项目流程在本地提交 F3-04；部署前单独执行真实环境验收并完成 F3-05／F3-06 后再放开动态注册表使用。
+2. 真实环境至少单独验证目标 Python 版本、容器/Celery/Redis 取消、实际网关计费与响应归属、重启恢复及目标文件系统持久性。
+
 ### 2026-12-23 引用技术内容作为需求侧技术断言（ADR-015 A1）
 
 #### 任务目标
