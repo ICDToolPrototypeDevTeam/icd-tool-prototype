@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""各 provider 的思考模式运行时开关。
+"""各 provider 的思考模式运行时开关（旧环境变量兼容层）。
 
-前端「模型设置」页保存后由 ``runtime_settings`` 写入环境变量；反向管线每次
-构造 client 时读取，因此改完无需重启。默认开启（兼容升级前行为）。
+模型实例的旧/新思考语义统一由 :func:`app.model_registry.resolve_thinking`
+决定；本模块只保留旧调用方依赖的环境变量辅助函数 ``thinking_enabled`` 与
+缓存变体 ``cache_variant``，行为与改动前一致（读取 ``os.environ``）：
 
-约定：
-- 只有显式的关闭值（0/false/no/off）才视为关闭；未配置、空串或非法值一律
-  按开启处理，避免部署侧手误把思考模式意外关掉。
+- 旧 ``deepseek / minimax / qwen`` 默认开启（兼容升级前行为）；只有显式的
+  关闭值（0/false/no/off）才视为关闭；未配置、空串或非法值一律按开启处理。
 - 缓存层只对「关闭」生成 key 变体，开启路径沿用历史 key，保证升级后默认
   配置仍能命中旧缓存。
 """
@@ -15,22 +15,19 @@ from __future__ import annotations
 
 import os
 
-THINKING_ENV = {
-    "deepseek": "DEEPSEEK_THINKING",
-    "minimax": "MINIMAX_THINKING",
-    "qwen": "QWEN_THINKING",
-}
+from app.model_registry import LEGACY_THINKING_ENV, legacy_thinking_enabled
 
-_FALSE_VALUES = {"0", "false", "no", "off"}
+# 兼容既有导入名；内容与注册表的旧标识环境变量映射一致。
+THINKING_ENV = dict(LEGACY_THINKING_ENV)
 
 
 def thinking_enabled(provider: str) -> bool:
-    """该 provider 当前是否开启思考；未知 provider / 非法值 → True。"""
-    env_name = THINKING_ENV.get(provider)
-    if not env_name:
-        return True
-    raw = (os.getenv(env_name) or "").strip().lower()
-    return raw not in _FALSE_VALUES
+    """该旧 provider 当前是否开启思考；未知 provider / 非法值 → True。
+
+    新模型实例不经过本函数：由 ``model_registry.resolve_thinking`` 按其
+    ``thinking_supported`` / ``thinking_default`` 与实例级显式覆盖解析。
+    """
+    return legacy_thinking_enabled(provider, os.environ)
 
 
 def cache_variant(provider: str) -> dict[str, str]:

@@ -3,53 +3,90 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
+from typing import Any, Mapping
+
+#: ``DEGRADATION_EXTRA_WAIT`` 的代码缺省与非法值回落（F3-02；spec §4.3）。
+EXTRA_WAIT_DEFAULT: float = 240.0
 
 
-def _positive_int(name: str, default: str) -> int:
+def _source(env: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Return the env mapping to read; ``None`` = process environment."""
+    return os.environ if env is None else env
+
+
+def _positive_int(name: str, default: str, env: Mapping[str, Any] | None = None) -> int:
     """读取正整数 env；未配置/非法/小于 1 时回落 default，避免 0 并发死锁。"""
     try:
-        value = int(os.getenv(name, default))
+        value = int(_source(env).get(name, default))
     except (TypeError, ValueError):
         value = int(default)
     return max(1, value)
 
 
-def _positive_float(name: str, default: float) -> float:
+def _positive_float(name: str, default: float, env: Mapping[str, Any] | None = None) -> float:
     """读取正浮点 env；未配置/非法/小于等于 0 时回落 default。"""
     try:
-        value = float(os.getenv(name, str(default)))
+        value = float(_source(env).get(name, str(default)))
     except (TypeError, ValueError):
         value = default
     return value if value > 0 else default
 
 
-def _positive_int_default(name: str, default: int) -> int:
+def _positive_int_default(name: str, default: int, env: Mapping[str, Any] | None = None) -> int:
     """读取正整数 env；非法或小于等于 0 时回落 default（阈值类配置）。"""
     try:
-        value = int(os.getenv(name, str(default)))
+        value = int(_source(env).get(name, str(default)))
     except (TypeError, ValueError):
         return default
     return value if value > 0 else default
 
 
-def _non_negative_float(name: str, default: float) -> float:
+def _non_negative_float(name: str, default: float, env: Mapping[str, Any] | None = None) -> float:
     """读取非负浮点 env；未配置/非法/小于 0 时回落 default（0 合法）。"""
     try:
-        value = float(os.getenv(name, str(default)))
+        value = float(_source(env).get(name, str(default)))
     except (TypeError, ValueError):
         return default
     return value if value >= 0 else default
 
 
-def _non_negative_int(name: str, default: int) -> int:
+def _non_negative_int(name: str, default: int, env: Mapping[str, Any] | None = None) -> int:
     """读取非负整数 env；未配置/非法/小于 0 时回落 default（0 合法）。"""
     try:
-        value = int(os.getenv(name, str(default)))
+        value = int(_source(env).get(name, str(default)))
     except (TypeError, ValueError):
         return default
     return value if value >= 0 else default
+
+
+def parse_extra_wait(raw: Any, default: float = EXTRA_WAIT_DEFAULT) -> float:
+    """Parse ``DEGRADATION_EXTRA_WAIT`` with an isolated, testable rule.
+
+    Missing/``None``/non-numeric/non-finite/negative values fall back to
+    ``default`` (240.0). ``"0"`` is valid and means "no extra wait after two
+    successes"; positive finite numbers are honoured. The result is always a
+    finite non-negative float (``-0.0`` is normalised to ``0.0``).
+    """
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return default
+        try:
+            value = float(text)
+        except ValueError:
+            return default
+    else:
+        return default
+    if not math.isfinite(value) or value < 0:
+        return default
+    return 0.0 if value == 0 else value
 
 
 @dataclass
@@ -57,7 +94,7 @@ class DegradationConfig:
     """All thresholds have sane defaults; every value is overridable via env."""
 
     case_total_timeout: float = 300.0       # seconds, extreme fallback ceiling
-    extra_wait: float = 120.0              # extra wait for third provider after t2
+    extra_wait: float = EXTRA_WAIT_DEFAULT  # extra wait for third provider after t2 (F3-02: 240)
     drain_budget: float = 300.0            # total wait for late (timed-out) judgments
     # ADR-012：单任务额度上限 10 × 3 个 provider = 30，40 留余量。这两个闸门
     # 只限制单任务提交量，全局在飞 case 数由 execution/control.py 的硬闸控制。
@@ -89,46 +126,52 @@ class DegradationConfig:
     two_provider_star_cap: int = 2           # max stars when 2 providers alive
 
     @classmethod
-    def from_env(cls) -> DegradationConfig:
+    def from_env(cls, env: Mapping[str, Any] | None = None) -> DegradationConfig:
+        """Build config from ``env`` mapping (default: process environment).
+
+        Passing an explicit mapping never reads or mutates ``os.environ``,
+        which lets task snapshots and tests resolve values in isolation.
+        """
+        source = _source(env)
         return cls(
             case_total_timeout=_positive_float(
-                "DEGRADATION_CASE_TIMEOUT", 300.0
+                "DEGRADATION_CASE_TIMEOUT", 300.0, source
             ),
-            extra_wait=_non_negative_float(
-                "DEGRADATION_EXTRA_WAIT", 120.0
+            extra_wait=parse_extra_wait(
+                source.get("DEGRADATION_EXTRA_WAIT"), EXTRA_WAIT_DEFAULT
             ),
             drain_budget=_non_negative_float(
-                "DEGRADATION_DRAIN_BUDGET", 300.0
+                "DEGRADATION_DRAIN_BUDGET", 300.0, source
             ),
             drain_max_workers=_positive_int_default(
-                "DEGRADATION_DRAIN_WORKERS", 40
+                "DEGRADATION_DRAIN_WORKERS", 40, source
             ),
             drain_max_tasks=_non_negative_int(
-                "DEGRADATION_DRAIN_MAX_TASKS", 60
+                "DEGRADATION_DRAIN_MAX_TASKS", 60, source
             ),
             max_inflight=_positive_int_default(
-                "DEGRADATION_MAX_INFLIGHT", 40
+                "DEGRADATION_MAX_INFLIGHT", 40, source
             ),
-            case_concurrency=_positive_int("REVERSE_CASE_CONCURRENCY", "1"),
-            label_concurrency=_positive_int("REVERSE_LABEL_CONCURRENCY", "1"),
-            llm_per_model_limit=_positive_int("LLM_PER_MODEL_LIMIT", "50"),
+            case_concurrency=_positive_int("REVERSE_CASE_CONCURRENCY", "1", source),
+            label_concurrency=_positive_int("REVERSE_LABEL_CONCURRENCY", "1", source),
+            llm_per_model_limit=_positive_int("LLM_PER_MODEL_LIMIT", "50", source),
             consecutive_fail_threshold=_positive_int_default(
-                "DEGRADATION_CONSECUTIVE_FAILURES", 3
+                "DEGRADATION_CONSECUTIVE_FAILURES", 3, source
             ),
             unhealthy_ttl=_positive_float(
-                "DEGRADATION_UNHEALTHY_TTL", 300.0
+                "DEGRADATION_UNHEALTHY_TTL", 300.0, source
             ),
-            total_budget=_positive_float("LLM_TOTAL_BUDGET", 900.0),
+            total_budget=_positive_float("LLM_TOTAL_BUDGET", 900.0, source),
             timeout_fail_threshold=_positive_int_default(
-                "DEGRADATION_TIMEOUT_FAILURES", 5
+                "DEGRADATION_TIMEOUT_FAILURES", 5, source
             ),
             max_unhealthy_ttl=_positive_float(
-                "DEGRADATION_MAX_UNHEALTHY_TTL", 600.0
+                "DEGRADATION_MAX_UNHEALTHY_TTL", 600.0, source
             ),
             stream_read_timeout=_positive_float(
-                "LLM_STREAM_READ_TIMEOUT", 120.0
+                "LLM_STREAM_READ_TIMEOUT", 120.0, source
             ),
             stream_connect_timeout=_positive_float(
-                "LLM_CONNECT_TIMEOUT", 5.0
+                "LLM_CONNECT_TIMEOUT", 5.0, source
             ),
         )

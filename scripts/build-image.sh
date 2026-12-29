@@ -177,6 +177,7 @@ emit_prev_diff() {
       printf '| Mongo 镜像归档 | %s |\n' "$mongo_line"
       printf '| docker-compose.server.yml | %s |\n' "$(compare_file "$prev/docker-compose.server.yml" "$BUNDLE/docker-compose.server.yml")"
       printf '| backend/.env.example | %s |\n' "$(compare_file "$prev/backend/.env.example" "$BUNDLE/backend/.env.example")"
+      printf '| backend/models.example.yaml | %s |\n' "$(compare_file "$prev/backend/models.example.yaml" "$BUNDLE/backend/models.example.yaml")"
       printf '| 部署说明.md | %s |\n' "$(compare_file "$prev/部署说明.md" "$BUNDLE/部署说明.md")"
       printf '| frontend/dist | %s |\n' "$fh"
       printf '| 更新说明.md | %s |\n' "$(compare_file "$prev/更新说明.md" "$BUNDLE/更新说明.md")"
@@ -294,7 +295,11 @@ mkdir -p "$BUNDLE/frontend" "$BUNDLE/backend/output"
 cp -r "$ROOT/frontend/dist" "$BUNDLE/frontend/dist"
 # .env.example 随包给出；正式 backend/.env 含密钥，由出包人显式放入并按受控渠道传递
 cp "$ROOT/backend/.env.example" "$BUNDLE/backend/.env.example"
-info "三个镜像归档、frontend/dist、backend/.env.example、docker-compose.server.yml、部署说明.md、更新说明.md 已就位"
+# 模型注册表模板仅含明显占位值，随包给出供运维在服务器上手工复制为
+# backend/models.yaml 后本地填写（chmod 600）。真实 backend/models.yaml 含凭证，
+# 构建脚本不生成、不复制，也不随镜像/交付包分发。
+cp "$ROOT/backend/models.example.yaml" "$BUNDLE/backend/models.example.yaml"
+info "三个镜像归档、frontend/dist、backend/.env.example、backend/models.example.yaml、docker-compose.server.yml、部署说明.md、更新说明.md 已就位"
 
 # 更新说明.md 日期核对：顶部日期（YYYY-MM-DD）应为出包当天，不符则提醒（不阻断构建）
 NOTE_DATE="$(sed -n '1s/.*\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\).*/\1/p' "$ROOT/更新说明.md" | tr -d '\r')"

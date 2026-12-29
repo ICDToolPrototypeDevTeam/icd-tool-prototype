@@ -15,6 +15,10 @@ venv/
 .env
 .env.*
 
+# Local model registry with direct credentials: mounted read-only at runtime,
+# never baked into the image by `COPY . .`.
+models.yaml
+
 # Output / runtime files (generated at runtime, don't belong in the image)
 output/
 app/output/

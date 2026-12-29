@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 import requests
 from requests.exceptions import (
@@ -24,6 +24,7 @@ from requests.exceptions import (
 from app.token_usage import record_token_usage
 from app.v4.llm.deadline import Deadline, StaticDeadline
 from app.v4.llm.factory import ChatResponse
+from app.v4.orchestration.cancellation import cancel_requested, clean_cancellation_boundary, raise_if_cancelled
 
 
 class StreamError(Exception):
@@ -102,6 +103,25 @@ def _caused_by_timeout(exc: BaseException) -> bool:
     return False
 
 
+def _backoff_sleep(seconds: float, cancel: Any = None) -> None:
+    """Sleep between transport retries; interruptible when a token is given.
+
+    ``cancel is None`` calls ``time.sleep`` exactly as before (legacy tests
+    patch it).  With a cooperative token we wait on its event and re-check the
+    flag before and after; a cancelled call never backs off or retries.
+    """
+    if cancel is None:
+        time.sleep(seconds)
+        return
+    raise_if_cancelled(cancel)
+    wait = getattr(cancel, "wait", None)
+    if callable(wait):
+        wait(seconds)
+    else:
+        time.sleep(seconds)
+    raise_if_cancelled(cancel)
+
+
 def _request_timeout(
     read_timeout: float,
     connect_timeout: float,
@@ -116,6 +136,7 @@ def _request_timeout(
     return (float(connect_timeout), read)
 
 
+@clean_cancellation_boundary
 def chat_completion(
     url: str,
     headers: dict[str, str],
@@ -127,14 +148,24 @@ def chat_completion(
     connect_timeout: float,
     stream: bool,
     include_usage: bool = True,
+    transport: Callable[..., Any] | None = None,
+    cancel: Any = None,
 ) -> ChatResponse:
-    """Perform one chat-completion HTTP call (streaming or non-streaming)."""
+    """Perform one chat-completion HTTP call (streaming or non-streaming).
+
+    ``transport`` optionally replaces ``requests.post`` (same call signature;
+    used by the compatible adapter for injected local fakes). ``cancel`` is an
+    optional cooperative token: checked before the request, after any blocking
+    transport read returns, and at every stream chunk boundary.  Cancelled
+    calls close their response and raise canonical ``CallCancelled``.
+    """
+    raise_if_cancelled(cancel)
     timeout = _request_timeout(read_timeout, connect_timeout, deadline)
 
     if not stream:
         return _non_stream(
             url, headers, payload, provider,
-            deadline=deadline, timeout=timeout,
+            deadline=deadline, timeout=timeout, transport=transport, cancel=cancel,
         )
 
     body = dict(payload)
@@ -145,7 +176,7 @@ def chat_completion(
         body["stream_options"] = {"include_usage": True}
     return _stream(
         url, headers, body, provider,
-        deadline=deadline, timeout=timeout,
+        deadline=deadline, timeout=timeout, transport=transport, cancel=cancel,
     )
 
 
@@ -157,21 +188,34 @@ def _non_stream(
     *,
     deadline: Deadline | None,
     timeout: tuple[float, float],
+    transport: Callable[..., Any] | None = None,
+    cancel: Any = None,
 ) -> ChatResponse:
     body = dict(payload)
     body.pop("stream_options", None)
-    resp = requests.post(url, headers=headers, json=body, timeout=timeout, stream=False)
+    post = transport or requests.post
+    raise_if_cancelled(cancel)
+    resp = post(url, headers=headers, json=body, timeout=timeout, stream=False)
     try:
+        # The synchronous transport call cannot be killed while blocked; as
+        # soon as it returns, a cancelled call closes the response and never
+        # parses or accepts its payload.
+        raise_if_cancelled(cancel)
         if resp.status_code >= 400:
             raise StreamHTTPError(resp.status_code, _response_text(resp))
         try:
             data = resp.json()
         except (ValueError, TypeError) as exc:
             raise StreamInterrupted(f"invalid JSON response: {exc}", "BAD_OUTPUT") from exc
-        return _completion_from_json(data, provider, streamed=False)
+        raise_if_cancelled(cancel)
+        result = _completion_from_json(data, provider, streamed=False)
+        raise_if_cancelled(cancel)
+        return result
     except RequestsTimeout as exc:
+        raise_if_cancelled(cancel)
         raise StreamInterrupted(str(exc), "TIMEOUT") from exc
     except RequestException as exc:
+        raise_if_cancelled(cancel)
         raise StreamInterrupted(str(exc), "NETWORK") from exc
     finally:
         resp.close()
@@ -185,22 +229,32 @@ def _stream(
     *,
     deadline: Deadline | None,
     timeout: tuple[float, float],
+    transport: Callable[..., Any] | None = None,
+    cancel: Any = None,
 ) -> ChatResponse:
-    resp = requests.post(url, headers=headers, json=body, timeout=timeout, stream=True)
+    post = transport or requests.post
+    raise_if_cancelled(cancel)
+    resp = post(url, headers=headers, json=body, timeout=timeout, stream=True)
     try:
+        # A blocking transport read returning a response for a cancelled call:
+        # do not inspect or retry it; the finally below closes it.
+        raise_if_cancelled(cancel)
         # Some OpenAI-compatible gateways reject stream_options even though they
         # support streaming. Retry once without it before declaring streaming
         # unsupported.
         if resp.status_code == 400 and "stream_options" in body:
             resp.close()
+            raise_if_cancelled(cancel)
             body = dict(body)
             body.pop("stream_options", None)
-            resp = requests.post(
+            resp = post(
                 url, headers=headers, json=body, timeout=timeout, stream=True,
             )
+            raise_if_cancelled(cancel)
 
         if resp.status_code >= 400:
             raise StreamHTTPError(resp.status_code, _response_text(resp))
+        raise_if_cancelled(cancel)
         if deadline is not None and deadline.hard_expired():
             raise StreamAborted("total budget exhausted while streaming")
 
@@ -212,19 +266,24 @@ def _stream(
         content_type = (headers.get("Content-Type") or "").lower()
         if content_type and "text/event-stream" not in content_type:
             text = _response_text(resp)
+            raise_if_cancelled(cancel)
             try:
                 data = json.loads(text)
             except (ValueError, TypeError) as exc:
+                raise_if_cancelled(cancel)
                 raise StreamInterrupted(
                     f"stream requested but got non-SSE body: {text[:200]}",
                     "BAD_OUTPUT",
                 ) from exc
+            raise_if_cancelled(cancel)
             print(
                 f"  [{provider}] WARNING: gateway ignored stream=true "
                 f"(Content-Type={content_type!r}), falling back to non-stream parse",
                 file=sys.stderr,
             )
-            return _completion_from_json(data, provider, streamed=False)
+            fallback = _completion_from_json(data, provider, streamed=False)
+            raise_if_cancelled(cancel)
+            return fallback
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -232,6 +291,10 @@ def _stream(
         finish_reason = ""
 
         for raw in resp.iter_lines():
+            # Chunk boundary: a blocking next-chunk read cannot be interrupted
+            # mid-read, but as soon as a chunk arrives for a cancelled call we
+            # stop before processing it; finally closes the response.
+            raise_if_cancelled(cancel)
             if deadline is not None and deadline.hard_expired():
                 raise StreamAborted("total budget exhausted while streaming")
             if not raw:
@@ -273,28 +336,36 @@ def _stream(
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
 
+        raise_if_cancelled(cancel)
         record_token_usage(usage, provider=provider)
-        return ChatResponse(
+        response = ChatResponse(
             content="".join(content_parts),
             usage=usage,
             finish_reason=finish_reason,
             reasoning_content="".join(reasoning_parts),
             streamed=True,
         )
+        raise_if_cancelled(cancel)
+        return response
     except RequestsTimeout as exc:
+        raise_if_cancelled(cancel)
         raise StreamInterrupted(str(exc), "TIMEOUT") from exc
     except ChunkedEncodingError as exc:
+        raise_if_cancelled(cancel)
         error_type = "TIMEOUT" if _caused_by_timeout(exc) else "NETWORK"
         raise StreamInterrupted(str(exc), error_type) from exc
     except RequestsConnectionError as exc:
+        raise_if_cancelled(cancel)
         error_type = "TIMEOUT" if _caused_by_timeout(exc) else "NETWORK"
         raise StreamInterrupted(str(exc), error_type) from exc
     except RequestException as exc:
+        raise_if_cancelled(cancel)
         raise StreamInterrupted(str(exc), "NETWORK") from exc
     finally:
         resp.close()
 
 
+@clean_cancellation_boundary
 def chat_with_retry(
     url: str,
     headers: dict[str, str],
@@ -306,6 +377,8 @@ def chat_with_retry(
     max_retries: int,
     deadline: Deadline | None,
     stream: bool,
+    transport: Callable[..., Any] | None = None,
+    cancel: Any = None,
 ) -> ChatResponse:
     """Run one chat completion with transport retries and truncation growth.
 
@@ -332,6 +405,7 @@ def chat_with_retry(
     last_error: Exception | None = None
 
     for attempt in range(attempts):
+        raise_if_cancelled(cancel)
         if deadline.hard_expired():
             raise StreamAborted("total budget exhausted before request")
 
@@ -341,6 +415,8 @@ def chat_with_retry(
         )
         try:
             for _ in range(3):
+                # Before the first attempt and before every truncation retry.
+                raise_if_cancelled(cancel)
                 if deadline.hard_expired():
                     raise StreamAborted(
                         "total budget exhausted before truncation retry"
@@ -357,13 +433,21 @@ def chat_with_retry(
                     connect_timeout=llm_connect_timeout_seconds(),
                     stream=stream,
                     include_usage=True,
+                    transport=transport,
+                    cancel=cancel,
                 )
+                # Cancellation observed while the blocking call was returning
+                # (e.g. response.close() firing the token) wins over both
+                # success acceptance and any truncation retry.
+                raise_if_cancelled(cancel)
                 if (
                     resp["finish_reason"] != "length"
                     or token_budget >= MAX_TOKEN_CAP
                 ):
                     return resp
 
+                # Truncated response: do not grow budget / retry if cancelled.
+                raise_if_cancelled(cancel)
                 token_budget = min(token_budget * 2, MAX_TOKEN_CAP)
                 if not stream:
                     # Preserve the historical non-streaming behaviour: grow the
@@ -382,27 +466,32 @@ def chat_with_retry(
                 )
             return resp
         except StreamAborted:
+            raise_if_cancelled(cancel)
             raise
         except StreamHTTPError as exc:
+            raise_if_cancelled(cancel)
             if exc.status_code in (400, 401, 403, 404, 422):
                 raise
             last_error = exc
             if attempt + 1 >= attempts:
                 raise
-            time.sleep(min(2.0, deadline.remaining_hard()))
+            _backoff_sleep(min(2.0, deadline.remaining_hard()), cancel)
         except StreamInterrupted as exc:
+            raise_if_cancelled(cancel)
             if exc.error_type in {"TIMEOUT", "BAD_OUTPUT"}:
                 raise
             last_error = exc
             if attempt + 1 >= attempts:
                 raise
-            time.sleep(min(2.0, deadline.remaining_hard()))
+            _backoff_sleep(min(2.0, deadline.remaining_hard()), cancel)
         except RequestsTimeout:
+            raise_if_cancelled(cancel)
             raise
         except RequestException as exc:
+            raise_if_cancelled(cancel)
             last_error = exc
             if attempt + 1 >= attempts:
                 raise
-            time.sleep(min(2.0, deadline.remaining_hard()))
+            _backoff_sleep(min(2.0, deadline.remaining_hard()), cancel)
 
     raise last_error or StreamAborted("retry loop exhausted")

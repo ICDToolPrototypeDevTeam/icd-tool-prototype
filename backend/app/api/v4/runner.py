@@ -4,8 +4,11 @@
 ADR-001 Issue A 修正 #2（多输入批量并行 Step 1 收口）：
 - ``USE_MOCK_LLM`` 不再写进程 env，改由 :mod:`app.runtime_context` 在本任务的
   线程内绑定 —— 原先「同一时刻只能有一个分析任务在跑（单飞）」的限制随之解除；
-- ``JUDGE_PROVIDERS`` 的 env 保存/恢复保留原样：pipeline 读的是 import 期常量，
-  该写入对本次运行无影响（单开 Issue 处理）。
+- F3-02：显式候选 ID（无则 None）与 mock 模式作为任务请求数据保存/传递；任务
+  真正开始时由本地注册表 + 运行时设置构造不可变的 TaskModelSnapshot 并放入
+  RuntimeContext（随 ``bind_thread_context`` 传入子线程）。runner 不再为传候选
+  临时改写 ``JUDGE_PROVIDERS`` 等进程环境变量。F3-04 之前生产 Step 4 仍由旧
+  pipeline 读取其 import 期常量，判定行为保持不变。
 
 多输入批量并行 Step 2：``launch_*_pipeline`` 不再直接起 daemon 线程，改为交给
 :mod:`app.job_scheduler` 的进程内队列（并发上限 ``MAX_CONCURRENT_JOBS``，默认 2）。
@@ -687,6 +690,42 @@ def _build_dynamic_concurrency(job: Job) -> Optional[DynamicConcurrency]:
     )
 
 
+def _build_reverse_model_snapshot(
+    judge_providers: Optional[list[str]],
+    *,
+    mock: bool,
+    registry=None,
+    runtime_settings=None,
+    degradation_config=None,
+):
+    """在任务执行开始边界冻结模型快照（F3-02）。
+
+    任务请求只贡献非秘密数据：显式候选实例 ID（无则 ``None`` → 注册表默认可用
+    裁判集合）与生效的 mock 模式。凭证/绑定始终在本进程按本地注册表重建并只
+    保存在快照私有 ``bindings`` 中；不读取也不改写任何进程环境变量。
+
+    ``registry`` / ``runtime_settings`` / ``degradation_config`` 仅用于测试注入；
+    ``runtime_settings=None`` 表示读取当前落盘设置（``{}`` 表示无覆盖）。
+    """
+    from app.model_registry import load_registry
+    from app.model_snapshot import build_run_snapshot
+    from app.runtime_settings import get_runtime_settings
+    from app.v4.degradation.config import DegradationConfig
+
+    reg = load_registry() if registry is None else registry
+    settings = (
+        get_runtime_settings(registry=reg) if runtime_settings is None else runtime_settings
+    )
+    config = DegradationConfig.from_env() if degradation_config is None else degradation_config
+    return build_run_snapshot(
+        reg,
+        requested_judges=judge_providers,
+        runtime_settings=settings,
+        mock=bool(mock),
+        degradation_config=config,
+    )
+
+
 def run_v4_pipeline_thread(
     job: Job,
     job_dir: Path,
@@ -694,7 +733,7 @@ def run_v4_pipeline_thread(
     publisher_path: Optional[Path],
     subscriber_path: Optional[Path],
     trace_dir: Optional[Path],
-    judge_providers: list[str],
+    judge_providers: Optional[list[str]],
     use_mock_llm: Optional[bool],
     controller_profile: str = "ams",
     no_refine: bool = False,
@@ -703,7 +742,13 @@ def run_v4_pipeline_thread(
     attachment_snapshots: Optional[list[dict]] = None,
     main_snapshot: Optional[dict] = None,
 ) -> None:
-    """在后台线程内跑 V4 反向管线；线程内绑定运行上下文；异常 → job.status=FAILED。"""
+    """在后台线程内跑 V4 反向管线；线程内绑定运行上下文；异常 → job.status=FAILED。
+
+    ``judge_providers`` 为显式候选实例 ID 列表；``None``/空表示未显式指定（默认
+    全部可用裁判）。执行开始时构建 :class:`TaskModelSnapshot` 并绑定到本任务
+    线程的 ``RuntimeContext``；不修改 ``os.environ``。快照构建失败（例如没有任何
+    已配置可用裁判）走统一失败收尾并给出清晰配置错误。
+    """
     output_dir = job_dir / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -716,18 +761,23 @@ def run_v4_pipeline_thread(
     # 运行参数在本任务自己的线程内绑定（不再写进程 env，故任务可并发而不串台）；
     # 绑定是单次赋值，放在 try 之前，finally 中无条件恢复。
     prev_runtime = bind_runtime(RuntimeContext(use_mock_llm=use_mock_llm))
-    saved_judge_providers = os.environ.get("JUDGE_PROVIDERS")
     prev_binding = None
     try:
         # 自定义表格样式只在解析之前套用一次，后续各阶段复用同一份 profile。
         # 必须放在 try 内：损坏的快照（如字符串 / 缺 schema）抛出的异常要落到
         # failed，否则会逃逸出工作线程，任务永远停在「等待开始」。
         profile = _resolve_runtime_profile(profile, hlr_schema)
-        if judge_providers:
-            os.environ["JUDGE_PROVIDERS"] = ",".join(judge_providers)
 
         # 必须在绑定运行上下文之后调用：_begin_job_run 读取生效后的 mock 模式
         prev_binding = _begin_job_run(job, job_dir, use_mock_llm)
+
+        # F3-02：任务真正开始时冻结快照（显式候选 ID / mock 模式 / 本地注册表 +
+        # 运行时设置 + 竞速策略），绑定到本线程新的 RuntimeContext 供后续读取；
+        # 不再为传候选临时改写 JUDGE_PROVIDERS 等全局 env。
+        snapshot = _build_reverse_model_snapshot(
+            judge_providers, mock=bool(mock_mode_enabled())
+        )
+        bind_runtime(RuntimeContext(use_mock_llm=use_mock_llm, model_snapshot=snapshot))
 
         job.update(JobStatus.RUNNING, "Step 1/6: Parsing input files")
 
@@ -839,15 +889,10 @@ def run_v4_pipeline_thread(
             job.unbind_thread()
         except Exception:  # noqa: BLE001 — stub job 没有该方法时忽略
             pass
-        # 恢复线程绑定，避免污染同线程的后续任务
+        # 恢复线程绑定（含模型快照），避免污染同线程的后续任务
         if prev_binding is not None:
             restore_job_log(prev_binding)
         restore_runtime(prev_runtime)
-        # —— ADR-001 Issue A 修正 #2：JUDGE_PROVIDERS env 恢复 ——
-        if saved_judge_providers is None:
-            os.environ.pop("JUDGE_PROVIDERS", None)
-        else:
-            os.environ["JUDGE_PROVIDERS"] = saved_judge_providers
 
 
 def build_reverse_run_kwargs(job: Job, job_dir: Path) -> dict:
@@ -878,12 +923,23 @@ def build_reverse_run_kwargs(job: Job, job_dir: Path) -> dict:
         if reference_options is not None
         else None
     )
+    raw_judge_providers = params.get("judge_providers")
+    if raw_judge_providers is None:
+        requested_judges: Optional[list[str]] = None
+    elif isinstance(raw_judge_providers, (list, tuple)):
+        # None / 旧式空列表 = 未显式指定候选；非空列表 = 显式候选 ID 子集，原
+        # 顺序保留。旧版本 manifest 曾把表单默认 ["deepseek"] 原样落盘，但旧
+        # pipeline 读的是 import 期 env 常量、从未消费该字段；新任务未显式
+        # 指定时明确写 null，不再写默认名字。
+        requested_judges = [str(item) for item in raw_judge_providers] if raw_judge_providers else None
+    else:
+        raise ValueError("manifest judge_providers must be a list or null")
     return {
         "hlr_path": hlr_path,
         "publisher_path": publisher_path,
         "subscriber_path": subscriber_path,
         "trace_dir": trace_dir,
-        "judge_providers": list(params.get("judge_providers") or []),
+        "judge_providers": requested_judges,
         "use_mock_llm": params.get("use_mock_llm"),
         "controller_profile": params.get("controller_profile", "ams"),
         "no_refine": bool(params.get("no_refine", False)),
@@ -910,7 +966,7 @@ def launch_v4_pipeline(
     publisher_path: Optional[Path],
     subscriber_path: Optional[Path],
     trace_dir: Optional[Path],
-    judge_providers: list[str],
+    judge_providers: Optional[list[str]],
     use_mock_llm: Optional[bool],
     controller_profile: str = "ams",
     no_refine: bool = False,
@@ -952,6 +1008,10 @@ def launch_v4_pipeline(
         if reference_options is not None
         else None
     )
+    # F3-02：显式候选 ID（无则 None）与模式是任务请求数据；manifest 只落盘
+    # 这些非秘密 ID/布尔值，不包含任何凭证、端点或完整快照绑定。Celery 消息
+    # 只传 job_id + run_token，worker 启动时按本地注册表重建绑定并沿用请求 ID。
+    requested_judges = list(judge_providers) if judge_providers else None
     # 落盘参数快照（供进程重启后按原参数继续执行）；必须在入队之前完成，
     # 保证 POST 返回时 manifest 已存在。
     manifest_params = {
@@ -959,7 +1019,7 @@ def launch_v4_pipeline(
         "publisher_path": _rel_path(job_dir, publisher_path),
         "subscriber_path": _rel_path(job_dir, subscriber_path),
         "trace_dir": _rel_path(job_dir, trace_dir),
-        "judge_providers": list(judge_providers),
+        "judge_providers": requested_judges,
         "use_mock_llm": use_mock_llm,
         "controller_profile": controller_profile,
         "no_refine": no_refine,
@@ -993,7 +1053,7 @@ def launch_v4_pipeline(
     job_scheduler.submit(job, functools.partial(
         run_v4_pipeline_thread,
         job, job_dir, hlr_path, publisher_path, subscriber_path, trace_dir,
-        judge_providers, use_mock_llm, controller_profile, no_refine, hlr_schema,
+        requested_judges, use_mock_llm, controller_profile, no_refine, hlr_schema,
         reference_options=normalized_ref_options,
         attachment_snapshots=attachments_snapshot if normalized_ref_options is not None else None,
         main_snapshot=main_snapshot,

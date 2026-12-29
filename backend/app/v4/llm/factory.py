@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import os
-from typing import Protocol, TypedDict
+from typing import Any, Protocol, TypedDict
 
+from app.model_registry import ClientBinding, LEGACY_DEFAULT_MODELS
 from app.runtime_context import current_runtime
 from app.v4.llm.thinking import thinking_enabled
 
@@ -15,11 +16,8 @@ MAX_TOKEN_CAP = 16384
 
 # 各 provider 的默认模型名（.env 未配置对应 *_MODEL 时生效）。
 # 运行时模型设置页也复用该表，避免两处 fallback 漂移。
-DEFAULT_MODELS = {
-    "deepseek": "deepseek-v4-flash",
-    "minimax": "MiniMax-M2.5",
-    "qwen": "qwen3.6-35b-a3b",
-}
+# 旧标识缺省值统一来自中立注册表，兼容旧调法不变。
+DEFAULT_MODELS = dict(LEGACY_DEFAULT_MODELS)
 
 
 class ChatResponse(TypedDict):
@@ -33,8 +31,12 @@ class ChatResponse(TypedDict):
 class LLMClient(Protocol):
     """Unified LLM call interface. All providers implement this."""
 
-    def chat(self, messages: list[dict], **kwargs) -> ChatResponse:
-        """Send messages and return content + usage info."""
+    def chat(self, messages: list[dict], cancel: Any = None, **kwargs: Any) -> ChatResponse:
+        """Send messages and return content + usage info.
+
+        ``cancel`` is an optional reserved keyword for the F3-03 cooperative
+        cancellation token; F3-01 implementations accept and ignore it.
+        """
         ...
 
 
@@ -95,16 +97,67 @@ def llm_connect_timeout_seconds() -> float:
     return _env_float("LLM_CONNECT_TIMEOUT", 5.0)
 
 
-def get_llm(provider: str = "deepseek") -> LLMClient:
-    """Create an LLM client by provider name.
+def _build_bound_client(binding: ClientBinding) -> LLMClient:
+    """Instantiate the client described by a process-local registry binding.
 
-    Supported providers: deepseek, minimax, qwen
+    The stable instance id becomes ``PROVIDER`` so token usage and stream
+    selection are attributed per configured instance, not merely per vendor.
+    Credentials/URL only flow into the client instance; errors never echo them.
+    """
+    from app.v4.llm.compatible_client import AuthenticationError, CompatibleClient
 
-    USE_MOCK_LLM=1 overrides all providers and returns MockLLMClient.
+    adapter = getattr(binding, "adapter", None)
+    instance_id = getattr(binding, "model_id", None) or getattr(binding, "id", None)
+    api_key = getattr(binding, "api_key", "") or ""
+    base_url = getattr(binding, "base_url", "") or ""
+    model = getattr(binding, "model", "") or ""
+    thinking = bool(getattr(binding, "thinking", False))
+    if not api_key.strip():
+        raise AuthenticationError(
+            f"API key is not configured for model {instance_id!r}. "
+            "Check the local model registry configuration or set USE_MOCK_LLM=1 for offline development."
+        )
+
+    default_timeout = llm_timeout_seconds()
+    kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model,
+        "default_timeout": default_timeout,
+        "thinking": thinking,
+        "provider": instance_id,
+    }
+    if adapter == "deepseek":
+        from app.v4.llm.deepseek_client import DeepSeekClient
+        return DeepSeekClient(**kwargs)
+    if adapter == "qwen":
+        from app.v4.llm.qwen_client import QwenClient
+        return QwenClient(**kwargs)
+    if adapter == "minimax":
+        from app.v4.llm.minimax_client import MiniMaxClient
+        return MiniMaxClient(**kwargs)
+    if adapter == "compatible":
+        return CompatibleClient(**kwargs)
+    raise ValueError(
+        f"Unknown model adapter: {adapter!r}, available: deepseek, minimax, qwen, compatible"
+    )
+
+
+def get_llm(provider: str = "deepseek", *, binding: ClientBinding | None = None) -> LLMClient:
+    """Create an LLM client by provider name or resolved registry binding.
+
+    Legacy call ``get_llm("deepseek")`` keeps the original env-driven client
+    construction for deepseek/minimax/qwen. Passing ``binding=`` builds the
+    configured instance (including the standard ``compatible`` adapter) and
+    tags usage with the instance id. USE_MOCK_LLM=1 overrides both paths and
+    returns MockLLMClient.
     """
     if use_mock_llm():
         from app.v4.llm.mock_llm import MockLLMClient
         return MockLLMClient()
+
+    if binding is not None:
+        return _build_bound_client(binding)
 
     default_timeout = llm_timeout_seconds()
 

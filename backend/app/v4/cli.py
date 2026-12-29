@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +24,44 @@ from app.v4.doc_generators.diff_report_excel_generator import (
     generate_consistency_report,
     generate_consensus_report as generate_consensus_word,
 )
+
+
+def _build_cli_run_snapshot(
+    requested_judges,
+    *,
+    use_mock_llm=None,
+    registry=None,
+    runtime_settings=None,
+    degradation_config=None,
+):
+    """Build the frozen TaskModelSnapshot for a CLI reverse-analyze run (F3-02).
+
+    CLI already runs with process env configuration; the snapshot copies the
+    effective models/roles/policy into the task thread context without writing
+    any env var. ``registry`` / ``runtime_settings`` / ``degradation_config``
+    are injection points for isolated external tests.
+    """
+    from app.model_registry import load_registry
+    from app.model_snapshot import build_run_snapshot
+    from app.runtime_settings import get_runtime_settings
+    from app.v4.degradation.config import DegradationConfig
+
+    reg = load_registry() if registry is None else registry
+    settings = (
+        get_runtime_settings(registry=reg) if runtime_settings is None else runtime_settings
+    )
+    config = DegradationConfig.from_env() if degradation_config is None else degradation_config
+    if use_mock_llm is None:
+        mock = os.getenv("USE_MOCK_LLM", "0") == "1"
+    else:
+        mock = bool(use_mock_llm)
+    return build_run_snapshot(
+        reg,
+        requested_judges=requested_judges,
+        runtime_settings=settings,
+        mock=mock,
+        degradation_config=config,
+    )
 
 
 def _parse_eoicd(
@@ -233,17 +272,38 @@ def _cmd_reverse_analyze(args: argparse.Namespace) -> None:
     refine = (profile.profile_id == "rpdu") and (
         not getattr(args, "no_refine", False)
     )
-    result = run_reverse_pipeline(
-        hlr=hlr_path,
-        eoicd_json=eoicd_json,
-        publisher=publisher,
-        subscriber=subscriber,
-        output_dir=output_dir,
-        job=job,
-        trace_dir=trace_dir,
-        profile=profile,
-        refine=refine,
-    )
+    # F3-02：CLI 任务请求数据 = 显式候选 ID（无则 None）+ 模式；真正开始时构造
+    # 冻结快照并绑定到本线程 RuntimeContext，不临时改任何全局 env。
+    from app.model_registry import InvalidModelConfig, InvalidModelSelection
+    from app.runtime_context import RuntimeContext, bind_runtime, restore_runtime
+
+    requested_judges = getattr(args, "judge_providers", None)
+    requested_mock = getattr(args, "use_mock_llm", None)
+    prev_runtime = bind_runtime(RuntimeContext(use_mock_llm=requested_mock))
+    try:
+        try:
+            snapshot = _build_cli_run_snapshot(
+                requested_judges, use_mock_llm=requested_mock
+            )
+        except (InvalidModelConfig, InvalidModelSelection) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        bind_runtime(
+            RuntimeContext(use_mock_llm=requested_mock, model_snapshot=snapshot)
+        )
+        result = run_reverse_pipeline(
+            hlr=hlr_path,
+            eoicd_json=eoicd_json,
+            publisher=publisher,
+            subscriber=subscriber,
+            output_dir=output_dir,
+            job=job,
+            trace_dir=trace_dir,
+            profile=profile,
+            refine=refine,
+        )
+    finally:
+        restore_runtime(prev_runtime)
     if result.errors:
         for e in result.errors:
             print(f"  Error: {e}", file=sys.stderr)
@@ -373,6 +433,22 @@ def main() -> None:
         "--no-refine",
         action="store_true",
         help="RPDU 专属：关闭 refine 后处理（过滤/补采），与最初版行为对齐做 A-B 对照",
+    )
+    p_ra.add_argument(
+        "--judge-providers",
+        nargs="+",
+        default=None,
+        metavar="MODEL_ID",
+        help=(
+            "显式裁判候选实例 ID（空格分隔；缺省=本地模型注册表中全部可用裁判）。"
+            "未知/禁用/非裁判/未配置的实例会被拒绝，不回退到其他集合。"
+        ),
+    )
+    p_ra.add_argument(
+        "--use-mock-llm",
+        action="store_true",
+        default=None,
+        help="本次运行强制使用 mock 模型（缺省继承环境变量 USE_MOCK_LLM）",
     )
 
     # generate-word

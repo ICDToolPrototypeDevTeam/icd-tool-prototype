@@ -55,6 +55,9 @@ services:
       - '8000:8000'
     volumes:
       - ./backend/output:/app/output
+      # 本地模型注册表（直接配置 api_key/model/url，可能含真实凭证）：
+      # 只读挂载宿主本地文件，不写进镜像或 compose environment。
+      - ./backend/models.yaml:/app/models.yaml:ro
     env_file:
       - path: ./backend/.env
         required: false
@@ -92,6 +95,9 @@ services:
     volumes:
       # 与 API 共享输出卷：job.json / job.log / 产物都落在这里
       - ./backend/output:/app/output
+      # 本地模型注册表（直接配置 api_key/model/url，可能含真实凭证）：
+      # Worker 独立进程同样只读挂载，不写进镜像或 compose environment。
+      - ./backend/models.yaml:/app/models.yaml:ro
     env_file:
       - path: ./backend/.env
         required: false

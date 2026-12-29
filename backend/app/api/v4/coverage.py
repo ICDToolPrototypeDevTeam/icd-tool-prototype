@@ -5,7 +5,12 @@ ADR-001 Issue A：
 - multipart 字段：hlr_word_file 必填；publisher/subscriber 二选一；traceability_files 可选；
 - judge_providers / use_mock_llm 由前端可选；use_mock_llm 由 runner 在本任务线程内
   绑定运行上下文（见 app/runtime_context.py；不写进程 env，支持并发任务）；
-- 仅校验文件扩展名 / 白名单 provider；不做深度字段解析（V4 pipeline 内部自检）。
+- F3-02：judge_providers 缺省（None）表示由本地注册表选默认全部可用裁判；显式
+  提交时必须是已注册、启用、具备 judge 角色且（真实模式）已配置密钥的实例 ID
+  子集（mock 模式接受已声明启用的裁判）。未知/禁用/非裁判/未配置一律在创建任务
+  前返回 422，绝不悄悄回退到其他集合；不再使用固定三家白名单。任务请求只带
+  非秘密候选 ID 与模式，绑定由执行开始时构建的任务快照在本地解析。
+- 仅校验文件扩展名 / 所选项；不做深度字段解析（V4 pipeline 内部自检）。
 """
 from __future__ import annotations
 
@@ -30,8 +35,10 @@ from app.auth.deps import current_user
 from app.auth.models import User
 from app.auth.security_levels import VALID_SECURITY_LEVELS, security_levels_label
 from app.job_manager import job_manager
+from app.model_registry import InvalidModelConfig, InvalidModelSelection, load_registry
 from app.task_quota import QuotaExceeded, ensure_can_submit, submission_slot
 from app.v4.config import get_output_root
+from app.v4.llm.factory import use_mock_llm as mock_mode_enabled
 from app.v4.hlr_schema_store import (
     SchemaNotFoundError,
     SchemaValidationError,
@@ -57,8 +64,50 @@ from app.v4.reference_integration.options import (
 
 router = APIRouter()
 
-# ADR-001 §2 校验白名单
-ALLOWED_JUDGE_PROVIDERS = {"deepseek", "minimax", "qwen"}
+
+def _resolve_requested_judges(
+    judge_providers: Optional[list[str]],
+    use_mock_llm: Optional[bool],
+    *,
+    registry=None,
+) -> Optional[list[str]]:
+    """Validate explicit judge candidate ids BEFORE creating any job/task dirs.
+
+    - ``None`` / empty list -> ``None`` (no explicit selection; the task snapshot
+      resolves the default set of available judge instances from the registry).
+    - Non-empty explicit list -> must be a non-empty subset of registered,
+      enabled, judge-capable instances (real mode additionally requires a local
+      API key); invalid input raises HTTP 422 and never falls back to another set.
+    - Mock mode accepts declared enabled judges without credentials and never
+      invents undeclared models.
+    - A deployment with no available judge at all (default request, not mock)
+      also fails clearly with 422 before a job directory is created.
+    """
+    requested = list(judge_providers) if judge_providers else None
+    try:
+        reg = load_registry() if registry is None else registry
+    except InvalidModelConfig as exc:
+        # Registry errors are sanitised (no keys/URLs); server-side config problem.
+        raise HTTPException(status_code=503, detail=f"模型注册表配置无效: {exc}") from None
+    if use_mock_llm is not None:
+        mock = bool(use_mock_llm)
+    else:
+        # No RuntimeContext is bound in the API request thread -> env fallback
+        # (same semantics as app.v4.llm.factory.use_mock_llm()).
+        mock = bool(mock_mode_enabled())
+    try:
+        if requested is not None:
+            reg.select_judges(requested, mock=mock)
+        elif not reg.enabled_judge_ids(mock=mock):
+            raise InvalidModelConfig(
+                "no available judge model: configure at least one enabled judge instance "
+                "with a non-empty api_key in the local model registry, or enable mock mode"
+            )
+    except (InvalidModelSelection, InvalidModelConfig) as exc:
+        raise HTTPException(status_code=422, detail=f"judge_providers: {exc}") from None
+    return requested
+
+
 # Issue #74: HLR file extensions come from the parser factory. New
 # parsers registered in ``parsers/hlr_parser_factory.py`` are accepted
 # here without changing the API surface.
@@ -360,7 +409,9 @@ async def coverage_analysis(
     attachment_files: list[UploadFile] = File(default=[]),
     # Mock 仅由 .env 的 USE_MOCK_LLM 控制；此字段仅作显式覆盖（None = 不动 env）
     use_mock_llm: Optional[bool] = Form(None),
-    judge_providers: list[str] = Form(default_factory=lambda: ["deepseek"]),
+    # F3-02：缺省 None = 未显式指定（快照默认全部可用裁判）；显式提交必须为
+    # 已注册可用 judge 实例子集（见 _resolve_requested_judges），不再默认 deepseek。
+    judge_providers: Optional[list[str]] = Form(None),
     enable_traceability_prefilter: bool = Form(False),
     controller_profile: Optional[str] = Form(None),
     no_refine: bool = Form(False),
@@ -433,13 +484,9 @@ async def coverage_analysis(
                     ),
                 )
 
-    if judge_providers:
-        for p in judge_providers:
-            if p not in ALLOWED_JUDGE_PROVIDERS:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"judge_providers: unsupported provider '{p}'; allowed: deepseek, minimax, qwen",
-                )
+    # 显式候选 ID 在创建任务目录之前按本地模型注册表校验（未知/禁用/非裁判/
+    # 未配置/mock 模式下未声明的模型 → 422，不回退到默认集合）。
+    requested_judges = _resolve_requested_judges(judge_providers, use_mock_llm)
 
     # —— 引用解析增强：严格选项/逐附件权限校验（在创建任务目录之前）——
     reference_options_submitted = not (
@@ -683,7 +730,7 @@ async def coverage_analysis(
         'EoICD 订阅方文件': sub_path.name if sub_path else '未提供',
         '追溯文件数': len(traceability_files),
         '评审模型': '、'.join(
-            catalog.model_label(item) for item in (judge_providers or [])
+            catalog.model_label(item) for item in (requested_judges or [])
         ) or '未指定',
         '模拟模式': (
             '跟随系统配置' if use_mock_llm is None else ('开启' if use_mock_llm else '关闭')
@@ -707,7 +754,7 @@ async def coverage_analysis(
                 publisher_path=pub_path,
                 subscriber_path=sub_path,
                 trace_dir=trace_dir,
-                judge_providers=judge_providers,
+                judge_providers=requested_judges,
                 use_mock_llm=use_mock_llm,
                 controller_profile=controller_profile,
                 no_refine=no_refine,

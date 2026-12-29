@@ -10,7 +10,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
 from app.job_manager import JobStatus
 
@@ -369,26 +369,71 @@ class V4HistoryDeleteResponse(BaseModel):
 # ============================================================================
 
 
-class V4ModelSettingsUpdate(BaseModel):
-    """PUT /api/v4/settings 请求体：三个模型名全量提交。
+class V4ModelOverrideUpdate(BaseModel):
+    """PUT /api/v4/settings 的单个模型实例更新（F3-02 动态形式）。
 
-    ``str_strip_whitespace`` 先去空格再校验长度，避免「只输空格」通过
-    ``min_length``；落盘前 ``runtime_settings`` 还会再做一次同样的校验。
-    三个思考开关可省略：省略表示保留当前生效值，兼容旧前端 / 旧脚本。
+    只允许 ``model`` 与 ``thinking`` 两个非秘密字段。字段类型严格：
+    ``model`` 必须是非空字符串（先去首尾空格再校验长度，与旧模型名契约一致），
+    ``thinking`` 必须是布尔值；显式 ``null`` / 数字 / 字符串均在路由层返回 422。
+
+    ``extra="allow"`` 不是放行未知字段：路由会检查 ``model_extra``，发现任何
+    其他字段（包括 ``api_key`` / ``url`` / ``base_url`` 等）都会显式返回 422，
+    且不会在错误消息中回显提交值。这样可避免 FastAPI 默认校验错误把调用方
+    误填的密钥原样回显到响应中。
     """
 
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="allow")
 
-    deepseek_model: str = Field(min_length=1, max_length=200)
-    minimax_model: str = Field(min_length=1, max_length=200)
-    qwen_model: str = Field(min_length=1, max_length=200)
+    model: Optional[StrictStr] = Field(default=None, min_length=1, max_length=200)
+    thinking: Optional[StrictBool] = None
+
+
+class V4ModelSettingsUpdate(BaseModel):
+    """PUT /api/v4/settings 请求体：旧三模型契约（全量）或动态 ``models`` 更新。
+
+    - 旧前端 / 旧脚本：提交 ``deepseek_model / minimax_model / qwen_model`` 三个
+      模型名（必填）与可省略的思考开关；省略的开关保留当前生效值。仍与改动前
+      一致，只映射到旧三个模型实例。
+    - 新动态形式：只提交 ``{"models": {"<实例ID>": {"model": ..., "thinking": ...}}}``，
+      可只更新其中一个字段。两种形式不能混用，否则 422。
+    - 未知字段（顶层或 ``models`` 条目内）由路由显式拒绝为 422，不静默忽略，
+      防止借设置接口新增密钥/端点字段。``extra="allow"`` 仅用于让路由给出
+      不含提交值的统一错误（见 :class:`V4ModelOverrideUpdate`）。
+    """
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="allow")
+
+    deepseek_model: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    minimax_model: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    qwen_model: Optional[str] = Field(default=None, min_length=1, max_length=200)
     deepseek_thinking: Optional[bool] = None
     minimax_thinking: Optional[bool] = None
     qwen_thinking: Optional[bool] = None
+    # F3-02：按注册实例 ID 的动态非秘密更新（可省略）
+    models: Optional[dict[str, V4ModelOverrideUpdate]] = None
+
+
+class V4ModelOption(BaseModel):
+    """单个已声明模型的公开元数据（不含密钥、URL 或主机）。"""
+
+    id: str
+    display_name: str
+    adapter: str
+    model: str
+    default_model: str
+    roles: list[str]
+    thinking: bool
+    thinking_supported: bool
+    thinking_default: bool
+    max_concurrency: Optional[int] = None
+    enabled: bool
+    configured: bool
+    status: str
+    overridden: dict[str, bool]
 
 
 class V4ModelSettings(BaseModel):
-    """GET/PUT /api/v4/settings 响应：当前生效值 + 是否自定义 + 保存时间。"""
+    """GET/PUT /api/v4/settings 响应：旧字段兼容 + 动态模型列表。"""
 
     deepseek_model: str
     minimax_model: str
@@ -401,6 +446,8 @@ class V4ModelSettings(BaseModel):
     customized: bool = False
     # 仅 customized=True 时有值（ISO 8601，带 +08:00 偏移）
     updated_at: Optional[str] = None
+    # F3-02：已声明模型的非秘密公开元数据（含当前有效值/角色/思考/adapter/状态）
+    models: list[V4ModelOption] = Field(default_factory=list)
 
 
 # ============================================================================

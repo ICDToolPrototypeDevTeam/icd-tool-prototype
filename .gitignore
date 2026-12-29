@@ -4,6 +4,10 @@
 .env.*
 !.env.example
 
+# Local model registry (direct api_key/model/url config; may hold real credentials).
+# Only backend/models.example.yaml (obvious placeholders) is tracked.
+backend/models.yaml
+
 # Claude local settings
 .claude/settings.local.json
 .claude/skills/weekly-report/
