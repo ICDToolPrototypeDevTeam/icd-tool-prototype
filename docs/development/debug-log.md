@@ -4216,3 +4216,62 @@ verified
 
 1. 本次验收范围是 Python 3.11 导入、镜像重建、服务启动与健康检查；未执行真实模型调用或完整分析任务。启动日志提示当前没有活跃授权管理员，这是账号初始化事项，不是本次启动失败的原因；是否补充配置由用户决定。
 2. 本地 Python 3.14 不能替代项目交付镜像 Python 3.11 的兼容性验证；本次未新增工程内测试脚本，证据保留在工程外。
+
+### BUG-20261230-002：裸协议词被当作单元格引用，且真实外部文件未附被一概强制阻断
+
+#### 状态与关联
+
+- 状态：已实施并经离线专项、外部回归、HEAD 对照及两件已授权真实任务产物只读回放验证；**未重跑真实模型，未改写旧任务结果，未提交或部署**。
+- 发现日期：2026-12-30，用户反馈反向结果大量待确认、没有已覆盖项；经用户授权只诊断两个指定任务目录并批准两层修正。
+- 关联：ADR-017；引用检测 `backend/app/v4/references/detection.py`、引用集成 `backend/app/v4/reference_integration/{gap_semantics,units,aggregate,prompt_section,report_view,report_sheet}.py`。测试、回放脚本与证据全部在工程外 `C:/tmp/icd_ref_fix/`。
+
+#### 问题现象与根因
+
+1. **假引用污染**：任务 `48285870-cb4f-4a0b-b67f-404127e4d2ae`（16 条需求）旧最终为不一致 5／待确认 7／无匹配 4／已覆盖 0。旧检测把协议名或 Label 裸词误报为 `cell_range`，共 31 个伪引用分布于 11 条需求；7 条待确认中 6 条有该污染，原始投票中本有 covered，却被规范化缺失缺口、低星复查或最终门控压低。余下 1 条需确认是独立匹配/候选问题。旧算法用宽泛 `[A-Z]{1,3}\d+` 捕单格坐标，不验证是否真的在说电子表格。
+2. **真引用过度阻断**：任务 `befa9e19-8d45-4ae5-a51f-d45b0a233c41`（10 条需求）旧最终为不一致 8／待确认 2／无匹配 0／已覆盖 0。6 条确有规范性的外部文件引用，原因 `MISSING_TARGET_FILE`；无附件使解析结果 `missing`、`critical_unresolved=true`。两条旧待确认的原始裁判中，有明确认定技术属性与 EoICD 一致却仅因“强制缺口”投 needs_review，也有原始 covered 票；但 units 把该缺失写入模型/报告强制缺口与 critical，aggregate 对任何原始 needs_review 保持保守，已覆盖被过度压低。另一方面该任务的 8 条不一致是真实技术矛盾，其中后续复查也维持不一致；不能为增加已覆盖数而屏蔽。
+
+#### 修复方案
+
+1. **层一，只修坐标语法边界**：在 `detection.py` 保持原坐标模式与其他检测不变，单格坐标另需真实语境：前/后文显式 `单元格`/`cell`、命名工作表/工作簿地址或 `Sheet!A1` 形式；冒号范围仍按本身明确语法。同一显式单元格或工作表语境修饰的并列坐标逐项保留（包括中英文顿号/逗号、和/及/以及/或/或者、Oxford comma `A1, B2, and C3`、至/到/to/through 等自然范围连接）；`Excel中A1和B2`、`读取SheetData中的D24和E25`、`从Sheet1!取A1和B2`均不丢后续坐标。带引号名称允许 `!` 前后普通空格及 `!` 后取值动作（`'My Sheet'! A1`、`'工作表配置'! B2`）。未加引号的空格/动作形式最终按以下结构边界处理（完整规则见 ADR-017 D1）：
+   - **英文显式前缀**：`sheet`/`worksheet`/`workbook` 单复数左侧不紧接 ASCII 标识符字符，且直接跟随结构化后缀；后缀首字符为数字、下划线、大写 ASCII 字母或汉字，或以 `.`、`-` 等连接符起始。显式结构化名称允许 `!` 前后普通空白（含制表符）及 `!` 后的取值动作（`Sheet1 ! A1`、`Workbook__Config ! A1`、`workbook配置 ! A1`、`Sheet1 !取 A1`）。下划线属于标识符名称材料，单独的尾随下划线也有效（`Sheet_! A1`、`Workbook_! A1`、`Workbook_.-! A1`，含取值动作和紧贴形式）；点/横线只有标点而无名称字符时拒绝（`sheet...! A1`、`workbook--! A1`）。ASCII 字母/数字起步且尚未经显式连接符转成混写的名称保持 ASCII 结构，只有 `.`、`_`、`-` 显式分隔后才可直接续写中文（`Sheet1_说明! A1`、`WorkbookConfig_说明! A1`、`Workbook_Config_说明! A1`）；前导连接符或下划线后进入 ASCII 标识符也适用同一边界，`Workbook_Config显示! A1`、`Workbook-Config显示! A1` 不拆表名；分隔符后直接接汉字仍可识别（`Workbook-配置! A1`），首个汉字之后的混写尾部是保守边界。无分隔的汉语谓语 `Sheet1显示! A1`、`Workbook1表明! A1`、`WorksheetConfig显示! A1` 不并入表名，与中文显式前缀采用同一通用结构边界。汉字起始后缀仍支持（`workbook配置! A1`、`workbook配置!取 A1`、`Workbook配置! A1`）；`SheetData! D24`、`Workbook__Config! A1`、`workbook._Config! A1` 等结构化写法保留。完整普通词 `not a sheet! A1` 及其他英文词内嵌 `factsheet! A1` 不识别；完整英文复数 `sheets`/`workbooks`/`worksheets`（大小写不限）直接接空白、`!` 或取值动作时，不许可选复数词尾回溯成区分大小写的大写 `S` 名称后缀，`SHEETS! A1`、`Those are WORKSHEETS! A1`、`SHEETS ! A1`、`SHEETS!取 A1`、`sheetS! A1` 均拒绝；完整复数后仅跟由 `.`/`-` 构成的纯标点串再接可选空白和 `!`（如 `SHEETS...! A1`、`SHEETS--! A1`、`WORKBOOKS...! A1`、`SHEETS... ! A1`、`workbookS...! A1`）同样是普通词边界，不能把点横线当后缀名称材料；下划线仍属真实标识符材料。确有后续真实名称材料或下划线的 `SHEETSeries! A1`、`SHEETS1! A1`、`SHEETS_Config! A1`、`SHEETS_! A1`、`SHEETS...Config! A1` 仍保留。全小写 `sheetdata! A1` 不满足显式后缀边界，紧贴的单数 `Sheet!A1` 仍走通用结构化规则；这是不用词表区分普通英文名词/复数与表名的保守取舍，引号可明示名为复数的表。
+   - **中文显式前缀**：固定 `工作表`/`工作簿`/`数据表`，不再把任意以 `表` 结尾的文本当表名（`填表! A1`、`请填写下表! A1` 拒绝）。裸前缀只在短语起始或空白/标点后（`数据表! A1`、`请核对：工作表! B2`），不把中文词或动词末尾截出 `读取工作表! A1`、`非工作表! A1`。带后缀时以 ASCII 字母/数字/下划线开头（`工作表Config_v2! B2`、`数据表_v2! A1`、`数据表2!取 A1`、`工作簿v2! A1`），显式结构化名称允许 `!` 前后普通空白及 `!` 后取值动作（`数据表2 ! A1`、`工作表Config ! B2`、`工作表Config\t!\tB2`）。ASCII 字母/数字起步的后缀保持 ASCII 结构，只有 `.`、`_`、`-` 显式分隔后才可直接续写中文，例如 `工作表Config_配置! B2`、`数据表2_配置! A1`。无分隔汉语谓语 `数据表2表明! A1`、`数据表2显示! A1`、`工作表1显示! B2`、`工作表Config显示! B2` 不拆为表名；前导连接符/下划线后进入 ASCII 标识符也适用同一边界，`工作表_Config显示! B2`、`工作表-Config显示! B2`、`工作表.Config显示! B2` 拒绝，而 `工作表_配置! B2`、`工作表-配置! B2` 这类分隔符后直接接汉字或 `Workbook_Config_说明! A1` 可识别，首个汉字后的混写尾部保留为保守边界。下划线是名称材料，单独的 `工作表_! B2`、`工作表_.-! B2` 有效，点/横线纯标点后缀 `数据表...!`、`工作簿--!` 仍拒绝。普通连续汉语 `试验数据表明! A1`、`工作表明! A1`、`数据表显示! A1`、`数据表还显示! A1` 不拆词；纯中文追加名称 `工作表配置! B2` 无分隔时也不再强认，改用引号 `'工作表配置'! B2`、ASCII 后缀 `工作表Config! B2` 或原有 `工作表配置中的 B2` 语境。
+   - **其余通用名称**：未加引号的无关键字结构化名称保留紧贴 `!` 的写法（`配置2!B2`、`参数_2!A1`、`Sheet!A1`），不支持 `!` 前普通空白（`配置2 ! A1消息`、`参数Config ! A1消息` 拒绝），纯中文裸词 `注意!A1`/`注意!取A1` 仍不单独作表名证据，引号可显式标注。通用名适用同一 ASCII 结构边界：ASCII 标识符后不无分隔吞入汉语谓语，紧贴的 `配置2表明!A1消息`、`参数2显示!B2消息` 不生成坐标；前导连接符/下划线后进入 ASCII 标识符也相同，`配置_Config显示!A1消息`、`参数-Config显示!B2消息` 拒绝，而 `配置_配置!A1`、`参数_2!A1`、含下划线或真实 ASCII 材料的尾部保留，混写中文须显式分隔、分隔符后直接接汉字或用引号，首个汉字后保留保守边界。完整英文复数关键词（大小写不限）在通用紧贴路径即使直接连接 `!` 或取值动作也不作为名称，`sheets!A1`、`Sheets!取 A1消息`、`SHEETS!取 A1消息` 拒绝；后接纯点/横线再 `!` 的 `sheets...!A1`、`workbooks...!A1`、`worksheets--!A1`、`sheets--!取 A1`、`Sheets...!取 A1` 也拒绝。整词守卫只在英文标识符起始边界生效，不把正则搜索从词中间的 `HEETS` 等后缀误当通用名称；下划线（`SHEETS_!`）或点横线后有真实名称材料（`sheets...Config!取 A1`）及引号继续支持。保留带汉字前缀的通用混合名称（如 `这些sheets...!取 A1`），这是 `[Han]+` 通用名称既有保守取舍，可能仍有自然语言歧义，不宣称零误报。`Warning! A1`、`ALERT! A1消息` 不按坐标语境处理。没有 `A429`、`L30`、警告词、业务词或协议名黑名单。
+2. **层二，缺失来源与实质核验分道**：新增 `gap_semantics.py` 统一中性文案/安全读取。`units.py` 仅在无结果/引用警告、来源行完整且无其他缺口，且全部未决显式引用仅 `MISSING_TARGET_FILE` 时标记 `provenance_only_missing`：只有来源缺失时原始 `status` 保留为 `missing`；若同一结果另有已核实的规范引用，解析器原本会标为 `partial`，该事实原样保留，已核实证据照常投影，不再把该混合情形追加为 `PARTIAL`/`UNRESOLVED` 阻断；引用自身为部分提取等真实部分状态仍拒绝放宽。未附目标若是 explanatory/referential 非规范引用，结果级状态按其原有汇总口径保留 `none`（仅此类引用）或 `resolved`（另有已核实规范引用），同样仅作中性来源说明。不写模型/报告阻断 gaps、不置 critical，另存 `provenance`/`provenance_codes`。混合来源、内容/行缺失、部分提取、其他原因、警告、权限限制均走旧严格门控。`aggregate.py` 合并时保留各上下文实质条件并仅在全体纯来源且无其他阻断时保留标记；原始模型/采用状态、投票与统计口径不改。
+3. **共享裁判语义**：`prompt_section.py` 为含来源说明的上下文追加独立【非阻断来源说明】与政策段；反向初判、低星复查、共识（含重跑共识）已经共用该渲染器，未见相冲突的基础提示词。背景/出处提及不阻断；明确采用的技术断言若可由本次权威 EoICD 与已确认证据独立核实且无矛盾，来源缺失只作说明；必须依赖缺失内容才能核验的实质断言仍保留真实缺口并 needs_review；已证实矛盾优先 inconsistent，其他强制缺口/警告/失败照旧。来源说明本身不能使状态变 covered。
+4. **报告分离**：`report_view.py`/`report_sheet.py` 将中性【非阻断来源说明】从阻断 `gap_detail`、`gaps`、`critical_unresolved`、`has_gap`、gap_count 分离，保留 `provenance` 信息供格式化和引用说明展示；同时有真实阻断时两部分均保留。纯来源上下文的新增安全摘要可选 `provenance_count` 只作说明，旧字段含义与旧无来源输出兼容；未改前端或 API 路由/请求结构。
+
+#### 修改文件
+
+- 生产：`backend/app/v4/references/detection.py`；新增 `backend/app/v4/reference_integration/gap_semantics.py`；修改同目录 `units.py`、`aggregate.py`、`prompt_section.py`、`report_view.py`、`report_sheet.py`。
+- 文档：新增 `docs/decisions/ADR-017-区分引用来源说明与实质核验缺口.md`，同步本记录、`CHANGELOG.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`。
+- 未修改匹配、解析器、模型提示 `.md`、投票/采用/复查阈值、真实配置或运行时产物；无仓库内测试文件新增；无删除文件。
+
+#### 验证方式
+
+在 `backend` 下设 `PYTHONPATH=.`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`，使用本机 Python 3.14.5 的 `unittest`（本机无 pytest），全部输出落盘工程外：
+
+```text
+python C:/tmp/icd_ref_fix/test_detection_cell_context.py
+python C:/tmp/icd_ref_fix/matrix_final12.py
+python C:/tmp/icd_ref_fix/test_reference_provenance_policy.py
+python C:/tmp/icd_ref_fix/probe_detection_replay.py
+python C:/tmp/icd_ref_fix/probe_actual_provenance.py
+python -m unittest reference_tests.b.test_aggregate_gate reference_tests.b.test_report_view reference_tests.b.test_units_keys reference_tests.b.test_review_fixes reference_tests.b.test_reference_summary_wiring reference_tests.b.test_options_attachments reference_tests.test_resolver_inheritance reference_tests.test_inherited_evidence reference_tests.test_inheritance_report reference_tests.test_section_inheritance reference_tests.b.test_inherited_match_clues
+```
+
+外部基线回归逐模块执行 `python <C:/tmp/icd_a1_tests 或 C:/tmp/icd_inherited_step1_tests 下的脚本>`；四失败模块以 `git archive HEAD backend/app` 解出到 `C:/tmp/icd_ref_fix/head_baseline`，配原参考测试在独立副本复跑作对照。静态检查 `git diff --check`。
+
+#### 验证结果
+
+1. 专项最终结果：坐标语境 19 项通过（`final12_detection.log`；含中英文并列单元格列表、工作表/工作簿语境下的列表与自然范围、带引号与受约束空格表名、连续/混合连接符、数字/ASCII 结构化后缀、尾随下划线及真实名称材料保留、ASCII/连接符起步后无分隔汉语谓语拒绝、完整英文复数及纯标点边界拒绝、警告感叹句与普通连续汉语负例、原有冒号范围/尖括号抑制）；补充边界矩阵 216 例零失败（`matrix_final12.py` → `matrix_final12.log`；含文档全部示例、历次评审补充边界及既有冒号范围回归）。独立复审最终只读核验 `detection.py` SHA256 `8ac169e9…`：19 项全绿、216 例零失败，确认纯点/横线、空白/tab、混合点横线及动作绕过已关闭，合法下划线、真实 ASCII 材料、引号及既有正例保留；给出“本轮要求的显式表名前缀守卫、其直接绕过/回归及已授权测试范围内 scoped clean”。保留的中文前缀通用名称、含下划线/真实材料尾部仍可能按名称识别，是明确的保守取舍，不宣称自然语言零歧义。需如实记录：核心初始实现及最早一轮独立复审后的首批修订并非全部测试先行，其后才补齐失败复现并持续按 RED→GREEN 收敛；`red_detection_refinements.log` 的 5 个失败子例（Oxford/中文逗号加连词、数字中文表名）与 `red_detection_alternative.log` 的 3 个失败子例（中文“或/或者”）修正后，11 项中间版通过；`final5_detection.log` 后独立复审又报普通空格表名漏检及 `注意!A1` 类误报，`red_detection_review2.log` 9 个失败子例先复现，修订后 `final6_detection.log` 的 13 项通过。随后复审直接复现任意 `…表!`/无边界英文前缀误报（如 `填表! A1`、`not a sheet! A1`）及 `数据表_v2! A1` 类空格漏检：`red_detection_review3.log` 11 个失败子例，收窄显式前缀至 `final6`；下一轮复审复现 `数据表明!`/`工作表明!` 等连续汉语误报及 `Workbook__Config! A1`、`workbook._Config! A1` 等连接符空格漏检：`red_detection_review4.log` 14 个失败子例，修订为 `final7_detection.log` 14 项通过；随后自查发现放宽连接符会把 `sheet...! A1`/`工作簿--! A1` 及中文动词内嵌 `读取工作表! A1` 再次误认，先落入 `red_detection_review4b.log` 6 个失败子例，再加“连接符后须有实际名称字符、中文裸前缀须在边界”后 `final8_detection.log` 14 项全绿。随后独立复审在最终版上直接复现两类剩余缺陷：① 中文显式前缀接数字/ASCII 起步后缀时仍无分隔吞入汉语谓语（如 `数据表2表明! A1消息`、`工作表Config显示! B2消息`、`工作表与数据表2显示! A1消息`）；② 英文显式路径漏掉单独尾随下划线 `Sheet_!`、`Workbook_!`、`Workbook_.-!`，而带动作/紧贴形式已通过，存在不一致。按同一根因检查还复现英文 ASCII 起步与紧贴通用名的同类问题（`Sheet1显示!`、`Workbook1表明!`、`WorksheetConfig显示!`、`配置2表明!A1消息`、`参数2显示!B2消息`）。先写 `red_detection_review5.log`：16 项中 14 个列明子例失败；再将英文/中文显式与通用 ASCII 起步后缀统一为“ASCII 结构，只有显式连接符后才直接续写汉字”，下划线明确为标识符材料，仍保留汉字起始后缀 `workbook配置!`、`Workbook配置!`、显式分隔混写 `工作表Config_配置!`、`Sheet1_说明!` 与通用 `配置2!B2`。修订后 `final9_detection.log` 16 项全绿，`matrix_final9.py`/`matrix_final9.log` 143 例零失败。此后复审继续先复现再修：① final9 上复现前导连接符/下划线后的 ASCII 标识符吞汉语谓语（`Workbook_Config显示! A1`、`工作表_Config显示! B2`、紧贴 `配置_Config显示!A1`）及显式结构化名称 `!` 前空白的漏检；`red_detection_review6.log` 的 18 个失败子例先 RED，final10 将前导连接符/下划线后的 ASCII 主体递归按同一首汉字边界处理、显式结构化名称允许 `!` 前空白而通用仍紧贴，`final10_detection.log` 18 项全绿、`matrix_final10.py` 174 例零失败。② final10 上复现完整英文复数回退末尾大写 `S` 为名称后缀（`SHEETS! A1`、`WORKBOOKS! A1`、`sheetS! A1`）及通用紧贴支的 `sheets!A1`/`Sheets!取 A1`；`red_detection_review7.log` 14 个负例失败，final11 加显式回退守卫与通用整词守卫，19 项全绿、矩阵 197 例零失败。③ final11 上复现完整复数加纯点/横线再感叹号可绕过（`SHEETS...! A1`、`WORKBOOKS...! A1`、`sheets--!A1`、`Sheets...!取 A1`）；`red_detection_review8.log` 15 个负例失败，final12 将仅由 `.`/`-` 构成的纯标点串纳入边界，下划线及真实后续名称材料保留，`final12_detection.log` 19 项全绿、`matrix_final12.log` 216 例零失败。final10/final11 的独立复审发现均记录为子代理评审发现，不代替用户验收；最终 hash `8ac169e9…` 的复审结论为 scoped clean。所有测试、探针和日志均在工程外，未改忽略目录旧测试。新来源语义 24 项通过（`final12_provenance.log`；合成原始状态/合并/真实聚合投影/报告、安全摘要与 Excel；不调用真实模型）；自 final9 后仅改 `detection.py`，最终来源层文件与 final8/final9 一致。其中补测两组真实解析器状态口径：①“已核实规范引用 + 仅未附外部文件”返回 `partial`，②缺失只在 explanatory/referential 引用时返回 `none` 或与已核实规范引用并存时返回 `resolved`。修复前这些状态未被识别，修复后单位上下文、实际聚合投影与安全报告均保留原状态和已核实证据、仅把缺文件列为中性来源说明，全票 covered 可过门控；单独的 partial 引用、规范缺失却伪称 resolved/none 的不一致形态仍阻断。
+2. 最终外部基线 A1 六脚本 52 项、继承九脚本 141 项全部通过（共 15 脚本 193 项，分别落于 `final12_test_*.log`）。既有 `reference_tests` 相关 11 模块最终复跑 `final12_reference_tests.log`：7 模块共 121 项通过；另 4 模块共 170 项内 152 项通过、18 个失败项。HEAD 独立副本复现其中 17 项既有失败（aggregate_gate 2、resolver_inheritance 5、inheritance_report 8、inherited_match_clues 2），与本次修改无关，不顺手修。唯一新增不一致是 `resolver_inheritance.test_own_detection_failure_or_anchor_link_skips_inheritance` 的旧夹具 `A1消息…` 依赖裸 `A1` 被误当坐标从而“自有检测失败”；层一移除该误判后它正确进入章节继承，属于批准的新语义，不是生产回退。该既有忽略目录中的旧测试未改动，不能宣称全套绿色。
+3. 真实任务只读重放 `C:/tmp/icd_ref_fix/detection_replay_final12.txt`：任务 A 16 条需求旧 31 个伪坐标在新检测下归零（该任务不再检出任何引用）；任务 B 10 条需求仍恰好保留 6 条真实 `file_alias` 规范引用（对应 `main:0..5`），未产生 `cell_range` 或丢失真实文件引用。未打开大型原始文档或附件，未读取真实环境/密钥。
+4. 真实产物投影 `C:/tmp/icd_ref_fix/actual_provenance_replay.json`（最终 `final12_probe_stdout.log` 重跑，结构断言见 `final12_projection_invariants.log`）：B 的 `main:0..5` 六条真实缺文件上下文均为 `provenance_only_missing=true`、原始状态 `missing` 保留、`critical_unresolved=false`、`model_gaps=[]`、`report_gaps=[]`、`gap_codes=[]`、仅中性来源说明，且提示包含共享实质判断政策；`main:6..9` 无引用需求不增加来源说明。条件式纯门控核对：6 条真实来源上下文在全票 covered 时得 covered；任一带 needs_review 得 needs_review；任一 inconsistent 得 inconsistent。这只是后端规则回放，不是新投票。A 的旧落盘 resolution 仍有旧伪引用，重新投影旧记录不会修复；新检测回放本身已无伪引用，但需新运行才生成新上下文/裁判结果；旧落盘任务结果未被改写。
+5. 最终静态核验：七个生产模块按 Python 3.11 `ast.parse` 成功；两个新增文件换行/尾随空白核验通过；`git diff --check` 退出码 0（仅既有 `docs/development/debug-log.md` 的 LF/CRLF 提示，无空白错误）；没有暂存、提交、部署或改动真实配置。
+
+#### 遗留问题与下一步
+
+1. **尚未验证真实模型行为改变**：没有付费/内网模型调用或新任务端到端验收。旧任务数字是修复前事实；新规则下实际能增加多少已覆盖取决于新原始判断是否真正按实质依赖纠正。建议用户重启/部署获授权的代码版本后重新运行上述两类代表任务，观察原始裁判与复查是否不再只凭缺文件投 needs_review，并保留真实矛盾。
+2. **语法收紧的保守取舍**：自然语言没有零歧义；例如带汉字前缀的通用混合名称（如 `这些sheets...!取 A1`）仍可能识别为结构化名称，显式/通用名称一旦含下划线或连接符后的真实名称材料也保留宽尾部。任意特殊名称可用引号明确标注。这些取舍不得为追求数量继续扩大到词表或改动其他引用类型；真名噪声减少不等于自动已覆盖。
+3. 任务 B 的 `REV0006` 另有一路原始模型输出（qwen3.6）状态为 `inconsistent`，但正文摇摆并总结为需要复查，属于模型输出自洽性/复查问题，不在后端缺失门控内强行改判；其原始票不会被本次修复自动提升。任务 A 尚有独立匹配候选待确认项。本次不修改这些模块，不承诺所有待确认都转已覆盖。
+4. 既有 17 项参考测试失败与本次 1 项过期夹具预期保持透明；本次改动仍未提交、未部署，由用户确认后决定提交与真实复跑。

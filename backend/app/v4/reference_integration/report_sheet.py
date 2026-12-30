@@ -12,6 +12,10 @@ from typing import Any
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from app.v4.reference_integration.gap_semantics import (
+    PROVENANCE_SUMMARY_TITLE,
+    provenance_text,
+)
 from app.v4.reference_integration.report_view import (
     _clean,
     _gap_text,
@@ -65,6 +69,41 @@ def _fallback_content(note: dict) -> str:
 
 
 def _fallback_gap(note: dict) -> str:
+    blocking = _fallback_blocking_gap(note)
+    provenance = _fallback_provenance(note)
+    return "\n\n".join(part for part in (blocking, provenance) if part)
+
+
+def _fallback_provenance(note: dict) -> str:
+    detail = note.get("provenance_detail")
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    lines: list[str] = []
+    entries = note.get("provenance")
+    if isinstance(entries, list):
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            code = _safe_code(item.get("code"))
+            if code == "UNKNOWN":
+                continue
+            line = f"- {code}：{provenance_text(code)}"
+            if line not in lines:
+                lines.append(line)
+    if not lines:
+        for raw_code in note.get("provenance_codes") or []:
+            code = _safe_code(raw_code)
+            if code == "UNKNOWN":
+                continue
+            line = f"- {code}：{provenance_text(code)}"
+            if line not in lines:
+                lines.append(line)
+    if not lines:
+        return ""
+    return PROVENANCE_SUMMARY_TITLE + "\n" + "\n".join(lines)
+
+
+def _fallback_blocking_gap(note: dict) -> str:
     detail = note.get("gap_detail")
     if isinstance(detail, str) and detail.strip():
         return detail.strip()

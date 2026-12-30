@@ -26,6 +26,137 @@ _SHEET_BEFORE_RE = re.compile(r"([^\s，。；、,;:：]+?)\s*(?:工作表|Sheet
 _CELL_RE = re.compile(
     r"(?<![A-Za-z0-9_.])([A-Z]{1,3}\d+)(?::([A-Z]{1,3}\d+))?(?![A-Za-z0-9_.])"
 )
+# An uppercase token such as a protocol name or a label is not a cell address.
+# Single-cell references therefore need explicit spreadsheet grammar next to them.
+_CELL_BEFORE_CONTEXT_RE = re.compile(
+    r"(?:单元格(?:区域|范围|位置)?|(?<![A-Za-z])cells?)"
+    r"(?:\s*(?:位置)?(?:为|是|位于|在)?\s*[:：=＝]?)?\s*$",
+    re.IGNORECASE,
+)
+_CELL_AFTER_CONTEXT_RE = re.compile(
+    r"^\s*(?:的\s*)?(?:单元格|cells?)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_CELL_RUN_CONJUNCTION = r"(?:以及|或者|through|thru|and|or|to|或|和|及|与|至|到)"
+# Oxford/Chinese punctuation before a conjunction ("A1, and B2", "A1，以及B2")
+# belongs to the same list. A punctuation mark alone is also a valid separator.
+_CELL_RUN_SEPARATOR = (
+    r"(?:(?:[,，、/&]\s*)?" + _CELL_RUN_CONJUNCTION
+    + r"|[、,，/&:：~～〜—–－-])"
+)
+_CELL_LIST_BEFORE_CONTEXT_RE = re.compile(
+    r"(?:单元格(?:区域|范围|位置)?|(?<![A-Za-z])cells?(?![A-Za-z]))"
+    r"(?:\s*(?:位置)?(?:为|是|位于|在)?\s*[:：=＝]?)?\s*"
+    r"(?:[A-Z]{1,3}\d+\s*" + _CELL_RUN_SEPARATOR + r"\s*)+$",
+    re.IGNORECASE,
+)
+_CELL_LIST_AFTER_CONTEXT_RE = re.compile(
+    r"^(?:\s*" + _CELL_RUN_SEPARATOR + r"\s*[A-Z]{1,3}\d+)+\s*"
+    r"(?:的\s*)?(?:单元格|cells?)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_QUOTED_SHEET_NAME = r"(?:['\"“‘][^'\"”’\r\n]{1,40}['\"”’])"
+_UNQUOTED_SHEET_NAME = r"[A-Za-z0-9_一-鿿][A-Za-z0-9_.\-一-鿿]{0,40}"
+_SHEET_BANG_ACTION = r"(?:(?:取|读取|引用|选取)\s*)?"
+# An ASCII-led suffix remains ASCII-structured until an explicit connector
+# introduces mixed Chinese. A bare script switch after ASCII (数据表2表明,
+# Sheet1显示) is ordinary prose rather than evidence of a sheet name.
+# Underscores are identifier material even alone; dots and hyphens are only
+# connectors. A leading connector does not exempt an ASCII identifier from
+# the same boundary (Workbook_Config显示 is prose). The lookahead bounds the
+# name to 40 characters and, only for explicit prefixes, permits spacing
+# before "!"; the generic caller still requires its own directly bound "!".
+_ASCII_LED_SHEET_TAIL = (
+    r"[A-Za-z0-9_.\-]{0,39}"
+    r"(?:[._-][一-鿿][A-Za-z0-9_.\-一-鿿]{0,39})?"
+)
+_CONNECTOR_LED_SHEET_NAME = (
+    r"(?:"
+    # An underscore-run is already name material; an ASCII identifier after
+    # it still follows the structured tail, while a directly following Han
+    # character is a delimiter-introduced mixed name.
+    r"[._-]*_[._-]*"
+    r"(?:[A-Za-z0-9]" + _ASCII_LED_SHEET_TAIL
+    + r"|[一-鿿][A-Za-z0-9_.\-一-鿿]{0,39})?"
+    # Dot/hyphen-only runs need an actual ASCII or Han name after them.
+    r"|[.-]+(?:[A-Za-z0-9]" + _ASCII_LED_SHEET_TAIL
+    + r"|[一-鿿][A-Za-z0-9_.\-一-鿿]{0,39})"
+    r")"
+)
+_STRUCTURED_SHEET_SUFFIX = (
+    r"(?=[A-Za-z0-9_.\-一-鿿]{1,40}\s*!)"
+    r"(?:[A-Za-z0-9]" + _ASCII_LED_SHEET_TAIL
+    + r"|" + _CONNECTOR_LED_SHEET_NAME + r")"
+)
+# A generic bare identifier can be sentence punctuation ("Warning! A1") as well
+# as a sheet name. Only structured names are accepted without stronger
+# evidence, and their ! must bind directly to the address. Complete ordinary
+# plural words are not sheet evidence even when tightly followed by !; a pure
+# dot/hyphen run before ! is punctuation, not a name body, whereas underscore
+# is identifier material. Quotes remain available for a sheet with that name.
+# The left boundary also prevents a regex search from succeeding on a proper
+# suffix of that word.
+_STRUCTURED_SHEET_NAME = (
+    r"(?:"
+    r"(?<![A-Za-z])(?!(?:workbooks|worksheets|sheets)[.\-]*!)"
+    + _STRUCTURED_SHEET_SUFFIX
+    + r"|[一-鿿]+" + _STRUCTURED_SHEET_SUFFIX
+    + r")"
+)
+# These explicit spreadsheet keywords can carry a name suffix and allow
+# ordinary spacing before/after !: Sheet1, SheetData, Workbook__Config,
+# workbook配置, 工作表Config_v2, 数据表_v2. An English keyword alone followed
+# by "!" is also ordinary prose ("not a sheet!"), so its suffix must start
+# with a digit, an uppercase letter, Chinese, or a connector. A bare English
+# keyword can still bind ! directly, without spacing, via the generic form.
+# A complete plural must not backtrack its "s" into an uppercase S suffix:
+# SHEETS! and SHEETS...! are prose, while SHEETSeries! has real material
+# after the keyword. Underscores remain name material (SHEETS_!), not a
+# punctuation boundary.
+_ENGLISH_SHEET_BANG_NAME = (
+    r"(?<![A-Za-z0-9_.\-])(?:workbooks?|worksheets?|sheets?)"
+    r"(?![Ss][.\-]*\s*!)"
+    r"(?=[A-Za-z0-9_.\-一-鿿]{1,40}\s*!)"
+    r"(?:[0-9]" + _ASCII_LED_SHEET_TAIL
+    + r"|(?-i:[A-Z])" + _ASCII_LED_SHEET_TAIL
+    + r"|[一-鿿][A-Za-z0-9_.\-一-鿿]{0,39}"
+    + r"|" + _CONNECTOR_LED_SHEET_NAME + r")"
+)
+# Without a delimiter, 数据表 + 明 is the ordinary word 数据表明, and
+# 工作表 + 明 is likewise a normal phrase. A named Chinese prefix therefore
+# needs a structured ASCII-led suffix; a bare keyword must start a phrase
+# (after whitespace/punctuation, not inside Chinese text) and takes no suffix.
+# Quoting allows any pure-Chinese name. Connector runs need real name material
+# after them, so ellipses or dashes before "!" are not sheet evidence.
+_CHINESE_NAMED_SHEET_BANG_NAME = (
+    r"(?:工作表|工作簿|数据表)" + _STRUCTURED_SHEET_SUFFIX
+)
+_CHINESE_BARE_SHEET_BANG_NAME = (
+    r"(?<![A-Za-z0-9_一-鿿])(?:工作表|工作簿|数据表)"
+)
+_CHINESE_SHEET_BANG_NAME = (
+    r"(?:" + _CHINESE_NAMED_SHEET_BANG_NAME + r"|"
+    + _CHINESE_BARE_SHEET_BANG_NAME + r")"
+)
+_EXPLICIT_SHEET_BANG_NAME = (
+    r"(?:" + _ENGLISH_SHEET_BANG_NAME + r"|" + _CHINESE_SHEET_BANG_NAME + r")"
+)
+_SHEET_COORD_CONTEXT_RE = re.compile(
+    r"(?:"
+    # A workbook/sheet keyword can introduce a named or unnamed window.
+    r"(?:工作表|Excel(?:工作簿)?|worksheets?|sheets?)\s*"
+    r"(?:" + _QUOTED_SHEET_NAME + r"|" + _UNQUOTED_SHEET_NAME + r")?\s*"
+    r"(?:中的|中|内|的)\s*"
+    # Quoted names and names with explicit sheet evidence may have spaces.
+    r"|" + _QUOTED_SHEET_NAME + r"\s*[!！]\s*" + _SHEET_BANG_ACTION
+    + r"|" + _EXPLICIT_SHEET_BANG_NAME + r"\s*!\s*" + _SHEET_BANG_ACTION
+    # An otherwise bare structured name must bind ! directly; this avoids
+    # treating spaced English/Chinese interjections before a label as cells.
+    + r"|" + _STRUCTURED_SHEET_NAME + r"!" + _SHEET_BANG_ACTION
+    + r")"
+    r"(?:[A-Z]{1,3}\d+\s*" + _CELL_RUN_SEPARATOR + r"\s*)*$",
+    re.IGNORECASE,
+)
 _DOC_TITLE_RE = re.compile(r"《([^》]{1,100})》")
 _TABLE_TITLE_BOOK_RE = re.compile(r"表\s*《([^》]{1,100})》")
 _TABLE_TITLE_BARE_RE = re.compile(
@@ -128,6 +259,20 @@ def _sentence_for(sentences: list[tuple[int, int, str]], start: int, end: int) -
     if sentences:
         return sentences[0]
     return 0, max(end, 0), ""
+
+
+def _has_spreadsheet_cell_context(text: str, match: re.Match[str]) -> bool:
+    if match.group(2):
+        return True
+    before = text[max(0, match.start() - 240):match.start()]
+    after = text[match.end():match.end() + 200]
+    return bool(
+        _CELL_BEFORE_CONTEXT_RE.search(before)
+        or _CELL_AFTER_CONTEXT_RE.match(after)
+        or _CELL_LIST_BEFORE_CONTEXT_RE.search(before)
+        or _CELL_LIST_AFTER_CONTEXT_RE.match(after)
+        or _SHEET_COORD_CONTEXT_RE.search(before)
+    )
 
 
 def _add(
@@ -356,6 +501,8 @@ def detect_references(
         if any(a <= m.start() and m.end() <= b for a, b in sheet_spans):
             continue
         if any(a <= m.start() and m.end() <= b for a, b in bracket_spans):
+            continue
+        if not _has_spreadsheet_cell_context(requirement_text, m):
             continue
         coord = m.group(1)
         if m.group(2):

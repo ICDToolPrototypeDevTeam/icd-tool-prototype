@@ -12,6 +12,13 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.v4.reference_integration.gap_semantics import (
+    PROVENANCE_SUMMARY_TITLE,
+    is_provenance_only_missing,
+    provenance_entries,
+    provenance_text,
+)
+
 NOTE_TITLE = "【引用核对提示】"
 
 _GAP_TEXT = {
@@ -500,15 +507,43 @@ def _build_reference_rows(
     return references
 
 
+_BLOCKING_SUMMARY_TITLE = "【未核实项 / 引用核对缺口】"
+
+
+def _split_reference_summary(raw_summary: str) -> tuple[str, str]:
+    """Separate legacy blocking gap text from non-blocking provenance text."""
+    lines = raw_summary.strip().splitlines()
+    sections: dict[str, list[str]] = {}
+    active = ""
+    for line in lines:
+        heading = line.strip()
+        if heading in {_BLOCKING_SUMMARY_TITLE, PROVENANCE_SUMMARY_TITLE}:
+            active = heading
+            sections.setdefault(active, [])
+        elif active:
+            sections[active].append(line.rstrip())
+    if not sections:
+        return "\n".join(line.rstrip() for line in lines).strip(), ""
+    blocking = "\n".join(sections.get(_BLOCKING_SUMMARY_TITLE, [])).strip()
+    provenance = "\n".join(sections.get(PROVENANCE_SUMMARY_TITLE, [])).strip()
+    return blocking, provenance
+
+
+def _provenance_detail_from_parts(merged: dict) -> str:
+    raw_summary = merged.get("summary")
+    if not isinstance(raw_summary, str) or not raw_summary.strip():
+        return ""
+    _blocking, provenance = _split_reference_summary(raw_summary)
+    return f"{PROVENANCE_SUMMARY_TITLE}\n{provenance}" if provenance else ""
+
+
 def _gap_detail_from_parts(
     merged: dict, ordered_gaps: list[dict], safe_coverage: dict
 ) -> str:
     raw_summary = merged.get("summary")
     if isinstance(raw_summary, str) and raw_summary.strip():
-        lines = raw_summary.strip().splitlines()
-        if lines and lines[0].strip() == "【未核实项 / 引用核对缺口】":
-            lines = lines[1:]
-        return "\n".join(line.rstrip() for line in lines).strip()
+        blocking, _provenance = _split_reference_summary(raw_summary)
+        return blocking
     parts: list[str] = []
     for gap in ordered_gaps:
         if not isinstance(gap, dict):
@@ -530,7 +565,7 @@ def _gap_detail_from_parts(
 
 
 _REFERENCE_SECTION_RE = re.compile(
-    r"(?:^|\n{2,})【(?:未核实项\s*/\s*引用核对缺口|引用核对提示)】.*?"
+    r"(?:^|\n{2,})【(?:未核实项\s*/\s*引用核对缺口|引用核对提示|非阻断来源说明)】.*?"
     r"(?=(?:\n{2,}【)|\Z)",
     re.S,
 )
@@ -1304,6 +1339,34 @@ def _add_gap(
     })
 
 
+def _add_provenance(
+    provenance: list[dict],
+    seen: set[str],
+    code: Any,
+    role: Any = "normative",
+) -> None:
+    safe = _safe_code(code)
+    if safe == "UNKNOWN" or safe in seen:
+        return
+    seen.add(safe)
+    provenance.append({
+        "code": safe,
+        "role": _role(role),
+        "text": provenance_text(safe),
+    })
+
+
+def _provenance_detail_from_entries(provenance: list[dict]) -> str:
+    lines = [
+        f"- {item['code']}：{item['text']}"
+        for item in provenance
+        if isinstance(item, dict) and item.get("code")
+    ]
+    if not lines:
+        return ""
+    return PROVENANCE_SUMMARY_TITLE + "\n" + "\n".join(lines)
+
+
 def _sorted_gaps(gaps: list[dict]) -> list[dict]:
     role_rank = {role: idx for idx, role in enumerate(_ROLE_ORDER)}
     return sorted(
@@ -1397,6 +1460,8 @@ def build_reference_notes(
         row_groups: dict[tuple, dict] = {}
         gaps: list[dict] = []
         gap_seen: set[tuple[str, str]] = set()
+        provenance: list[dict] = []
+        provenance_seen: set[str] = set()
         ledger_for_req = _coverage_codes(coverage, req_key)
         context_ledgers: list[dict] = []
         inherited_items: list[dict] = []
@@ -1506,8 +1571,15 @@ def build_reference_notes(
                 role = "coverage" if safe in ledger_for_req else "normative"
                 _add_gap(gaps, gap_seen, safe, role)
 
+            for item in provenance_entries(context):
+                _add_provenance(
+                    provenance, provenance_seen, item.get("code"), item.get("role")
+                )
+
             status = _clean(context.get("status")).lower()
-            if status in {"ambiguous", "missing", "conflict", "unsupported"}:
+            if status in {"missing", "partial"} and is_provenance_only_missing(context):
+                pass
+            elif status in {"ambiguous", "missing", "conflict", "unsupported"}:
                 _add_gap(gaps, gap_seen, status.upper(), "normative")
             elif status == "partial":
                 _add_gap(gaps, gap_seen, "PARTIAL", "normative")
@@ -1527,6 +1599,12 @@ def build_reference_notes(
 
         merged = merged_notes.get(req_key)
         merged = merged if isinstance(merged, dict) else {}
+        for item in provenance_entries(merged):
+            _add_provenance(
+                provenance, provenance_seen, item.get("code"), item.get("role")
+            )
+        for raw_code in merged.get("provenance_codes") or []:
+            _add_provenance(provenance, provenance_seen, raw_code, "normative")
         for raw_code in list(merged.get("reasons") or []) + list(merged.get("gap_codes") or []):
             safe = _safe_code(raw_code)
             role = "coverage" if safe in ledger_for_req else "normative"
@@ -1568,6 +1646,10 @@ def build_reference_notes(
             if entry is not None:
                 references.append(entry)
         gap_detail = _gap_detail_from_parts(merged, ordered_gaps, safe_coverage)
+        provenance_detail = (
+            _provenance_detail_from_parts(merged)
+            or _provenance_detail_from_entries(provenance)
+        )
 
         note = {
             "req_key": req_key,
@@ -1589,6 +1671,10 @@ def build_reference_notes(
             "resolved": not has_gap,
             "redacted": redacted,
         }
+        if provenance:
+            note["provenance"] = provenance
+            note["provenance_codes"] = [item["code"] for item in provenance]
+            note["provenance_detail"] = provenance_detail
         if inherited_items:
             note["inherited"] = inherited_items
         elif inherited_declared:
@@ -1649,6 +1735,16 @@ def format_report_note(note: Any) -> str:
             if not code or code in {"RESOLVED", "CONFIRMED_DIFFERENCE"}:
                 continue
             parts.append(f"- {_gap_text(code)}")
+
+    provenance = note.get("provenance")
+    if isinstance(provenance, list):
+        for item in provenance:
+            if not isinstance(item, dict):
+                continue
+            code = _safe_code(item.get("code"))
+            if code == "UNKNOWN":
+                continue
+            parts.append(f"- 来源说明（{code}）：{provenance_text(code)}")
 
     coverage = note.get("coverage")
     if isinstance(coverage, dict) and coverage.get("complete") is False:
@@ -1856,4 +1952,10 @@ def build_safe_reference_summary(
     }
     if inheritance_counts is not None:
         result["inheritance"] = inheritance_counts
+    provenance_count = sum(
+        1 for _, note in note_items
+        if provenance_entries(note) or note.get("provenance_codes")
+    )
+    if provenance_count:
+        result["provenance_count"] = provenance_count
     return result

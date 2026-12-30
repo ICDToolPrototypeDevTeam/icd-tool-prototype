@@ -139,6 +139,12 @@ Step 5.5: 低星复查（peer-aware 反思，5 星体系）
     术语注入: 复查 prompt 与初判使用同一段 case 命中术语，避免复查模型失去
     初判时已看到的用词解释
 
+引用检测与未附外部文件的语义（ADR-017）
+    引用检测只在真实表格语境中把单字母加数字词识别为单元格坐标（显式单元格/cell、工作表/工作簿地址、原有明确范围），协议名或 Label 裸词不生成 cell_range；并列列表中的各坐标（含中英文连接词及 Oxford comma）与至/到/to/through 等范围延续沿用同一显式语境。带引号名称允许 ! 前后普通空格和 ! 后取值动作；英文显式前缀 sheet/worksheet/workbook 左侧不接 ASCII 标识符且紧接结构化名称后缀，后缀以数字、下划线、大写 ASCII 字母或汉字起始，显式结构化名称允许 ! 前后普通空白和取值动作（Sheet1 ! A1、workbook配置 ! A1、数据表2 ! A1、工作表Config\t!\tB2）；下划线是名称材料，单独的尾随下划线有效（Sheet_! A1、Workbook_.-! A1），点/横线只有标点而无实际名称字符不算名称。中文显式前缀 工作表/工作簿/数据表 的裸形式只在短语起始或空白/标点后，带后缀时以 ASCII 字母/数字/下划线开头（SheetData! D24、Workbook__Config! A1、workbook配置! A1、工作表Config_v2! B2、数据表2!取 A1）。名称以 ASCII 字母/数字起步时，在显式 ._- 分隔前保持 ASCII 结构，无分隔的汉语谓语不并入（工作表Config_配置! B2、Sheet1_说明! A1 保留；数据表2表明! A1、Sheet1显示! A1 拒绝）；前导连接符/下划线不豁免内部 ASCII 标识符的同一边界（Workbook_Config显示! A1、工作表-Config显示! B2、配置_Config显示!A1 拒绝；Workbook_Config_说明! A1、Workbook-配置! A1、工作表_配置! B2、配置_配置!A1 保留）。英文前缀后汉字起始后缀仍支持（workbook配置! A1）。普通英文完整词、完整复数关键词直接接 !/空白/动作或仅接纯点号/横线串再接感叹号而无额外名称材料（SHEETS! A1、sheets!A1、SHEETS!取 A1、Those are WORKSHEETS! A1、SHEETS...! A1、WORKBOOKS--! A1、sheets...!A1、Sheets...!取 A1；不因末尾 S 回溯冒充后缀，不把纯点横线当名称材料）、单数词的纯标点后缀、普通连续汉语、中文动词后的裸前缀均不拆作表名（not a sheet! A1、sheet...! A1、数据表明! A1、读取工作表! A1）；下划线及真实后续名称材料保留（SHEETS_!、SHEETS...Config!、SHEETSeries!、SHEETS1!、SHEETS_Config!），引号 'SHEETS'! A1 及带汉字前缀的通用混合名称保留既有保守边界。纯中文追加名称用引号或“工作表配置中的 B2”等明确语境。未加引用前缀的其余通用结构化名称须紧贴 ! 与地址或动作（配置2!B2、Sheet!A1 保留；配置2 ! A1消息、参数Config ! A1消息 拒绝），纯中文裸词加 ! 不单独作表名证据。不维护警告词或业务词黑名单，不改其他引用类型或匹配
+    外部引用未决原因仅为 MISSING_TARGET_FILE，且无警告、无其他未决引用、来源行核对完整时，该缺失是独立的非阻断来源说明；不进入阻断缺口或关键未决计数。原始解析状态原样保留：仅规范引用缺失时通常为 missing；另有已核实规范证据时可为 partial（证据照常保留，不追加部分提取阻断）；缺失仅属非规范引用时可为 none，或与已核实规范引用并存时为 resolved。真正的部分提取或其他缺失（如目标内容/行缺失）、歧义、警告、权限或覆盖缺口继续按原规则阻断
+    来源缺失不自动推定已覆盖也不自动改票：反向初判、低星复查与共识提示统一要求按实质断言的实际依赖判断——仅背景/出处提及不阻断；明确采用且可由本次权威 EoICD 与已确认证据独立核实的断言，来源缺失仅作说明且无矛盾时可 covered；依赖未提供外部内容且不能独立核实的实质断言保留真实缺口并 needs_review；已证实矛盾始终优先 inconsistent
+    后端仅在全部实际采用状态为 covered 且无其他强制阻断时允许 covered；原始 needs_review/inconsistent/error 不改写，投票阈值、五星映射、复查触发、冲突门控、匹配及解析缓存均不变；报告将来源说明与真实核对缺口分开展示，不追溯改写旧任务已落盘判定
+
 Step 5.6: 部分共识重跑（含降级后处理）
     仅对被复查过的 case（re_reviewed_ids）重跑共识，更新对应条目
     一次批量调用（内部按 REVERSE_CASE_CONCURRENCY 并行），结果按 case_id 回填
@@ -157,7 +163,8 @@ Step 6: 报告生成
     条目数据落盘 analysis_report_data.json（任务完成后保留）
     引用解析增强且存在引用技术矛盾时，属性/不一致点展示来源为引用技术内容；确定性 Excel
     仅在属性携带非空 origin 时显示来源，旧无来源渲染不变；引用核对保留来源、已核实内容、
-    缺口与权限脱敏（模型可见但报告禁显的继承引用若实际生成裁判条目则仅展示安全 REPORT_DISALLOWED 标记）
+    缺口与权限脱敏（模型可见但报告禁显的继承引用若实际生成裁判条目则仅展示安全 REPORT_DISALLOWED 标记）；
+    纯外部文件未附的 MISSING_TARGET_FILE 仅在独立的【非阻断来源说明】展示，真实阻断仍列【未核实项 / 引用核对缺口】（ADR-017）
     模块: doc_generators/{excel_generator,diff_report_excel_common,
     diff_report_excel_generator,analysis_report_excel_generator}.py
     + comparison/report_generator.py + reporting/analysis_report_builder.py

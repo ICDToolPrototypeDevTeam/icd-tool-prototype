@@ -48,6 +48,13 @@ from app.v4.models import (
     ReverseCase,
     ReverseMatchOutput,
 )
+from app.v4.reference_integration.gap_semantics import (
+    PROVENANCE_CODES_KEY,
+    PROVENANCE_KEY,
+    PROVENANCE_ONLY_KEY,
+    is_provenance_only_missing,
+    provenance_entries,
+)
 from app.v4.reference_integration.inherited_judge import merge_judge_entries
 from app.v4.reference_integration.prompt_section import (
     reference_context_for_case,
@@ -190,7 +197,9 @@ def _context_blocking_reasons(context: Any) -> list[str]:
                 if code:
                     reasons.append(_safe_code(code))
     status = str(context.get("status") or "").strip().lower()
-    if status in {"conflict", "missing", "ambiguous", "unsupported"}:
+    if status in {"missing", "partial"} and is_provenance_only_missing(context):
+        pass
+    elif status in {"conflict", "missing", "ambiguous", "unsupported"}:
         reasons.append(status.upper())
     elif status == "partial":
         reasons.append("PARTIAL")
@@ -453,14 +462,26 @@ def _merge_reference_context(
     normative: list[dict] = []
     auxiliary: list[dict] = []
     gaps: list[dict] = []
+    provenance: list[dict] = []
+    provenance_only = True
+    has_context = False
     critical = False
     statuses: list[str] = []
     for context in contexts:
         if not isinstance(context, dict):
             continue
+        has_context = True
         statuses.append(str(context.get("status") or "none").strip().lower())
         if context.get("critical_unresolved") is True:
             critical = True
+        entries = provenance_entries(context)
+        provenance.extend(entries)
+        if (
+            not entries
+            or not is_provenance_only_missing(context)
+            or _context_blocking_reasons(context)
+        ):
+            provenance_only = False
         model = context.get("model")
         if isinstance(model, dict):
             normative.extend(model.get("normative") or [])
@@ -499,6 +520,20 @@ def _merge_reference_context(
         "coverage": copy.deepcopy(ledger),
         "gap_codes": gap_codes,
     }
+    if provenance:
+        merged_context[PROVENANCE_KEY] = _dedup_gaps(provenance)
+        merged_context[PROVENANCE_CODES_KEY] = sorted(
+            {item["code"] for item in merged_context[PROVENANCE_KEY]}
+        )
+        if (
+            provenance_only
+            and has_context
+            and not critical
+            and ledger.get("complete") is True
+            and not gap_codes
+            and not extra_gap_codes
+        ):
+            merged_context[PROVENANCE_ONLY_KEY] = True
     if merged_judge:
         merged_context["judge"] = merged_judge
     return merged_context
@@ -541,6 +576,14 @@ def _merge_analysis_text(
             seen.add(piece)
             parts.append(piece)
     return "\n".join(parts)
+
+
+def _context_provenance_codes(contexts: list[dict]) -> list[str]:
+    return sorted({
+        item["code"]
+        for context in contexts
+        for item in provenance_entries(context)
+    })
 
 
 def _append_gap_summary(
@@ -1156,6 +1199,9 @@ def aggregate_reference_stage(
                 "summary": render_reference_gap_summary(contexts, extra_codes=reasons),
                 "has_effect": True,
             }
+            provenance_codes = _context_provenance_codes(contexts)
+            if provenance_codes:
+                reference_notes[req_key]["provenance_codes"] = provenance_codes
             continue
 
         # ── Build merged logical case when there is a matched/uncertain part ──
@@ -1737,6 +1783,9 @@ def aggregate_reference_stage(
             "summary": render_reference_gap_summary(contexts, extra_codes=extra_summary_codes),
             "has_effect": True,
         }
+        provenance_codes = _context_provenance_codes(contexts)
+        if provenance_codes:
+            reference_notes[req_key]["provenance_codes"] = provenance_codes
 
     # Rebuild top-level outputs while preserving external structure.
     merged_stats = dict(match_result.stats or {})

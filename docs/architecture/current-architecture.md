@@ -123,8 +123,8 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `v4/parsers/hlr_schema.py` | HLR 表格样式模型与辅助：样式配置校验与序列化、内置模板派生（AMS/FGMC/HSCU/RPDU）、样式叠加到 `HLRParserConfig` / `ControllerProfile`、Word 表格 / Excel 表头扫描与试解析辅助 |
 | `v4/hlr_schema_store.py` | 自定义 HLR 表格样式的持久化与引用解析：`OUTPUT_DIR/hlr_schemas.json` 原子读写、CRUD、名称唯一校验、`template_id` / `schema_id` / 内联配置三种引用的解析与快照序列化 |
 | `v4/matching/` | HLR 标注、条目过滤、信号画像、Block 聚合、HLR 分类、反向匹配、追溯预筛选；`glossary_index.py` 为每条 case 选取命中的文档术语（只供裁判/复查 prompt，不参与匹配评分）；`internal_channel.py` 为 AMS 内部通道需求前置判断（命中按无匹配 + 内部接口标注，不进入 Block 评分与裁判）；`internal_bus.py` 为全控制器共享的内部串行总线前置判断（RS422/RS232/RS485/SCI/UART/串口等，命中同样按无匹配 + 内部接口标注，可用 `matcher.enable_internal_bus_detection=false` 关闭） |
-| `v4/references/` | 引用解析增强 A 侧：引用选项与服务入口、附件/主文件提取、引用检测、证据构建、定位索引与溯源、章节继承与解析；`section_inheritance.py` 识别章节总引用绑定，`inherited_scope.py` 保留旧严格继承抽取（匹配基线），`table_kernel.py` / `inherited_demands.py` / `inherited_evidence.py` 提供单表多行、通用技术列、合并单元格/占位/重复物理行治理、显式未命中缺口与诊断的扩展继承证据；`RESOLVE_VERSION="3"` |
-| `v4/reference_integration/` | 引用解析增强 B 侧：解析结果白名单投影与缓存、运行时单元与匹配/裁判投影隔离、引用提示段、显式/继承双通道裁判段（`reference_judge.py` 投射显式引用到 `context["judge"]["explicit"]`，`inherited_judge.py` 保留 `context["judge"]["inherited"]`）、引用侧技术断言渲染、共识引用冲突解析与确定性门控（`reference_verdict.py`）、非规范辅助展示与受限报告脱敏、聚合与统计、附件及存储适配；`units.py` 对模型可见但报告禁显的继承引用若实际生成裁判条目仅追加安全 `REPORT_DISALLOWED` 报告缺口；引用技术内容作为需求侧断言不写回父级证据或规范覆盖/阻断，`inconsistent_attributes` 可携带可选 `origin` 来源，不改匹配输入与结果 |
+| `v4/references/` | 引用解析增强 A 侧：引用选项与服务入口、附件/主文件提取、引用检测（单单元格坐标仅在显式表格语境中识别，保留显式语境下的并列坐标与自然范围延续及原有冒号范围；带引号名称允许 `!` 前后空白和动作，显式英文/中文结构化名称允许 `!` 前后普通空白及取值动作，通用无关键字名称须紧贴；下划线是名称材料，单独尾随有效，点/横线纯标点不算实际名称；名称以 ASCII 字母/数字起步时保持 ASCII 结构，显式 `._-` 分隔后才可直接续写中文，前导连接符/下划线后进入 ASCII 标识符也适用同一边界，分隔符后直接接汉字仍可识别，但首个汉字后保留保守混写边界；普通英文完整词及大小写变体的完整复数关键词直接接空白/`!`/动作、或仅接纯点横线串再接感叹句而不带额外名称材料（`SHEETS...!`、`sheets--!A1`）不拆作表名，不因末尾 S 回溯冒充后缀，下划线与真实后续名称材料保留（`SHEETS_!`、`SHEETS...Config!`、`SHEETSeries!`/`SHEETS1!`/`SHEETS_Config!`），引号及带汉字前缀的通用混合名称保留既有保守边界；协议/Label 裸词不误报为 `cell_range`，不维护业务词黑名单；ADR-017）、证据构建、定位索引与溯源、章节继承与解析；`section_inheritance.py` 识别章节总引用绑定，`inherited_scope.py` 保留旧严格继承抽取（匹配基线），`table_kernel.py` / `inherited_demands.py` / `inherited_evidence.py` 提供单表多行、通用技术列、合并单元格/占位/重复物理行治理、显式未命中缺口与诊断的扩展继承证据；`RESOLVE_VERSION="3"` |
+| `v4/reference_integration/` | 引用解析增强 B 侧：解析结果白名单投影与缓存、运行时单元与匹配/裁判投影隔离、引用提示段、显式/继承双通道裁判段（`reference_judge.py` 投射显式引用到 `context["judge"]["explicit"]`，`inherited_judge.py` 保留 `context["judge"]["inherited"]`）、引用侧技术断言渲染、共识引用冲突解析与确定性门控（`reference_verdict.py`）、非规范辅助展示与受限报告脱敏、聚合与统计、附件及存储适配；`units.py` 对模型可见但报告禁显的继承引用若实际生成裁判条目仅追加安全 `REPORT_DISALLOWED` 报告缺口；引用技术内容作为需求侧断言不写回父级证据或规范覆盖/阻断，`inconsistent_attributes` 可携带可选 `origin` 来源，不改匹配输入与结果；`gap_semantics.py` 统一来源说明与阻断缺口的口径，纯外部目标文件未附的 `MISSING_TARGET_FILE` 保留原始解析状态及独立中性说明，不阻断裁判或可信报告，其他缺口/警告/权限按原规则阻断（ADR-017） |
 | `v4/comparison/` | 多模型裁判、Review Agent 共识、一星复查、报告生成 |
 | `v4/degradation/` | Provider 健康跟踪（NETWORK / TIMEOUT / 软错误分类计数、半开恢复、指数退避）、Case 预算（`budget.py` 的 per-case wait / hard deadline）、熔断、星级降级；`concurrency.py` 仅保留降级专用的进程级 executor / 信号量与 `_submit_with_gate` 背压闸门 |
 | `v4/doc_generators/` | xlsx 报告生成（反向：条目化 / 单模型 / 多模型 / 不一致分析）。旧任务沿用固定生成器；F3-05 新任务的 `dynamic_report_excel_generator.py` 按冻结采用结果生成实际被采用实例的报告，普通报告只呈现中性采用情况与真实模型文字，不回传回退、失败、管理员诊断或凭据 |
@@ -301,6 +301,8 @@ Step 4 多智能体裁判（含降级保护）
    启用引用解析增强时追加引用表证据段；父级显式 explanatory 引用与章节继承引用的
    已核实技术内容经仅裁判可见的 judge.explicit / judge.inherited 通道投射为需求侧
    技术断言，提供逐行技术字段、未命中缺口与诊断（不进入匹配输入，不写回父级证据/覆盖）
+   纯外部目标文件未附作为独立非阻断来源说明注入初判/复查/共识共享提示；模型按实质断言依赖
+   区分背景提及、可由 EoICD 独立核实与确需缺失内容，已证实矛盾优先；不改投票与匹配
    涉及 SSM 的 case 追加 A429 SSM 先验知识（prompts/a429_ssm.md）
    模块: v4/comparison/{multi_judge,semantic_judge}.py + v4/reference_integration/{prompt_section,reference_judge,inherited_judge}.py + v4/degradation/*
     ↓
@@ -321,7 +323,8 @@ Step 6 报告生成
    不一致问题清单只收 inconsistent 条目，固定六列（需求编号 / 原文 / ICD信息 / 差异类型 / 不一致点 / 分析），
    不一致点红色加粗；每条一次 DeepSeek 润色（并发 3，失败回退规则文字）
    引用技术内容矛盾展示来源；确定性 Excel 仅在属性携带非空 origin 时显示引用技术内容
-   来源，旧无来源渲染不变；引用核对保留来源、已核实内容、缺口与权限脱敏
+   来源，旧无来源渲染不变；引用核对保留来源、已核实内容、缺口与权限脱敏；
+   未附外部文件的纯来源说明单列【非阻断来源说明】，真实缺口与关键未决计数不受其影响
    模块: v4/doc_generators/* + v4/comparison/report_generator.py
          + v4/reporting/analysis_report_builder.py + v4/reference_integration/{aggregate,report_view}.py
     ↓

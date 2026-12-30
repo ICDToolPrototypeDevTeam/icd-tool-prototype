@@ -16,6 +16,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.v4.models import HLRRequirement, HLROutput
+from app.v4.reference_integration.gap_semantics import (
+    MISSING_EXTERNAL_TARGET_CODE,
+    PROVENANCE_CODES_KEY,
+    PROVENANCE_KEY,
+    PROVENANCE_ONLY_KEY,
+)
 from app.v4.reference_integration.inherited_clues import (
     extract_inherited_match_clues,
 )
@@ -424,6 +430,64 @@ def _ref_gap_code(ref: dict, status: str) -> str:
     )
 
 
+def _is_provenance_only_missing(
+    *,
+    result: dict,
+    result_status: str,
+    explicit_refs: list[dict],
+    ledger: dict,
+) -> bool:
+    """Only a clean, purely absent external-target resolution is informational.
+
+    Missing rows/content, partial extraction, warnings and other unresolved
+    reasons keep their existing conservative blocking behaviour.
+    """
+    if result_status not in {"none", "resolved", "missing", "partial"} or result.get("warnings"):
+        return False
+    if (
+        not isinstance(ledger, dict)
+        or ledger.get("complete") is not True
+        or ledger.get("gap_codes")
+    ):
+        return False
+    verified_normative = False
+    has_normative = False
+    missing_normative = False
+    missing_alias = False
+    for ref in explicit_refs:
+        role = _ref_role(ref)
+        if role == "normative":
+            has_normative = True
+        status = _ref_status(ref)
+        if status == "resolved":
+            if role == "normative":
+                verified_normative = True
+            continue
+        if status != "missing":
+            return False
+        if _ref_gap_code(ref, status) != MISSING_EXTERNAL_TARGET_CODE:
+            return False
+        if ref.get("warnings"):
+            return False
+        if role == "normative":
+            missing_normative = True
+        missing_alias = True
+    # Result status is derived from normative refs only. Verified normative
+    # evidence alongside an absent target is ``partial``; an already resolved
+    # normative ref alongside an absent non-normative citation is ``resolved``;
+    # a missing non-normative citation alone is ``none``. Keep other partial
+    # results, including partial extractions, strict via the checks above.
+    if result_status == "partial" and not verified_normative:
+        return False
+    if result_status == "resolved" and (
+        not verified_normative or missing_normative
+    ):
+        return False
+    if result_status == "none" and has_normative:
+        return False
+    return missing_alias
+
+
 def _append_unique(target: list, item: Any, key: tuple) -> None:
     for existing in target:
         if key in existing.get("_seen_keys", ()):  # pragma: no cover — internal helper
@@ -671,9 +735,18 @@ def _build_unit_context(
     report_sources: list[dict] = []
     model_gaps: list[dict] = []
     report_gaps: list[dict] = []
+    provenance: list[dict] = []
     inherited_match_clues: list[str] = []
     explicit_judge_groups: dict[tuple[str, str], dict] = {}
-    critical = result.get("critical_unresolved") is True
+    provenance_only = _is_provenance_only_missing(
+        result=result,
+        result_status=result_status,
+        explicit_refs=explicit_refs,
+        ledger=ledger,
+    )
+    critical = (
+        False if provenance_only else result.get("critical_unresolved") is True
+    )
 
     def add_source(source: dict) -> None:
         if source and source not in report_sources:
@@ -751,7 +824,10 @@ def _build_unit_context(
                     _add_report_gap(report_gaps, "REPORT_DISALLOWED", "referential")
 
     # Result-level statuses without specific ref evidence.
-    if result_status in {"ambiguous", "missing", "conflict", "unsupported"}:
+    if (
+        not provenance_only
+        and result_status in {"ambiguous", "missing", "conflict", "unsupported"}
+    ):
         code = _STATUS_CODES.get(result_status, result_status.upper())
         _add_gap(model_gaps, code, "normative")
         _add_report_gap(report_gaps, code, "normative")
@@ -851,10 +927,13 @@ def _build_unit_context(
                     process_evidence(evidence, role, include_in_model=False)
         else:
             code = _ref_gap_code(ref, status)
-            _add_gap(model_gaps, code, role)
-            _add_report_gap(report_gaps, code, role)
-            if role == "normative":
-                critical = True
+            if provenance_only and code == MISSING_EXTERNAL_TARGET_CODE:
+                _add_gap(provenance, code, role)
+            else:
+                _add_gap(model_gaps, code, role)
+                _add_report_gap(report_gaps, code, role)
+                if role == "normative":
+                    critical = True
 
     # Propagate A's safe warning codes as-is (no B-side remapping), for
     # unresolved refs and result-level attachment failures alike.
@@ -884,7 +963,7 @@ def _build_unit_context(
         _add_report_gap(report_gaps, code, "coverage")
         critical = True
 
-    if result_status == "partial":
+    if result_status == "partial" and not provenance_only:
         critical = True
         if not any(g.get("role") == "normative" for g in model_gaps):
             _add_gap(model_gaps, "PARTIAL", "normative")
@@ -1082,6 +1161,10 @@ def _build_unit_context(
             | set(ledger.get("gap_codes") or [])
         ),
     }
+    if provenance_only and provenance:
+        context[PROVENANCE_ONLY_KEY] = True
+        context[PROVENANCE_KEY] = provenance
+        context[PROVENANCE_CODES_KEY] = sorted({item["code"] for item in provenance})
     judge_payload: dict = {}
     if judge_explicit_entries:
         judge_payload["explicit"] = judge_explicit_entries

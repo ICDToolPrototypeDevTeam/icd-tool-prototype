@@ -13,6 +13,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.v4.reference_integration.gap_semantics import (
+    PROVENANCE_SUMMARY_TITLE,
+    is_provenance_only_missing,
+    provenance_summary_lines,
+)
 from app.v4.reference_integration.inherited_judge import (
     JUDGE_FIXED_NOTICE,
     JUDGE_SECTION_TITLE,
@@ -260,6 +265,32 @@ def _render_coverage(coverage: Any) -> list[str]:
     return lines
 
 
+_PROVENANCE_TITLE = "### 非阻断来源说明（仅溯源，不单独阻断）"
+
+_PROVENANCE_POLICY = (
+    "以下为来源溯源事实，不是强制约束缺口或未核实项；请按断言的实际依赖作实质判断：",
+    "- 来源缺失只说明原始外部材料未随附，不得仅因该文件缺失就判为待确认"
+    "（needs_review），也不得自动推定需求已满足。",
+    "- 仅作背景、出处标注或不可执行的提及，只作信息性溯源，不单独阻断。",
+    "- 对明确采用的外部内容，须实质审查其中每项影响技术结论的断言：若其可由本次提供的"
+    "权威 EoICD 及已确认证据独立核实，且没有已证实矛盾，则原始外部文件缺失仅作来源说明，"
+    "不构成强制缺口，也不单独阻断 covered。",
+    "- 若判断某项实质断言必须依赖未提供的外部内容，且本次证据不能独立核实，则保留该项"
+    "真实未核实缺口并判 needs_review；不得猜测缺失内容或默认满足。",
+    "- 已证实的属性、数值、单位、位宽、位偏移、周期、格式、状态或语义矛盾始终优先判为"
+    " inconsistent，不因此降格或隐藏。",
+    "- 其他强制约束未决缺口、权限限制、覆盖不完整、提取警告和模型失败仍按既有严格规则"
+    "阻断；只有所有实质断言已核实且无其他阻断项时才可判 covered，不得仅凭来源说明判 covered。",
+)
+
+
+def _render_provenance_section(context: dict) -> list[str]:
+    lines = provenance_summary_lines(context)
+    if not lines:
+        return []
+    return ["", _PROVENANCE_TITLE, *lines, *_PROVENANCE_POLICY]
+
+
 def _render_legacy_reference_prompt_section(context: dict) -> str:
     """Render the pre-A1 prompt section (byte-for-byte legacy path)."""
     if not isinstance(context, dict) or not context:
@@ -316,6 +347,8 @@ def _render_legacy_reference_prompt_section(context: dict) -> str:
         parts.append("")
         parts.append("### 来源行核对")
         parts.extend(coverage_lines)
+
+    parts.extend(_render_provenance_section(context))
 
     parts.append("")
     parts.append(
@@ -394,6 +427,8 @@ def render_reference_prompt_section(
         parts.append("### 来源行核对")
         parts.extend(coverage_lines)
 
+    parts.extend(_render_provenance_section(context))
+
     if for_consensus is True:
         parts.append("")
         parts.append(_A1_OUTPUT_TITLE)
@@ -454,6 +489,8 @@ def render_reference_gap_summary(
 
     lines: list[str] = []
     seen: set[str] = set()
+    provenance_lines: list[str] = []
+    seen_provenance: set[str] = set()
     for context in contexts:
         for code, role in _context_gaps(context):
             line = _gap_line(code, role)
@@ -461,11 +498,15 @@ def render_reference_gap_summary(
                 seen.add(line)
                 lines.append(line)
         coverage = context.get("coverage")
-        if isinstance(coverage, dict):
+        if isinstance(coverage, dict) and not is_provenance_only_missing(context):
             for line in _render_coverage(coverage):
                 if line not in seen:
                     seen.add(line)
                     lines.append(line)
+        for line in provenance_summary_lines(context):
+            if line not in seen_provenance:
+                seen_provenance.add(line)
+                provenance_lines.append(line)
     for raw in extra_codes or []:
         code = _safe_code(raw)
         role = "coverage" if code in {
@@ -475,6 +516,9 @@ def render_reference_gap_summary(
         if line not in seen:
             seen.add(line)
             lines.append(line)
-    if not lines:
-        return ""
-    return "【未核实项 / 引用核对缺口】\n" + "\n".join(lines)
+    sections: list[str] = []
+    if lines:
+        sections.append("【未核实项 / 引用核对缺口】\n" + "\n".join(lines))
+    if provenance_lines:
+        sections.append(PROVENANCE_SUMMARY_TITLE + "\n" + "\n".join(provenance_lines))
+    return "\n\n".join(sections)
