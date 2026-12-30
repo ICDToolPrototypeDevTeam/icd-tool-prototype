@@ -16,6 +16,8 @@ import '../styles/admin-diagnostics.css'
 
 interface Props {
   jobId: string
+  /** inline：主结果页折叠区；dialog：历史页弹层内打开，挂载即加载且不渲染自身入口。 */
+  variant?: 'inline' | 'dialog'
 }
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error'
@@ -259,8 +261,9 @@ function RoleCard({ role }: { role: AdminRoleDiagnostics }) {
   )
 }
 
-export default function AdminTaskDiagnostics({ jobId }: Props) {
-  const [open, setOpen] = useState(false)
+export default function AdminTaskDiagnostics({ jobId, variant = 'inline' }: Props) {
+  const isDialog = variant === 'dialog'
+  const [open, setOpen] = useState(isDialog)
   const [overviewState, setOverviewState] = useState<LoadState>('idle')
   const [overview, setOverview] = useState<AdminOverviewEnvelope | null>(null)
   const [overviewError, setOverviewError] = useState<AdminDiagnosticsError | null>(null)
@@ -298,12 +301,12 @@ export default function AdminTaskDiagnostics({ jobId }: Props) {
     setApplied(EMPTY_QUERY)
   }
 
-  function resetAll() {
+  function resetAll(nextOpen = false) {
     overviewAbortRef.current?.abort()
     overviewAbortRef.current = null
     overviewSeqRef.current += 1
     restoreOverviewFocusRef.current = false
-    setOpen(false)
+    setOpen(nextOpen)
     setOverviewState('idle')
     setOverview(null)
     setOverviewError(null)
@@ -311,16 +314,18 @@ export default function AdminTaskDiagnostics({ jobId }: Props) {
   }
 
   useEffect(() => {
-    resetAll()
+    // 主结果页初始收起时不发请求；历史页弹层已由管理员显式打开，挂载后直接加载概览。
+    resetAll(isDialog)
+    if (isDialog) void loadOverview()
     return () => {
       overviewAbortRef.current?.abort()
       detailAbortRef.current?.abort()
       overviewSeqRef.current += 1
       detailSeqRef.current += 1
     }
-    // 换到另一任务时撤销旧诊断请求和已展开内容；初始收起时不会发请求。
+    // 换到另一任务时撤销旧诊断请求和已展开内容。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId])
+  }, [jobId, isDialog])
 
   useEffect(() => {
     if (!open || !restoreOverviewFocusRef.current) return
@@ -430,23 +435,28 @@ export default function AdminTaskDiagnostics({ jobId }: Props) {
   const totalPages = Math.max(1, Math.ceil(total / (detail?.page_size ?? 50)))
 
   return (
-    <section className="adm-diag" aria-labelledby="adm-diag-title">
-      <div className="adm-diag__launcher">
-        <div>
-          <h2 id="adm-diag-title">管理员模型诊断</h2>
-          <p>按需查看任务级角色观测与逐需求采用情况。此区域仅管理员可见，不改变上方普通结果与下载。</p>
+    <section
+      className={`adm-diag${isDialog ? ' adm-diag--dialog' : ''}`}
+      aria-labelledby={isDialog ? undefined : 'adm-diag-title'}
+    >
+      {!isDialog && (
+        <div className="adm-diag__launcher">
+          <div>
+            <h2 id="adm-diag-title">管理员模型诊断</h2>
+            <p>按需查看任务级角色观测与逐需求采用情况。此区域仅管理员可见，不改变上方普通结果与下载。</p>
+          </div>
+          <button
+            type="button"
+            className="btn btn--secondary"
+            aria-expanded={open}
+            aria-controls="adm-diag-panel"
+            onClick={open ? handleClose : handleOpen}
+          >
+            <ShieldCheck size={16} aria-hidden="true" />
+            {open ? '收起管理员诊断' : '查看管理员模型诊断'}
+          </button>
         </div>
-        <button
-          type="button"
-          className="btn btn--secondary"
-          aria-expanded={open}
-          aria-controls="adm-diag-panel"
-          onClick={open ? handleClose : handleOpen}
-        >
-          <ShieldCheck size={16} aria-hidden="true" />
-          {open ? '收起管理员诊断' : '查看管理员模型诊断'}
-        </button>
-      </div>
+      )}
 
       {open && (
         <div

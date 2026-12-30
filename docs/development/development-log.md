@@ -97,6 +97,37 @@
 1. 用户先审阅工作树与界面，再在隔离真实后端环境中验收新普通结果/历史、管理员诊断、设置保存及后续新任务生效范围；此后再由用户决定本地提交或交付，不自动操作 Git 或部署。
 2. 部署层如后续制作新交付包，应说明本轮涉及前端静态产物及后端新模块，并按既有手工部署规则单独告知需要执行的更新步骤；本轮未制作交付包、未部署。
 
+### 2026-12-30 F3-06 补充：历史结果页管理员模型诊断备用入口
+
+#### 任务目标
+
+用户反馈主结果页诊断有时看不到，确认“可以顺带改下”历史页管理员备用入口。本次只补齐独立于主结果页、报告预览和普通结果数据的只读查看入口，不定位或修复主结果页偶发消失的原因，不改变后端接口、权限口径或诊断数据范围。
+
+#### 完成内容
+
+1. `AdminTaskDiagnostics.tsx` 增加 `variant: 'inline' | 'dialog'`，默认 `inline`：主结果页仍初始收起、点击才请求概览、再次显式点击才查询逐需求，原筛选、分页、重试与焦点恢复行为保持。`dialog` 由历史弹层显式挂载后自动查询概览，仍不预取逐需求；两种形态复用同一组受校验的只读接口和固定错误文案。
+2. `HistoryList.tsx` 仅对系统管理员且 `task_type === 'correctness'`、`status === 'completed'` 的条目显示“管理员诊断”按钮；列表加载、普通用户、正向完整性任务及未完成任务均不发诊断请求。已完成的旧任务和显式模拟任务也可打开，由后端最终事实决定显示观测或不可用；普通历史的中性采用展示、报告下载与日志等旧入口不变。
+3. 新增 `AdminHistoryDiagnosticsDialog.tsx`，经 portal 挂载到 `body`，弹层内仅有一个诊断面板和自身关闭按钮。打开时锁定页面滚动并聚焦关闭按钮；关闭按钮、Escape、点击遮罩均可退出并归还原焦点与滚动；在途概览或明细随卸载撤销，迟到响应不得重开弹层或写入旧数据。请求失败、无记录与详情筛选均在弹层内如实显示，不依赖 `/correctness` 结果组件是否仍在页面。
+
+#### 修改及新增文件
+
+1. 修改前端生产文件：`frontend/src/components/AdminTaskDiagnostics.tsx`、`frontend/src/components/HistoryList.tsx`、`frontend/src/styles/admin-diagnostics.css`。
+2. 新增前端生产文件：`frontend/src/components/AdminHistoryDiagnosticsDialog.tsx`。
+3. 同步更新 `README.md`、`CHANGELOG.md`、`docs/architecture/current-architecture.md` 与本纪要。后端、`docs/architecture/api.md`、`docs/project/workflow.md`、`docs/project/scope.md` 不改：只读接口、响应结构与权限契约未变。删除文件：无。浏览器脚本、日志、截图全部位于工程外 `C:/tmp/icd_fast3_verify/`，未加入仓库。
+
+#### 验证方式及结果
+
+1. `cd frontend && npm run build`：退出码 0，TypeScript 与 Vite 5.4.21 构建通过，2291 个模块，产物 `dist/assets/index-1pL5ideM.css`（119.79 kB）、`dist/assets/index-aqR_am8l.js`（1,272.89 kB）；仅有既有的大于 500 kB 分包提示。日志 `C:/tmp/icd_fast3_verify/history_diag_build1.log`。
+2. 工程外 `node C:/tmp/icd_fast3_verify/history_diag_browser_check.cjs`：以 Node 24 启动独立临时用户目录的 headless Edge，通过本机回环的虚构内存服务加载最终 `frontend/dist`，不读取真实配置、不调用模型或真实后端。最终 `F306_BROWSER_OK checks=51`，退出码 0。覆盖管理员仅对四类符合条件的行看到按钮且初始零诊断请求、普通用户零入口零请求、按所选任务仅先请求一次概览、第二次显式操作才请求逐需求、筛选/清空/重试、503 安全提示、未记录状态、关闭按钮/Escape/遮罩、焦点与滚动恢复、加载中关闭的迟到响应隔离、以及主结果页内联展开/收起回归。无未捕获异常或应用控制台错误；浏览器网络日志仅有两次故意注入的 503。证据 `C:/tmp/icd_fast3_verify/history_diag_browser.log`、`C:/tmp/icd_fast3_verify/history_diag_ui_evidence/`。
+3. 目视核对桌面概览、详情、不可用和移动端截图，并量化 390×844 窄屏：文档宽 390，弹层面板 `left=10/right=380/top=10/bottom=834`，面板 client/scroll 均 370；仅弹层 body 纵向滚动（clientHeight 746、scrollHeight 3169），四张观测/逐需求宽表均在自身 `overflow-x:auto` 容器内横向滚动，未撑破弹层。
+4. 静态收尾：`git diff --check` 通过；核对最终差异仅含上述前端、文档改动。本次是最终静态产物对虚构契约服务的离线浏览器验收，不等同于真实后端全链路、真实提供方或部署环境验收；未执行 Docker 构建/重启、真实任务重跑、Git 提交或推送。
+
+#### 遗留问题及下一步
+
+1. 主结果页有时看不到的原因为未定位，本次备用入口不修复该问题；如需排查需另取复现时间点、任务 ID、浏览器控制台与失败时页面状态。
+2. 历史入口仅针对已完成正确性任务，因为诊断只读取已完成任务的最终文件；失败、中断、运行中或正向任务没有该入口，仍使用原错误提示、运行日志或后端只读接口。旧任务可能只有“未保留诊断记录”的可用性说明。
+3. 新入口尚未部署到运行中的交付包；须按既有手工部署规则更新前端静态产物后再在生产式界面验收。建议用户先审阅并决定是否与 F3-05/F3-06 改动一并提交。
+
 ### 2026-12-29 F3-04 多模型裁判后端接入冻结实例、共享准入与可恢复尝试
 
 #### 任务目标

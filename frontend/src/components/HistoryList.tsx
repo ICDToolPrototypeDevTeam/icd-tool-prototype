@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ChevronDown,
   ClipboardList,
@@ -8,6 +8,7 @@ import {
   Paperclip,
   RefreshCw,
   ScrollText,
+  ShieldCheck,
   Trash2,
   type LucideIcon,
 } from 'lucide-react'
@@ -26,6 +27,7 @@ import {
 import { useAuth } from '../auth/AuthContext'
 import type { V4HistoryItem, V4HistoryOutputs } from '../types'
 import { classifyCorrectnessResult } from '../utils/taskView'
+import AdminHistoryDiagnosticsDialog from './AdminHistoryDiagnosticsDialog'
 import '../styles/task-view.css'
 
 const TASK_LABEL: Record<string, string> = {
@@ -222,6 +224,8 @@ export default function HistoryList() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [diagnosticsTask, setDiagnosticsTask] = useState<{ jobId: string; taskLabel: string } | null>(null)
+  const closeDiagnostics = useCallback(() => setDiagnosticsTask(null), [])
 
   function load() {
     setLoading(true)
@@ -347,6 +351,9 @@ export default function HistoryList() {
         {items.map((item) => {
           const locked = UNDELETABLE.has(item.status)
           const isReverse = item.task_type === 'correctness'
+          // 诊断只读取已完成任务的最终文件；历史列表仅在管理员显式点击后请求。
+          const canInspectDiagnostics = isAdmin && isReverse && item.status === 'completed'
+          const taskLabel = item.input_files.length > 0 ? item.input_files.join('、') : item.job_id
           const reverseView = isReverse
             ? classifyCorrectnessResult({ overview: item.overview, reports: item.reports, outputs: item.outputs })
             : null
@@ -435,7 +442,7 @@ export default function HistoryList() {
                     正是用户唯一能拿到、也唯一想看的东西（出错原因与执行过程）；
                     匹配中间产物（reverse_matches）是「查看」而非下载——新标签页
                     打开、浏览器直接按 JSON 渲染，排查匹配问题时不必先把文件下走。 */}
-                {reportEntries.length > 0 || available.length > 0 || item.has_reverse_matches || item.has_log || showInputs || showAttachments ? (
+                {reportEntries.length > 0 || available.length > 0 || item.has_reverse_matches || item.has_log || showInputs || showAttachments || canInspectDiagnostics ? (
                   <div className="history__downloads">
                     {reportEntries.map((report) => report.exists ? (
                       <a
@@ -484,6 +491,18 @@ export default function HistoryList() {
                         运行日志
                       </a>
                     )}
+                    {canInspectDiagnostics && (
+                      <button
+                        type="button"
+                        className="history__download history__diagnostics-trigger"
+                        aria-haspopup="dialog"
+                        aria-label={`查看管理员模型诊断：${taskLabel}`}
+                        onClick={() => setDiagnosticsTask({ jobId: item.job_id, taskLabel })}
+                      >
+                        <ShieldCheck size={14} aria-hidden="true" />
+                        管理员诊断
+                      </button>
+                    )}
                     {showInputs && (
                       <FileDownloadMenu
                         label="上传文件"
@@ -520,6 +539,14 @@ export default function HistoryList() {
           )
         })}
       </div>
+      {diagnosticsTask && (
+        <AdminHistoryDiagnosticsDialog
+          key={diagnosticsTask.jobId}
+          jobId={diagnosticsTask.jobId}
+          taskLabel={diagnosticsTask.taskLabel}
+          onClose={closeDiagnostics}
+        />
+      )}
     </div>
   )
 }
