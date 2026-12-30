@@ -51,6 +51,52 @@
 
 ## 3. 开发记录
 
+### 2026-12-30 F3-05 普通中性投影、管理员诊断与动态设置后端，以及 F3-06 前端接入
+
+#### 任务目标
+
+按用户确认的 P1–P3、D1–D8 与既有修订计划，先完成 F3-05 后端及隔离验收，再在 F3-05 通过后实施 F3-06 前端，供用户早晨验收。仅新诊断及新增诊断字段按管理员边界；普通新任务只呈现已发布的中性采用事实、真实模型文字与真实评审意见，显式模拟保留标注“模拟”的规范合成计数。旧任务、旧工作簿、旧错误诊断与日志不改写。不调用真实付费、内网或生产提供方，不读取真实配置/密钥/生产输出，不执行 Docker、Celery、部署或 Git 提交/推送/PR。
+
+#### 完成内容
+
+1. F3-05 普通投影：新任务从首份输出前写发布者标记，冻结失败、取消、早崩保持 fail-closed；成功时先在 staging 写齐并校验，再原子发布 `output_manifest.json`。普通结果、历史和下载由中性采用投影驱动，显式模拟统一标注，K=0 不补造模型。动态工作簿只为实际被采用实例建报告，默认候选全采用且分析可用时保留旧六文件、布局和命名；新普通报告以固定中性说明替代规则/保守/失败/模拟回退叙述，保留真实模型/缓存文字与评审意见。旧任务无标记仍走原固定路径。
+2. F3-05 管理员与设置：新增仅管理员的按需概览与逐需求筛选分页端点，应用层鉴权并独立校验任务访问；从最终审计只投影四角色观测、稀疏覆盖和白名单字段，区分未记录与零，原因码/状态码受控，不返回原始消息、响应体、usage、URL 或凭据。最终加固在审计生产端清洗限长公开展示副本，保留合法长标识/内部空格，对非空但不可展示的过滤模型标识返回 422 而非静默放宽。运行时设置新增动态公开 `models` 契约与按实例增量 PATCH 语义，仅可用实例的实际模型标识及受支持思考可改，保存只影响以后新建并启动的任务；旧固定字段仅兼容。
+3. F3-06 普通结果和历史：`utils/taskView.ts` 严格区分 v1、legacy、unavailable、invalid；仅 v1 用权威清单与采用总览，只有 `exists=true` 的 EoICD/多模型 xlsx 进入清单预览，其余按描述符下载或禁用；v1 非法绝不回落旧布尔，旧任务沿用既有界面。显式模拟名称与业务标签/顺序原样展示。`useAnalysisJob.ts` 对已完成但结果读取失败提供单飞手动重读，不取消、不重提、不恢复状态轮询，序号/挂载清理防止重复与过期响应覆盖；兼容旧错误和日志视图。
+4. F3-06 管理员与设置：`AdminTaskDiagnostics.tsx` 仅管理员且由结果页显式展开后请求概览，逐需求区再次显式点击才查询；显示四角色执行三态、实际/未采用候选、可读状态原因、已观测实例筛选、关键词及后端分页，异常使用固定安全文案，403/非法数据不提供无效重试。普通用户与折叠态零诊断请求，历史不嵌诊断。`SettingsPage.tsx` 只渲染后端实际声明实例，可用实例才可编辑，未配置/禁用只读说明，逐实例撤销，仅提交脏字段并合并服务端确认值而不覆盖保存期间的新输入；旧后端缺少 `models` 或显式返回 `null` 时显示只读兼容。逐需求筛选、清空、分页或重试完成后恢复键盘焦点到带名称的结果区域，总览重试同理，初次打开不主动移动焦点。窄屏自动验收发现角色卡内宽表撑开面板，已以网格轨/最小宽度约束修复，宽表仅在外层滚动。
+
+#### 新增/修改文件
+
+1. F3-05 修改后端生产文件：`backend/app/api/v4/{history,jobs,outputs,router,schemas}.py`、`backend/app/runtime_settings.py`、`backend/app/v4/doc_generators/analysis_report_excel_generator.py`、`backend/app/v4/pipeline.py`。
+2. F3-05 新增后端生产文件：`backend/app/api/v4/model_diagnostics.py`、`backend/app/v4/reporting/{adoption_projection,output_manifest,admin_diagnostics}.py`、`backend/app/v4/doc_generators/dynamic_report_excel_generator.py`。
+3. F3-06 修改前端生产文件：`frontend/src/{types.ts,api/index.ts,hooks/useAnalysisJob.ts,components/CorrectnessResultView.tsx,components/HistoryList.tsx,pages/CorrectnessPage.tsx,pages/SettingsPage.tsx}`。新增前端生产文件：`frontend/src/{utils/taskView.ts,api/diagnostics.ts,components/AdminTaskDiagnostics.tsx,styles/task-view.css,styles/admin-diagnostics.css,styles/settings-runtime.css}`。
+4. 正式文档：`docs/architecture/api.md`、`docs/project/workflow.md`、`docs/architecture/current-architecture.md`、`README.md`、`CHANGELOG.md`、本纪要。`docs/project/scope.md` 未改，项目输入输出范围未扩张。删除文件：无。测试、探针、日志、截图与浏览器脚本全部在工程外 `C:/tmp/icd_fast3_tests`、`C:/tmp/icd_fast3_verify`、`C:/tmp/icd_fast3_sdd`；`frontend/dist` 为构建产物，不纳入改动。
+
+#### 验证方式
+
+1. F3-05 隔离后端测试：在 `backend`、工程外测试目录及 UTF-8 环境变量下，以 Python `unittest` 分组运行 `test_admin_diagnostics`、`test_adoption_projection`、`test_output_manifest`、动态工作簿、API 与设置相关套件；另运行构造的离线生产者动态报告、早崩/取消与管理员 HTTP 端到端核验。真实配置、真实模型和输出目录均未使用。
+2. F3-06 静态构建：`cd frontend && npm run build`（`tsc && vite build`）。
+3. F3-06 实际浏览器交互：工程外 `C:/tmp/icd_fast3_verify/f306_browser_check.cjs`，以 Node 24 启动独立临时用户目录的 headless Edge，经本机回环端口加载最终 `frontend/dist`；所有身份、任务、审计、设置与 xlsx 均为内存虚构，由脚本内 HTTP 服务响应。检查真实 React 交互、请求参数/次数、禁用/重试/取消过期响应、原样中文标签与数值、真实生成 xlsx 字节预览、错误注入与固定文案，并保存截图供目视检查。
+4. 静态收尾：`git diff --check`、`git status --porcelain` 核对范围，确认无测试/证据进入仓库。
+
+#### 验证结果
+
+1. F3-05 最终聚焦套件全部退出码 0：管理员诊断 32、采用投影 11、清单 8（其中 2 项为既有的平台跳过）、工作簿 5、API 7、设置 5。最终修订后再次运行工程外安全用例 7 项通过并编译通过。日志为 `C:/tmp/icd_fast3_verify/f305_final2_*` 与 `f305_final_secfix.log`。
+2. 离线真实流程核验：动态报告、早崩 fail-closed、真实全失败 K=0 管线均得到预期结果；管理员 HTTP 端到端 43 项通过。并发真实采用的顺序非确定，外部断言按实例集合校验，不改产品顺序语义。独立只读复审仅复核最终三项安全修订并判 CLEAR，无 Critical/Important；审阅者未运行测试。
+3. 已知基线不绿，不隐去：更广的 F3-04/运行设置/端到端套件在最后三项后端加固之前运行时，`test_runtime_settings` 为 24 项中 1 项预期过时错误（仍期望对不支持思考的实例开启成功，现按契约拒绝），`test_step4_e2e_wiring` 为 15 项中 1 项失败（仍断言旧固定文件名而动态输出已有新文件名）。最后加固后未重跑这两套，未删除或放宽任何产品测试断言；聚焦 F3-05 套件与上述离线流程在最终修订后通过。
+4. F3-06 首轮构建暴露两处 TypeScript 类型收窄比较错误及一处未使用导入，均修正；最终 `npm run build` 退出码 0，Vite 5.4.21 / TypeScript 通过，2290 个模块，产物 `index-CaMwqiAb.js`（1,270.84 kB）、`index-DrKAZ0BT.css`（117.57 kB），仅有既有大于 500 kB 分包提示。证据 `C:/tmp/icd_fast3_verify/f306_build5.log`。工程外纯视图契约校核也通过：9 个有效/旧任务案例、12 个变异案例及边界检查。
+5. 最终浏览器运行 `F306_BROWSER_OK checks=117`，退出码 0；无未捕获异常。覆盖普通/管理员/普通用户、显式模拟、v1/legacy/unavailable/invalid 历史、两份真实发明 xlsx 预览、五份清单下载、在途结果失败两次后手动重试成功（状态查询仅 1 次、结果 GET 共 3 次、无取消/重提）、诊断折叠零请求、四角色观测、筛选/分页/422/503/403/缺记录/畸形响应/关闭后迟到响应、设置部分保存/空白拒绝/422/503/畸形/旧后端只读/保存期间新输入保留。独立只读复审提出并在交验前修复四项：合法零次模型行被总览误拒绝、显式 `models:null` 未走旧后端兼容、分页/重试后键盘焦点丢失、响应体中途断连被误判为不可重试数据错误；复审者只读检查最终代码后确认无 Critical/Important 或需修改的 Minor，未由复审者运行测试。更新后的真实浏览器回归覆盖零计数中性行显示、两种旧后端返回（缺键/显式 null）、中途断连可重试并恢复、以及聚焦后筛选/重试/上一页/下一页/总览重试后的焦点目标。390×844 窄屏 `document` 宽 375、面板 client/scroll 均 325，四张有记录的宽表在各自滚动容器内，无文档级横向溢出。浏览器控制台仅两次故意注入的结果读取失败日志，其余网络错误日志均为故意注入的 422/503/403 及截断响应；目视检查了结果、模拟、管理员概览/明细、历史、设置及移动端截图。证据 `C:/tmp/icd_fast3_verify/f306_browser.log`、`f306_ui_evidence/`。该验收是最终静态产物对虚构契约服务的浏览器交互验收，不等同于真实后端全链路或生产环境验收。
+
+#### 遗留问题
+
+1. 尚未在 Docker/Celery/Redis、真实提供方网关或真实配置上完整联调及部署；真实花费、真实返回模型归属、超时/网络与生产输出未在本轮验证。用户早晨人工验收也尚待进行。旧任务真实工作簿只靠既有回归与保留路径，未读取生产输出。
+2. 管理员诊断最终修订仍有非阻断 Minor 未修/未复审：凭据赋值正则不覆盖无认证方案的裸 `Authorization:`、`Proxy-Authorization:` 及空格分隔的 `api_key value`；认证值形态可能对无害展示名（如理论上的 “Basic Model”）过脱敏，只影响展示；读取端在输出条数上限前规范化旧审计原始 `requirement_ids`，手工篡改旧审计内部文件时仍可能放大内存。属于纵深防御边缘，不改上述核心验收结论，不在本轮顺手扩展。
+3. 前述两套旧基线断言与当前动态行为不一致，未在本轮调整；真实环境验收前应单列确认是更新旧测试预期还是另行处理，不能将全量回归写成全绿。
+
+#### 下一步建议
+
+1. 用户先审阅工作树与界面，再在隔离真实后端环境中验收新普通结果/历史、管理员诊断、设置保存及后续新任务生效范围；此后再由用户决定本地提交或交付，不自动操作 Git 或部署。
+2. 部署层如后续制作新交付包，应说明本轮涉及前端静态产物及后端新模块，并按既有手工部署规则单独告知需要执行的更新步骤；本轮未制作交付包、未部署。
+
 ### 2026-12-29 F3-04 多模型裁判后端接入冻结实例、共享准入与可恢复尝试
 
 #### 任务目标

@@ -19,11 +19,14 @@ import {
   getForwardDownloadUrlV4,
   getInputDownloadUrlV4,
   getJobLogDownloadUrlV4,
+  getManifestDownloadUrlV4,
   getReverseMatchesViewUrlV4,
   listHistoryV4,
 } from '../api'
 import { useAuth } from '../auth/AuthContext'
 import type { V4HistoryItem, V4HistoryOutputs } from '../types'
+import { classifyCorrectnessResult } from '../utils/taskView'
+import '../styles/task-view.css'
 
 const TASK_LABEL: Record<string, string> = {
   correctness: '正确性分析',
@@ -343,7 +346,17 @@ export default function HistoryList() {
       <div className="history__list">
         {items.map((item) => {
           const locked = UNDELETABLE.has(item.status)
-          const available = downloadsFor(item.task_type).filter((s) => item.outputs[s.key])
+          const isReverse = item.task_type === 'correctness'
+          const reverseView = isReverse
+            ? classifyCorrectnessResult({ overview: item.overview, reports: item.reports, outputs: item.outputs })
+            : null
+          // 只有旧任务按六个历史布尔值提供固定下载；新任务或未知形状不退回猜测。
+          const available = reverseView !== null
+            ? (reverseView.kind === 'legacy'
+                ? downloadsFor(item.task_type).filter((s) => item.outputs[s.key])
+                : [])
+            : downloadsFor(item.task_type).filter((s) => item.outputs[s.key])
+          const reportEntries = reverseView?.kind === 'v1' ? reverseView.reports : []
           // 输入文件与任务附件均仅管理员可下载（后端对普通用户已置空，双保险）
           const inputs = item.inputs ?? []
           const showInputs = isAdmin && inputs.length > 0
@@ -391,12 +404,62 @@ export default function HistoryList() {
                   )}
                 </div>
 
+                {reverseView?.kind === 'v1' && (
+                  <div className="tv-history-adoption">
+                    <strong>模型采用：</strong>
+                    {reverseView.overview.adopted_models.length > 0 ? (
+                      <>
+                        {reverseView.overview.adopted_models.map((model, index) => (
+                          <span key={model.instance_id}>
+                            {index > 0 ? '、' : ''}{model.display_name}（采用 {model.adopted_requirement_count} 项）
+                          </span>
+                        ))}
+                        <span>；无实际采用模型的需求：{reverseView.overview.zero_adopted_requirements} 项</span>
+                      </>
+                    ) : (
+                      <span>无实际采用模型（保守处理）；共 {reverseView.overview.total_requirements} 项需求</span>
+                    )}
+                  </div>
+                )}
+                {reverseView?.kind === 'legacy' && (
+                  <div className="tv-history-adoption">旧任务仅保留历史输出，不含模型采用统计。</div>
+                )}
+                {reverseView?.kind === 'unavailable' && (
+                  <div className="tv-history-adoption">暂无可发布的输出记录，暂不提供报告下载或模型采用统计。</div>
+                )}
+                {reverseView?.kind === 'invalid' && (
+                  <div className="tv-history-adoption">结果信息格式异常，暂不展示报告下载或模型采用统计。</div>
+                )}
+
                 {/* 日志与产物并列：失败 / 中断的任务一个产物都没有，日志往往
                     正是用户唯一能拿到、也唯一想看的东西（出错原因与执行过程）；
                     匹配中间产物（reverse_matches）是「查看」而非下载——新标签页
                     打开、浏览器直接按 JSON 渲染，排查匹配问题时不必先把文件下走。 */}
-                {available.length > 0 || item.has_reverse_matches || item.has_log || showInputs || showAttachments ? (
+                {reportEntries.length > 0 || available.length > 0 || item.has_reverse_matches || item.has_log || showInputs || showAttachments ? (
                   <div className="history__downloads">
+                    {reportEntries.map((report) => report.exists ? (
+                      <a
+                        key={report.key}
+                        className="history__download"
+                        href={getManifestDownloadUrlV4(item.job_id, report.key)}
+                        download={report.filename}
+                        title={report.filename}
+                      >
+                        <FileSpreadsheet size={14} />
+                        {report.label}
+                      </a>
+                    ) : (
+                      <span
+                        key={report.key}
+                        className="history__download"
+                        style={{ opacity: 0.48, cursor: 'default' }}
+                        aria-disabled="true"
+                        title={`${report.filename} · 文件不可用`}
+                      >
+                        <FileSpreadsheet size={14} />
+                        {report.label}（文件不可用）
+                      </span>
+                    ))}
                     {available.map((spec) => (
                       <a key={spec.key} className="history__download" href={spec.url(item.job_id)} download>
                         <spec.Icon size={14} />
@@ -447,6 +510,8 @@ export default function HistoryList() {
                       />
                     )}
                   </div>
+                ) : reverseView?.kind === 'v1' ? (
+                  <div className="history__missing">本次任务没有可下载的报告。</div>
                 ) : (
                   <div className="history__missing">无可下载产物（任务未跑完或生成失败）</div>
                 )}

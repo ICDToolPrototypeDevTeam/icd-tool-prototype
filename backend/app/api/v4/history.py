@@ -65,6 +65,12 @@ from app.auth.security_levels import (
 from app.job_log import LOG_FILE_NAME, job_log_store
 from app.job_manager import MANIFEST_NAME, Job, JobStatus, job_manager
 from app.v4.config import get_output_root
+from app.v4.reporting.output_manifest import (
+    PUBLISHER_MARKER,
+    load_task_result_read_model,
+    output_flags_from_manifest,
+    read_manifest,
+)
 
 
 router = APIRouter()
@@ -255,6 +261,18 @@ def _history_item(
             None,
         )
 
+    manifest, manifest_status = read_manifest(out_dir, job_dir.name)
+    readable = None
+    if manifest_status == "ok":
+        readable = load_task_result_read_model(out_dir, job_dir.name)
+        outputs = V4HistoryOutputs(
+            **output_flags_from_manifest(readable), forward_xlsx=False, forward_docx=False
+        )
+    elif manifest_status == "invalid" or (out_dir / PUBLISHER_MARKER).exists():
+        outputs = V4HistoryOutputs()
+    if readable is not None and str(data.get('status') or '') != 'completed':
+        readable = None
+
     owner_id = data.get('owner_id')
     owner_username = data.get('owner_username')
     created = _parse_iso(data.get('created_at')) or fallback
@@ -308,6 +326,8 @@ def _history_item(
                 else []
             ),
             inputs=input_items,
+            overview=readable['overview'] if readable else None,
+            reports=readable['reports'] if readable else None,
         ),
         created,
         owner_id if isinstance(owner_id, str) else None,

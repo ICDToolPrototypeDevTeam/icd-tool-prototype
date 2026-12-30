@@ -15,11 +15,14 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import textwrap
 import threading
 import time
 import types
+import unicodedata
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
@@ -47,6 +50,20 @@ from app.v4.doc_generators.diff_report_excel_generator import (
     generate_consensus_report as gen_consensus_report,
 )
 from app.v4.doc_generators.analysis_report_excel_generator import generate_analysis_report
+from app.v4.doc_generators.dynamic_report_excel_generator import (
+    generate_dynamic_consensus_report,
+    generate_dynamic_single_report,
+)
+from app.v4.reporting.adoption_projection import (
+    project_adoption_facts,
+    project_public_artifacts,
+)
+from app.v4.reporting.output_manifest import (
+    PUBLISHER_MARKER,
+    manifest_path,
+    publish_output_manifest,
+    read_manifest,
+)
 from app.v4.reporting.analysis_report_builder import (
     ANALYSIS_REPORT_DATA_FILENAME,
     build_analysis_report_data,
@@ -1363,6 +1380,22 @@ ROLE_RUNTIME_CACHE_FILENAME = "role_runtime_cache.jsonl"
 ROLE_USAGE_AUDIT_FILENAME = "role_usage_audit.json"
 ROLE_USAGE_AUDIT_NAMESPACE = "f3-04.task-role-usage.v1"
 ROLE_USAGE_AUDIT_SCHEMA_VERSION = 1
+# F3-05：最终审计随附的只读展示事实，供管理员诊断还原冻结展示名与需求编号。
+# 只是快照公开展示名及规范输入编号的副本，不复制注册表绑定、端点或凭据。
+AUDIT_PUBLIC_MODEL_NAMES_KEY = "public_model_names"
+AUDIT_REQUIREMENT_IDS_KEY = "requirement_ids"
+AUDIT_PUBLIC_TEXT_MAX_LENGTH = 200
+AUDIT_PUBLIC_MAX_ENTRIES = 200_000
+
+
+def _audit_public_text(value: object) -> str:
+    """审计展示副本的有界文本；保留合法长标识和内部空格，去控制字符。"""
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(
+        ch for ch in value if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+    ).strip()
+    return cleaned if cleaned and len(cleaned) <= AUDIT_PUBLIC_TEXT_MAX_LENGTH else ""
 
 
 def _ordered_unique_strings(values: object) -> list[str]:
@@ -1381,6 +1414,7 @@ def _build_role_usage_audit(
     multi_out: MultiJudgeOutput,
     consensus_out: ConsensusOutput,
     analysis_report_data=None,
+    cases=None,
 ) -> dict:
     """Build the additive, JSON-safe task role audit from persisted role outputs.
 
@@ -1450,11 +1484,32 @@ def _build_role_usage_audit(
                 "narrator_mock": bool(getattr(entry, "narrator_mock", False)),
             })
 
+    public_model_names: dict[str, str] = {}
+    snapshot_models = getattr(snapshot, "models", None)
+    if isinstance(snapshot_models, Mapping):
+        for model_id, selected in snapshot_models.items():
+            display_name = _audit_public_text(getattr(selected, "display_name", None))
+            if isinstance(model_id, str) and model_id and display_name:
+                public_model_names[model_id] = display_name
+    requirement_ids: dict[str, str] = {}
+    for case in cases or ():
+        if len(requirement_ids) >= AUDIT_PUBLIC_MAX_ENTRIES:
+            break
+        case_id = getattr(case, "case_id", None)
+        requirement = getattr(case, "hlr_requirement", None)
+        if not isinstance(case_id, str) or not case_id or not isinstance(requirement, Mapping):
+            continue
+        hlr_id = _audit_public_text(requirement.get("hlr_id"))
+        if hlr_id:
+            requirement_ids[case_id] = hlr_id
+
     audit = {
         "schema_version": ROLE_USAGE_AUDIT_SCHEMA_VERSION,
         "namespace": ROLE_USAGE_AUDIT_NAMESPACE,
         "snapshot_revision": getattr(snapshot, "revision", None),
         "candidates": list(getattr(snapshot, "judge_candidates", ()) or ()),
+        AUDIT_PUBLIC_MODEL_NAMES_KEY: public_model_names,
+        AUDIT_REQUIREMENT_IDS_KEY: requirement_ids,
         "task_run_id": multi_meta.get("task_run_id"),
         "roles": {
             "judge": {
@@ -1784,6 +1839,7 @@ def _run_frozen_reverse_tail(
         multi_out=multi_out,
         consensus_out=consensus_out,
         analysis_report_data=analysis_report_data,
+        cases=cases,
     )
     audit_path = output_dir / ROLE_USAGE_AUDIT_FILENAME
     _write_text_atomic(
@@ -1797,56 +1853,81 @@ def _run_frozen_reverse_tail(
     else:
         token_snapshot, tokens_by_model = None, {}
 
-    # Keep the existing deliverable generators and their best-effort Excel
-    # behavior.  Dynamic/arbitrary-roster Excel presentation belongs to F3-05.
-    try:
-        print("  → 不一致性分析报告")
-        generate_analysis_report(
-            analysis_report_data,
-            output_dir / "EoICD与SWHLR不一致问题清单.xlsx",
-            total_tokens=token_snapshot,
-            reference_notes=reference_notes,
-        )
-    except Exception as exc:  # noqa: BLE001 — xlsx failure does not invalidate truth artifacts
-        print(
-            "  [report] analysis xlsx generation failed: "
-            f"{type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-
-    model_display = {"deepseek": "DeepSeek", "minimax": "MiniMax", "qwen": "Qwen"}
-    for model in ("deepseek", "minimax", "qwen"):
-        display = model_display[model]
-        print(f"  → {display} 单模型报告")
-        generate_consistency_report(
-            report_path,
-            output_dir / f"EoICD与SWHLR单模型差异分析报告_{display}.xlsx",
-            model=model,
-            total_tokens=(
-                tokens_by_model.get(model, 0) if token_snapshot is not None else None
-            ),
-            cases=cases,
-            consensus_path=consensus_path,
-            system_name=system_name,
-            hlr_file=hlr_file_name,
-            publisher_file=publisher.name if publisher is not None else "",
-            subscriber_file=subscriber.name if subscriber is not None else "",
-            reference_notes=reference_notes,
-        )
-
-    print("  → 多模型报告")
-    gen_consensus_report(
-        consensus_path,
-        output_dir / "reverse_matches.json",
-        output_dir / "EoICD与SWHLR多模型差异分析报告.xlsx",
-        total_tokens=token_snapshot,
-        cases=cases,
-        system_name=system_name,
-        hlr_file=hlr_file_name,
-        publisher_file=publisher.name if publisher is not None else "",
-        subscriber_file=subscriber.name if subscriber is not None else "",
-        reference_notes=reference_notes,
+    # F3-05: render in a task-private staging directory, then replace managed
+    # reports and finally publish the immutable manifest as the success marker.
+    # Only the frozen canonical adoption drives the roster and row selection.
+    task_id = str(getattr(job, "job_id", "") or output_dir.parent.name)
+    facts = project_adoption_facts(
+        task_id=task_id, snapshot=snapshot, multi_out=multi_out,
+        cases=cases, match_output=match_result,
     )
+    planned = project_public_artifacts(facts, include_analysis=True)
+    by_key = {item["key"]: item for item in planned}
+    old_manifest, _old_status = read_manifest(output_dir, task_id)
+    target_manifest = manifest_path(output_dir)
+    # Invalidate the previous publication before touching any managed report.
+    # From here until the final atomic replace, readers see no valid manifest.
+    if target_manifest.is_symlink() or target_manifest.is_dir():
+        raise RuntimeError("unsafe output manifest path")
+    target_manifest.unlink(missing_ok=True)
+    (output_dir / PUBLISHER_MARKER).write_text("f3-05", encoding="utf-8")
+    staging = Path(tempfile.mkdtemp(prefix=".f3-05-staging-", dir=str(output_dir)))
+    include_analysis = False
+    try:
+        try:
+            print("  → 不一致性分析报告")
+            generate_analysis_report(
+                analysis_report_data,
+                staging / by_key["analysis_xlsx"]["filename"],
+                total_tokens=token_snapshot,
+                reference_notes=reference_notes,
+                neutral=True,
+            )
+            include_analysis = True
+        except Exception as exc:  # optional report: never advertised when absent
+            print(f"  [report] optional analysis report not generated: {type(exc).__name__}", file=sys.stderr)
+        for model in facts.models:
+            artifact = by_key[f"consistency_{model.instance_id}_xlsx"] if model.instance_id in ("deepseek", "minimax", "qwen") else next(
+                a for a in planned if a["kind"] == "consistency_single_xlsx" and a["model_instance_id"] == model.instance_id
+            )
+            print(f"  → {facts.public_label(model.instance_id)} 单模型报告")
+            generate_dynamic_single_report(
+                staging / artifact["filename"], facts=facts, model_id=model.instance_id,
+                multi_out=multi_out, consensus_out=consensus_out, cases=cases,
+                system_name=system_name, reference_notes=reference_notes,
+            )
+        print("  → 多模型报告")
+        consensus_artifact = by_key["consensus_xlsx"]
+        generate_dynamic_consensus_report(
+            staging / consensus_artifact["filename"], facts=facts, multi_out=multi_out,
+            consensus_out=consensus_out, match_output=match_result, cases=cases,
+            system_name=system_name, reference_notes=reference_notes,
+        )
+        # All required reports exist in staging; publish only after every move.
+        raise_if_cancelled()
+        final_artifacts = project_public_artifacts(facts, include_analysis=include_analysis)
+        for artifact in final_artifacts:
+            if artifact["key"] == "eoicd_xlsx":
+                continue
+            source = staging / artifact["filename"]
+            if not source.is_file() or source.is_symlink() or source.stat().st_size <= 0:
+                raise RuntimeError(f"report staging verification failed: {artifact['key']}")
+            os.replace(source, output_dir / artifact["filename"])
+        new_names = {a["filename"] for a in final_artifacts}
+        if old_manifest is not None:
+            for old in old_manifest["reports"]:
+                if old["filename"] not in new_names and old["key"] != "eoicd_xlsx":
+                    (output_dir / old["filename"]).unlink(missing_ok=True)
+        if not include_analysis:
+            analysis_path = output_dir / by_key["analysis_xlsx"]["filename"]
+            if analysis_path.is_file() and not analysis_path.is_symlink():
+                analysis_path.unlink(missing_ok=True)
+        published = publish_output_manifest(output_dir, task_id=task_id, facts=facts, include_analysis=include_analysis)
+        if published["reports"] != final_artifacts:
+            raise RuntimeError("published manifest differs from planned reports")
+        print(f"  Output manifest: {target_manifest}")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
     # A cancel observed while reports were being rendered must not be turned
     # into COMPLETED by this tail or by the runner's post-return bookkeeping.
@@ -1907,6 +1988,11 @@ def run_reverse_pipeline(
     """
     # F3-04：poisoned 输出目录必须在 profile/解析/Job 状态或任何产物变更前失败。
     _raise_if_task_directory_durability_failed(output_dir)
+    # F3-05：携带冻结快照的任务从写入第一份输出前就是新发布者。运行中、失败、
+    # 取消或中途崩溃时只有标记、没有有效清单；普通结果/历史/下载不得把此时
+    # Step 1 的半成品 EoICD 表当成旧任务的可用输出。成功时仍只认原子发布清单。
+    if current_model_snapshot() is not None:
+        (output_dir / PUBLISHER_MARKER).write_text("f3-05", encoding="utf-8")
     clock = _StepClock()
     if not (eoicd_json or publisher or subscriber):
         raise ValueError("need eoicd (parsed JSON) or publisher/subscriber (Excel)")

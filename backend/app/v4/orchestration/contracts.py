@@ -18,7 +18,7 @@ import re
 from asyncio import CancelledError
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any
@@ -734,8 +734,8 @@ class CaseRaceResult:
     """Frozen terminal race result: only adopted judgments are exposed."""
 
     decision: CaseDecision
-    judgments: Mapping[str, Mapping[str, Any]] = MappingProxyType({})  # type: ignore[assignment]
-    failures: Mapping[str, Failure] = MappingProxyType({})  # type: ignore[assignment]
+    judgments: Mapping[str, Mapping[str, Any]] = field(default_factory=lambda: MappingProxyType({}))
+    failures: Mapping[str, Failure] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision, CaseDecision):

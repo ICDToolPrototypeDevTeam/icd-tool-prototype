@@ -1,0 +1,99 @@
+/* F3-06：普通结果与历史中的中性采用投影。沿用现有页面版式，不引入诊断配色。 */
+.tv-file-security,
+.tv-ref-summary {
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+
+.tv-file-security { color: #666; }
+.tv-ref-summary { color: #555; }
+
+.tv-adoption {
+  margin-top: 20px;
+  padding: 18px 20px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.tv-adoption__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tv-adoption__head h2 {
+  margin: 0;
+  font-size: 17px;
+  color: #1e293b;
+}
+
+.tv-adoption__head > span { font-size: 13px; color: #64748b; }
+
+.tv-adoption__models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.tv-adoption__model {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #f4f7fb;
+  color: #475569;
+  font-size: 13px;
+}
+
+.tv-adoption__name { color: #1e293b; font-weight: 600; overflow-wrap: anywhere; }
+.tv-adoption__none { margin: 14px 0 0; color: #334155; }
+.tv-adoption__note { margin: 12px 0 0; color: #64748b; font-size: 13px; line-height: 1.7; }
+.tv-legacy-note { margin: 18px 0 0; color: #64748b; font-size: 13px; }
+.tv-preview-grid { margin-top: 24px; }
+.tv-preview-card { height: 480px; }
+.tv-preview-card__body { height: calc(100% - 81px); overflow: auto; }
+.tv-preview-content--limited { max-height: 320px; overflow: auto; }
+.tv-preview-retry { margin-top: 10px; }
+.tv-downloads { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.tv-download--disabled { opacity: 0.48; cursor: default; }
+.tv-no-reports { color: #64748b; font-size: 14px; }
+
+.tv-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 22px 24px;
+  background: #fff;
+  border: 1px solid #dbe3ec;
+  border-radius: 10px;
+  color: #475569;
+}
+
+.tv-notice svg { flex: 0 0 auto; margin-top: 2px; color: #64748b; }
+.tv-notice h2 { margin: 0 0 6px; font-size: 17px; color: #1e293b; }
+.tv-notice p { margin: 0; font-size: 14px; line-height: 1.7; }
+.tv-result-retry {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 24px;
+  background: #fff;
+  border: 1px solid #dbe3ec;
+  border-radius: 10px;
+  color: #475569;
+}
+.tv-result-retry > svg { flex: 0 0 auto; margin-top: 2px; }
+.tv-result-retry h2 { margin: 0 0 6px; font-size: 18px; color: #1e293b; }
+.tv-result-retry p { margin: 0 0 16px; font-size: 14px; }
+.tv-spin { animation: tv-spin 1s linear infinite; }
+@keyframes tv-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .tv-spin { animation: none; }
+}
+.tv-history-adoption { margin-top: 8px; color: #475569; font-size: 13px; line-height: 1.7; }
+.tv-history-adoption strong { color: #1e293b; font-weight: 600; }

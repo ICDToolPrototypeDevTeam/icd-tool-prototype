@@ -63,6 +63,11 @@ export interface AnalysisJobState<T> {
   forceCancelAvailable: boolean
   /** 累计 token 用量；null = 该任务未统计（旧任务）或尚未拿到第一个值 */
   tokenUsage: number | null
+  /** 任务已完成，但结果请求失败；保留观察入口，不发取消、不重新提交任务 */
+  resultLoadFailed: boolean
+  resultLoadRetrying: boolean
+  /** 仅重新获取已完成任务的结果，不修改任务状态 */
+  retryResult: () => void
   start: (
     submit: () => Promise<{ job_id: string }>,
     fetchResult: (jobId: string) => Promise<T>,
@@ -96,7 +101,13 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
   const [cancelRequested, setCancelRequested] = useState(false)
   const [forceCancelAvailable, setForceCancelAvailable] = useState(false)
   const [tokenUsage, setTokenUsage] = useState<number | null>(null)
+  const [resultLoadFailed, setResultLoadFailed] = useState(false)
+  const [resultLoadRetrying, setResultLoadRetrying] = useState(false)
 
+  /** 每次重新开始/挂接/清空递增；旧请求返回即使晚到也不能改写当前页面。 */
+  const runSeqRef = useRef(0)
+  const resultFetchRef = useRef<((jobId: string) => Promise<T>) | null>(null)
+  const resultRetryInFlightRef = useRef(false)
   const timerRef = useRef<number | null>(null)
   const forceTimerRef = useRef<number | null>(null)
   /** 本次运行是否已经发过强制终止。发过之后不再布防计时器，
@@ -131,6 +142,11 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
   }
 
   function clearProgress() {
+    runSeqRef.current += 1
+    resultFetchRef.current = null
+    resultRetryInFlightRef.current = false
+    setResultLoadFailed(false)
+    setResultLoadRetrying(false)
     setProgress('已提交，等待开始')
     setStage('')
     setStageIndex(0)
@@ -175,17 +191,20 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
     fetchResult: (jobId: string) => Promise<T>,
   ) {
     clearTimer()
-    setPageState('processing')
     clearProgress()
+    const seq = runSeqRef.current
+    resultFetchRef.current = fetchResult
+    setPageState('processing')
 
     submit()
       .then((res) => {
+        if (!mountedRef.current || runSeqRef.current !== seq) return
         setJobId(res.job_id)
-        poll(res.job_id, fetchResult)
+        poll(res.job_id, fetchResult, seq)
       })
       .catch((err) => {
         console.error(err)
-        if (mountedRef.current) {
+        if (mountedRef.current && runSeqRef.current === seq) {
           setErrorMessage(toSubmitErrorMessage(err))
           setPageState('error')
         }
@@ -194,11 +213,13 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
 
   function attach(id: string, fetchResult: (jobId: string) => Promise<T>) {
     clearTimer()
-    setPageState('processing')
     clearProgress()
+    const seq = runSeqRef.current
+    resultFetchRef.current = fetchResult
+    setPageState('processing')
     setJobId(id)
     setProgress('正在连接任务…')
-    poll(id, fetchResult)
+    poll(id, fetchResult, seq)
   }
 
   /** 布防「强制终止」计时器；已布防则不动（见 forceTimerRef 注释）。 */
@@ -213,18 +234,20 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
 
   function cancel() {
     const id = jobId
-    if (!id) return
+    if (!id || resultLoadFailed) return
+    const seq = runSeqRef.current
     setCancelRequested(true)          // 乐观置位：按钮立即变「正在终止…」
     scheduleForceCancel()
     cancelJobV4(id).catch((e) => {
       console.error(e)
-      if (mountedRef.current) setCancelRequested(false)
+      if (mountedRef.current && runSeqRef.current === seq) setCancelRequested(false)
     })
   }
 
   function forceCancel() {
     const id = jobId
-    if (!id) return
+    if (!id || resultLoadFailed) return
+    const seq = runSeqRef.current
     // 只停「强制终止」自己的计时器，**不能**动轮询计时器：终止后的最终状态
     // 由后端置位，前端要靠下一次轮询才会翻到「已终止」页
     if (forceTimerRef.current !== null) {
@@ -235,7 +258,7 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
     setForceCancelAvailable(false)
     forceCancelJobV4(id).catch((e) => {
       console.error(e)
-      if (mountedRef.current) {
+      if (mountedRef.current && runSeqRef.current === seq) {
         // 请求没发出去（网络/409）：把按钮放回去让用户能重试
         forceSentRef.current = false
         setForceCancelAvailable(true)
@@ -243,14 +266,51 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
     })
   }
 
-  function poll(id: string, fetchResult: (jobId: string) => Promise<T>) {
+  /** 拉取已完成任务的结果。失败只进入结果重试态；同一时刻最多一个获取请求。 */
+  async function loadCompletedResult(
+    id: string,
+    fetchResult: (jobId: string) => Promise<T>,
+    seq: number,
+    isRetry: boolean,
+  ) {
+    const active = () => mountedRef.current && runSeqRef.current === seq
+    if (!active() || resultRetryInFlightRef.current) return
+    resultRetryInFlightRef.current = true
+    if (isRetry) setResultLoadRetrying(true)
+    try {
+      const result = await fetchResult(id)
+      if (!active()) return
+      setResultData(result)
+      setResultLoadFailed(false)
+      setResultLoadRetrying(false)
+      setPageState('success')
+    } catch (e) {
+      console.error('Failed to fetch results:', e)
+      if (!active()) return
+      setResultData(null)
+      setResultLoadFailed(true)
+      setResultLoadRetrying(false)
+    } finally {
+      if (active()) resultRetryInFlightRef.current = false
+    }
+  }
+
+  function retryResult() {
+    const id = jobId
+    const fetchResult = resultFetchRef.current
+    if (!id || !fetchResult || !resultLoadFailed || resultRetryInFlightRef.current) return
+    void loadCompletedResult(id, fetchResult, runSeqRef.current, true)
+  }
+
+  function poll(id: string, fetchResult: (jobId: string) => Promise<T>, seq: number) {
     const deadline = Date.now() + POLL_DEADLINE_MS
+    const active = () => mountedRef.current && runSeqRef.current === seq
 
     const check = async () => {
-      if (!mountedRef.current) return
+      if (!active()) return
       try {
         const status = await getJobStatusV4(id)
-        if (!mountedRef.current) return
+        if (!active()) return
         if (status.message) setProgress(status.message)
         if (status.stage) setStage(status.stage)
         // 这几个字段后端是 Optional[...]，会回 null；必须用 != null 同时挡掉
@@ -273,21 +333,15 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
         if (status.token_usage != null) setTokenUsage(status.token_usage.total_tokens)
 
         if (status.status === 'completed') {
-          try {
-            const result = await fetchResult(id)
-            if (!mountedRef.current) return
-            setResultData(result)
-          } catch (e) {
-            console.error('Failed to fetch results:', e)
-          }
-          if (mountedRef.current) setPageState('success')
+          // 完成状态已确认，不再轮询；结果载入失败由页面上的重试按钮恢复。
+          await loadCompletedResult(id, fetchResult, seq, false)
         } else if (status.status === 'failed') {
-          if (mountedRef.current) failWith('failed', status.error, '任务在后端执行失败')
+          if (active()) failWith('failed', status.error, '任务在后端执行失败')
         } else if (status.status === 'canceled') {
-          if (mountedRef.current) failWith('canceled', status.error, '任务已被终止')
+          if (active()) failWith('canceled', status.error, '任务已被终止')
         } else if (status.status === 'interrupted' || status.status === 'abandoned') {
           // 进程曾关闭（或用户已放弃）：立即停止轮询，回到上传页由用户选择继续/放弃
-          if (mountedRef.current) {
+          if (active()) {
             failWith(
               status.status,
               status.error,
@@ -297,10 +351,10 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
             )
           }
         } else if (Date.now() < deadline) {
-          timerRef.current = window.setTimeout(check, POLL_INTERVAL_MS)
+          if (active()) timerRef.current = window.setTimeout(check, POLL_INTERVAL_MS)
         } else {
           // 前端放弃轮询 ≠ 任务失败：必须与后端失败明确区分
-          if (mountedRef.current) {
+          if (active()) {
             setError(null)
             setErrorMessage(
               '前端等待已超时（6 小时）。任务可能仍在服务器上运行，' +
@@ -312,7 +366,7 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
       } catch (e) {
         // 任务不存在（后端重启且该任务未留下可恢复记录）→ 立即报错，不再空转
         if (e instanceof ApiError && e.status === 404) {
-          if (mountedRef.current) {
+          if (active()) {
             setError(null)
             setErrorMessage('任务已不存在（服务可能已重启）。请重新提交或从任务列表继续。')
             setPageState('error')
@@ -320,9 +374,9 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
           return
         }
         if (Date.now() < deadline) {
-          timerRef.current = window.setTimeout(check, POLL_INTERVAL_MS)
+          if (active()) timerRef.current = window.setTimeout(check, POLL_INTERVAL_MS)
         } else {
-          if (mountedRef.current) {
+          if (active()) {
             setError(null)
             setErrorMessage(
               '与服务器连接持续失败（6 小时内未能获取任务状态）。' +
@@ -356,6 +410,9 @@ export function useAnalysisJob<T>(): AnalysisJobState<T> {
     cancelRequested,
     forceCancelAvailable,
     tokenUsage,
+    resultLoadFailed,
+    resultLoadRetrying,
+    retryResult,
     start,
     attach,
     cancel,

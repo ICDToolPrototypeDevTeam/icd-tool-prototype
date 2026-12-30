@@ -606,6 +606,14 @@ def update_model_settings(
             cleaned_thinking[field_name] = _clean_thinking(field_name, value)
     for (_field_name, (_env_name, provider)) in MODEL_FIELDS.items():
         _require_updatable(reg, provider)
+    for thinking_field, value in cleaned_thinking.items():
+        if value is True:
+            provider = next(p for _field, (_env, p) in THINKING_FIELDS.items() if _field == thinking_field)
+            spec = reg.get_spec(provider)
+            if spec is None or not spec.thinking_supported:
+                raise SettingsValidationError(
+                    f"{thinking_field} 不支持开启：该模型实例未声明思考能力"
+                )
 
     with _lock:
         base = get_runtime_settings(registry=reg, path=target)
@@ -659,6 +667,11 @@ def _validate_dynamic_updates(
             if not isinstance(value, bool):
                 raise SettingsValidationError(f"models.{label}.thinking 必须是布尔值")
             thinking = value
+            spec = registry.get_spec(model_id)
+            if thinking is True and (spec is None or not spec.thinking_supported):
+                raise SettingsValidationError(
+                    f"models.{label}.thinking 不支持开启：该模型实例未声明思考能力"
+                )
         cleaned[model_id] = ModelOverride(model=model_name, thinking=thinking)
     return cleaned
 

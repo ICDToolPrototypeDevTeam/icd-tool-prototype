@@ -1,12 +1,19 @@
-import { useState, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import {
   CircleCheck, CircleX, CircleHelp, CircleDashed, Table2, FileText, FileSpreadsheet,
-  Hourglass, TriangleAlert, type LucideIcon,
+  Hourglass, TriangleAlert, RefreshCw, type LucideIcon,
 } from 'lucide-react'
-import { getDownloadUrlV4, getPreviewHtmlV4 } from '../api'
-import type { V4JobResultResponse, V4DownloadKind } from '../types'
+import {
+  getDownloadUrlV4,
+  getManifestDownloadUrlV4,
+  getManifestPreviewHtmlV4,
+  getPreviewHtmlV4,
+} from '../api'
+import type { V4JobResultResponse, V4DownloadKind, PublicReportV1 } from '../types'
 import { fileSecurityLevelsText } from '../securityLevels'
+import { correctnessViewOf, isPreviewableReport } from '../utils/taskView'
 import TokenUsageCard from './TokenUsageCard'
+import '../styles/task-view.css'
 
 interface Props {
   data: V4JobResultResponse
@@ -16,7 +23,7 @@ interface Props {
   mock?: boolean
 }
 
-// 图标用 lucide-react 内联 SVG：服务器镜像里只有 9 种西文字体，emoji 会渲染成方框
+// 仅旧任务使用这六个固定入口；新任务只按后端发布的报告描述生成下载。
 const DOWNLOADS: { kind: V4DownloadKind; label: string; desc: string; Icon: LucideIcon }[] = [
   { kind: 'eoicd-xlsx', label: 'EoICD 条目化清单', desc: '条目化需求清单', Icon: FileSpreadsheet },
   { kind: 'consistency/deepseek', label: '差异对比报告(DeepSeek)', desc: 'DeepSeek 模型分析', Icon: FileSpreadsheet },
@@ -31,7 +38,7 @@ const PREVIEWS: { kind: V4DownloadKind; title: string; desc: string; Icon: Lucid
   { kind: 'consensus-xlsx', title: '多模型差异分析报告', desc: '三模型差异分析 Excel', Icon: FileSpreadsheet },
 ]
 
-function outputAvailable(data: V4JobResultResponse, kind: V4DownloadKind): boolean {
+function legacyOutputAvailable(data: V4JobResultResponse, kind: V4DownloadKind): boolean {
   switch (kind) {
     case 'eoicd-xlsx': return data.outputs.eoicd_xlsx
     case 'consistency/deepseek': return data.outputs.consistency_deepseek_xlsx
@@ -48,25 +55,59 @@ function PreviewCard({
   desc,
   Icon,
   jobId,
-  kind,
   isAvailable,
+  legacyKind,
+  manifestKey,
 }: {
-  title: string; desc: string; Icon: LucideIcon; jobId: string; kind: V4DownloadKind; isAvailable: boolean
+  title: string
+  desc: string
+  Icon: LucideIcon
+  jobId: string
+  isAvailable: boolean
+  legacyKind?: V4DownloadKind
+  manifestKey?: string
 }) {
   const [htmlContent, setHtmlContent] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
-    if (!isAvailable) return
+    if (!isAvailable) {
+      setLoading(false)
+      setError('')
+      setHtmlContent('')
+      return
+    }
+    const controller = new AbortController()
+    let active = true
     setLoading(true)
-    getPreviewHtmlV4(jobId, kind)
-      .then((html) => { setHtmlContent(html); setLoading(false) })
-      .catch(() => { setError('暂无法加载预览'); setLoading(false) })
-  }, [jobId, kind, isAvailable])
+    setError('')
+    setHtmlContent('')
+    const load = manifestKey !== undefined
+      ? getManifestPreviewHtmlV4(jobId, manifestKey, controller.signal)
+      : legacyKind !== undefined
+        ? getPreviewHtmlV4(jobId, legacyKind)
+        : Promise.reject(new Error('No preview source'))
+    load
+      .then((html) => {
+        if (!active) return
+        setHtmlContent(html)
+        setLoading(false)
+      })
+      .catch(() => {
+        if (!active || controller.signal.aborted) return
+        setError('暂无法加载预览')
+        setLoading(false)
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [jobId, legacyKind, manifestKey, isAvailable, attempt])
 
   return (
-    <div className="card" style={{ height: 480 }}>
+    <div className="card tv-preview-card">
       <div className="card__header">
         <div className="card__icon card__icon--blue"><Icon size={20} /></div>
         <div>
@@ -74,7 +115,7 @@ function PreviewCard({
           <div className="card__subtitle">{desc}</div>
         </div>
       </div>
-      <div className="card__body" style={{ height: 'calc(100% - 81px)', overflow: 'auto' }}>
+      <div className="card__body tv-preview-card__body">
         {!isAvailable ? (
           <div className="preview-content">
             <div className="preview-empty">
@@ -94,17 +135,14 @@ function PreviewCard({
             <div className="preview-empty">
               <div className="preview-empty__icon"><TriangleAlert size={48} /></div>
               <p>{error}</p>
+              <button type="button" className="btn btn--secondary tv-preview-retry" onClick={() => setAttempt((value) => value + 1)}>
+                <RefreshCw size={14} /> 重试预览
+              </button>
             </div>
           </div>
-        ) : kind === 'eoicd-xlsx' ? (
-          <div
-            className="preview-content"
-            style={{ maxHeight: 320, overflow: 'auto' }}
-            dangerouslySetInnerHTML={{ __html: htmlContent }}
-          />
         ) : (
           <div
-            className="preview-content"
+            className={`preview-content${legacyKind === 'eoicd-xlsx' ? ' tv-preview-content--limited' : ''}`}
             dangerouslySetInnerHTML={{ __html: htmlContent }}
           />
         )}
@@ -154,7 +192,49 @@ function StarBar({
   )
 }
 
+function NeutralResultNotice({
+  title,
+  children,
+  onNewTask,
+}: {
+  title: string
+  children: string
+  onNewTask: () => void
+}) {
+  return (
+    <>
+      <section className="tv-notice" role="status">
+        <FileText size={22} aria-hidden="true" />
+        <div>
+          <h2>{title}</h2>
+          <p>{children}</p>
+        </div>
+      </section>
+      <div className="action-bar">
+        <button className="btn btn--new" onClick={onNewTask}>处理新文件</button>
+      </div>
+    </>
+  )
+}
+
 export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: Props) {
+  const view = correctnessViewOf(data)
+
+  if (view.kind === 'unavailable') {
+    return (
+      <NeutralResultNotice title="暂无可发布的输出记录" onNewTask={onNewTask}>
+        该任务没有可确认的输出清单，暂不提供报告预览、下载或模型采用统计。
+      </NeutralResultNotice>
+    )
+  }
+  if (view.kind === 'invalid') {
+    return (
+      <NeutralResultNotice title="结果信息格式异常" onNewTask={onNewTask}>
+        当前结果缺少一致、可核验的输出与采用信息，暂不展示下载或统计，请重新分析。
+      </NeutralResultNotice>
+    )
+  }
+
   const s = data.summary
   const statusDist = s.status_distribution || {}
   const starDist = s.star_distribution || {}
@@ -178,16 +258,15 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
       color: meta.color,
     })),
   ]
+  const previewReports = view.kind === 'v1' ? view.reports.filter(isPreviewableReport) : []
 
   return (
     <>
       {fileSecurityText && (
-        <div style={{ fontSize: 13, color: '#666', marginBottom: 12 }}>
-          上传文件密级：{fileSecurityText}
-        </div>
+        <div className="tv-file-security">上传文件密级：{fileSecurityText}</div>
       )}
       {refSummary?.enabled && (refSummary.affected_count ?? 0) > 0 && (
-        <div style={{ fontSize: 13, color: '#555', marginBottom: 12 }}>
+        <div className="tv-ref-summary">
           引用解析增强：受影响需求 {refSummary.affected_count ?? 0} · 已解决{' '}
           {refSummary.resolved_count ?? 0} · 存在缺口 {refSummary.gap_count ?? 0}
           {(refSummary.critical_unresolved_count ?? 0) > 0 &&
@@ -198,7 +277,6 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
       )}
       <TokenUsageCard totalTokens={data.token_usage?.total_tokens ?? null} mock={mock} />
 
-      {/* Stat cards row */}
       <div className="stat-cards">
         {statCards.map((sc) => (
           <div key={sc.label} className="stat-card">
@@ -209,7 +287,37 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
         ))}
       </div>
 
-      {/* Star distribution + rating */}
+      {view.kind === 'v1' && (
+        <section className="tv-adoption" aria-labelledby="tv-adoption-title">
+          <div className="tv-adoption__head">
+            <h2 id="tv-adoption-title">模型采用情况</h2>
+            <span>共 {view.overview.total_requirements} 项需求</span>
+          </div>
+          {view.overview.adopted_models.length > 0 ? (
+            <div className="tv-adoption__models">
+              {view.overview.adopted_models.map((model) => (
+                <div className="tv-adoption__model" key={model.instance_id}>
+                  <span className="tv-adoption__name">{model.display_name}</span>
+                  <span>采用 {model.adopted_requirement_count} 项需求</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="tv-adoption__none">无实际采用模型（保守处理）</p>
+          )}
+          <p className="tv-adoption__note">
+            {view.overview.zero_adopted_requirements === view.overview.total_requirements && view.overview.total_requirements > 0
+              ? `全部 ${view.overview.total_requirements} 项需求均未采用模型结论。`
+              : `无实际采用模型的需求：${view.overview.zero_adopted_requirements} 项。`}
+            采用项数按需求计数，模型可重叠；名称标注“模拟”的为模拟结果，不代表真实模型调用。
+          </p>
+        </section>
+      )}
+
+      {view.kind === 'legacy' && (
+        <p className="tv-legacy-note">旧任务仅保留历史输出，不含模型采用统计。</p>
+      )}
+
       <div className="star-section">
         <div className="star-section__header">
           <span>星级评价分布</span>
@@ -220,53 +328,98 @@ export default function CorrectnessResultView({ data, jobId, onNewTask, mock }: 
         <StarBar dist={starDist} agreementDist={s.agreement_distribution} />
       </div>
 
-      {/* Preview cards grid */}
-      <div className="content-grid" style={{ marginTop: 24 }}>
-        {PREVIEWS.map((p) => (
-          <PreviewCard
-            key={p.kind}
-            title={p.title}
-            desc={p.desc}
-            Icon={p.Icon}
-            jobId={jobId}
-            kind={p.kind}
-            isAvailable={outputAvailable(data, p.kind)}
-          />
-        ))}
-      </div>
+      {view.kind === 'v1' ? (
+        previewReports.length > 0 && (
+          <div className="content-grid tv-preview-grid">
+            {previewReports.map((report) => (
+              <PreviewCard
+                key={report.key}
+                title={report.label}
+                desc={`${report.filename} · Excel 表格预览`}
+                Icon={FileSpreadsheet}
+                jobId={jobId}
+                manifestKey={report.key}
+                isAvailable
+              />
+            ))}
+          </div>
+        )
+      ) : (
+        <div className="content-grid tv-preview-grid">
+          {PREVIEWS.map((p) => (
+            <PreviewCard
+              key={p.kind}
+              title={p.title}
+              desc={p.desc}
+              Icon={p.Icon}
+              jobId={jobId}
+              legacyKind={p.kind}
+              isAvailable={legacyOutputAvailable(data, p.kind)}
+            />
+          ))}
+        </div>
+      )}
 
-      {/* Downloads */}
       <div className="downloads-section">
         <div className="downloads-section__title">下载输出文档</div>
-        <div className="downloads-grid downloads-grid--six">
-          {DOWNLOADS.map((d) => {
-            const available = outputAvailable(data, d.kind)
-            return available ? (
-              <a key={d.kind} href={getDownloadUrlV4(jobId, d.kind)} download className="download-card">
-                <span className="download-card__icon"><d.Icon size={24} /></span>
-                <div className="download-card__info">
-                  <div className="download-card__name">{d.label}</div>
-                  <div className="download-card__hint">{d.desc}</div>
+        {view.kind === 'v1' ? (
+          view.reports.length > 0 ? (
+            <div className="downloads-grid tv-downloads">
+              {view.reports.map((report: PublicReportV1) => (
+                <ReportDownload key={report.key} jobId={jobId} report={report} />
+              ))}
+            </div>
+          ) : <p className="tv-no-reports">本次任务没有可下载的报告。</p>
+        ) : (
+          <div className="downloads-grid downloads-grid--six">
+            {DOWNLOADS.map((d) => {
+              const available = legacyOutputAvailable(data, d.kind)
+              return available ? (
+                <a key={d.kind} href={getDownloadUrlV4(jobId, d.kind)} download className="download-card">
+                  <span className="download-card__icon"><d.Icon size={24} /></span>
+                  <div className="download-card__info">
+                    <div className="download-card__name">{d.label}</div>
+                    <div className="download-card__hint">{d.desc}</div>
+                  </div>
+                </a>
+              ) : (
+                <div key={d.kind} className="download-card tv-download--disabled">
+                  <span className="download-card__icon"><d.Icon size={24} /></span>
+                  <div className="download-card__info">
+                    <div className="download-card__name">{d.label}</div>
+                    <div className="download-card__hint">暂未生成</div>
+                  </div>
                 </div>
-              </a>
-            ) : (
-              <div key={d.kind} className="download-card" style={{ opacity: 0.4 }}>
-                <span className="download-card__icon"><d.Icon size={24} /></span>
-                <div className="download-card__info">
-                  <div className="download-card__name">{d.label}</div>
-                  <div className="download-card__hint">暂未生成</div>
-                </div>
-              </div>
-            )
-          })}
-        </div>
+              )
+            })}
+          </div>
+        )}
       </div>
 
       <div className="action-bar">
-        <button className="btn btn--new" onClick={onNewTask}>
-          处理新文件
-        </button>
+        <button className="btn btn--new" onClick={onNewTask}>处理新文件</button>
       </div>
     </>
+  )
+}
+
+function ReportDownload({ jobId, report }: { jobId: string; report: PublicReportV1 }) {
+  const body = (
+    <>
+      <span className="download-card__icon"><FileSpreadsheet size={24} /></span>
+      <div className="download-card__info">
+        <div className="download-card__name">{report.label}</div>
+        <div className="download-card__hint">
+          {report.exists ? report.filename : `${report.filename} · 文件不可用`}
+        </div>
+      </div>
+    </>
+  )
+  return report.exists ? (
+    <a href={getManifestDownloadUrlV4(jobId, report.key)} download={report.filename} className="download-card">
+      {body}
+    </a>
+  ) : (
+    <div className="download-card tv-download--disabled" aria-disabled="true">{body}</div>
   )
 }

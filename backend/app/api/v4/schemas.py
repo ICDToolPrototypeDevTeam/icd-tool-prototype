@@ -159,6 +159,35 @@ class V4JobOutputs(BaseModel):
     analysis_xlsx: bool = False
 
 
+class PublicAdoptedModelV1(BaseModel):
+    instance_id: str
+    display_name: str
+    adopted_requirement_count: int
+
+
+class PublicTaskSummaryV1(BaseModel):
+    """Positive task-level facts only; never carries diagnostics."""
+
+    total_requirements: int
+    adopted_models: list[PublicAdoptedModelV1] = []
+    zero_adopted_requirements: int
+
+
+class PublicArtifactV1(BaseModel):
+    key: str
+    kind: str
+    label: str
+    filename: str
+    exists: bool
+    display_name: Optional[str] = None
+    model_instance_id: Optional[str] = None
+
+
+class PublicTaskResultV1(BaseModel):
+    overview: PublicTaskSummaryV1
+    reports: list[PublicArtifactV1] = []
+
+
 class V4JobResultSummary(BaseModel):
     """V4 反向管线结果摘要。"""
 
@@ -194,6 +223,9 @@ class V4JobResultResponse(BaseModel):
     security_level_label: str = "未设置"
     # 引用解析增强安全摘要（仅计数/原因码）；旧任务或未启用为 None
     reference_summary: Optional[dict] = None
+    # F3-05 additive neutral view; None for historical tasks without manifest.
+    overview: Optional[PublicTaskSummaryV1] = None
+    reports: Optional[list[PublicArtifactV1]] = None
 
 
 # ============================================================================
@@ -330,6 +362,10 @@ class V4HistoryItem(BaseModel):
     # 上传的输入文件（HLR / EoICD 发布方 / 订阅方 / 追溯表）下载清单。
     # **仅管理员可见**：与附件同一口径，普通用户拿到的列表项为空数组。
     inputs: list[V4HistoryInput] = []
+    # F3-05 neutral on-demand projection from the published manifest; legacy
+    # history has these absent (None), never inferred from present-day config.
+    overview: Optional[PublicTaskSummaryV1] = None
+    reports: Optional[list[PublicArtifactV1]] = None
 
 
 class V4HistoryDeleteRequest(BaseModel):

@@ -58,11 +58,12 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 7. 调用后端 `/api/v4/coverage-analysis` 创建任务；
 8. 展示任务处理状态（六步进度）；
 9. 展示处理结果摘要（统计卡片 + 星级分布）；
-10. 提供输出文档预览与下载入口；管理员在任务 / 历史列表可看到“所属账号”列；
+10. 展示处理结果摘要（统计卡片 + 星级分布）与中性“模型采用情况”：仅已发布任务的实际采用实例、采用需求数和无实际采用保守计数，显式模拟保留规范合成计数并标注“模拟”，K=0 不伪造模型；新任务预览与下载只跟随后端 `reports` 权威清单，旧任务保留原固定入口且不补造采用统计。已完成任务的结果读取失败时提供手动重试，仅重读结果，不取消或重提任务；管理员在任务 / 历史列表可看到“所属账号”列；
 11. 提供管理员用户管理与组织机构页：提交新建 / 资料 / 密码 / 锁定 / 解锁 / 角色 / 密级 / 删除 / 组织变更申请，查看"我的申请"并可撤回或发起撤销；提供授权审批页（待审批 / 历史 / 字段级差异 / 通过 / 驳回）；角色为系统内置，页面只提供只读角色说明；
-12. 提供管理员模型设置页面，运行时修改三个模型名称与思考模式开关（无需重启服务）；非系统管理员隐藏该入口；
+12. 提供管理员运行时模型设置页面：按后端实际声明的模型实例动态展示，只允许编辑可用实例的当前模型标识与已声明支持的思考模式，不写死三个模型或供应商；仅提交有改动的字段，保存只影响之后新建并启动的任务，排队或恢复时需按旧配置重建的任务可能失败；旧后端缺少动态列表时只读兼容。非系统管理员隐藏该入口；
 13. 提供审计中心（`/audit`）：概览、登录日志、操作日志、系统运行状态四个标签页；日志支持按时间、结果、角色、模块、操作类型、账号、IP、关键词筛选与服务端分页，详情抽屉展示业务明细；系统运行页用纯 SVG / CSS 图表展示容器资源、任务进程与告警，5 秒轮询且在页面隐藏时暂停；
-14. 提供顶栏“使用说明”帮助按钮：业务用户 / 管理员登录后在任意业务页打开使用说明弹层；内容为构建期静态 HTML（`frontend/src/content/usage-guide.html`，由使用说明文档按正文实际章节重排编号后生成），支持目录锚点在弹层内跳转、Esc / 点击遮罩关闭与移动端全屏。
+14. 提供顶栏“使用说明”帮助按钮：业务用户 / 管理员登录后在任意业务页打开使用说明弹层；内容为构建期静态 HTML（`frontend/src/content/usage-guide.html`，由使用说明文档按正文实际章节重排编号后生成），支持目录锚点在弹层内跳转、Esc / 点击遮罩关闭与移动端全屏；
+15. 仅系统管理员可在已完成的新任务结果页按需展开“管理员模型诊断”：查看四角色逐实例观测、稀疏覆盖记录，以及经显式操作打开的逐需求采用与候选状态、筛选与分页。折叠或普通用户不请求诊断；该前端条件渲染不替代后端鉴权，新普通结果、历史、报告无诊断 DTO；旧错误诊断与运行日志权限不变。
 
 前端不负责：
 
@@ -108,8 +109,8 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `job_log.py`   | 任务日志缓冲、stdout/stderr Tee、线程归属与 job.log 落盘；Celery 模式下 API 进程按字节偏移从 `job.log` 增量同步 Worker 日志（只消费完整行，二进制追加避免 CRLF 字节错位）；不依赖任何 `app.*` 业务模块 |
 | `job_scheduler.py` | **inline 模式**的进程内任务队列：固定 `MAX_CONCURRENT_JOBS`（默认 2）个常驻工作线程领取任务（新任务 FIFO，续跑任务插队首，不抢占执行中任务）；出队时做票据比对（同一任务的旧条目丢弃）与跳过裁决（排队期间被终止 / 放弃的任务不执行，原因写入该任务日志）。Celery 模式下不使用 |
 | `execution/` | 任务执行层（ADR-008）：`config.py`（执行模式与 env 解析）、`celery_app.py`（Celery 应用与长任务参数、worker 启停时启停指标上报）、`dispatcher.py`（投递 / revoke）、`tasks.py`（Worker 侧入口：认领、心跳、执行反向管线，认领后上报任务进程 PID）、`control.py`（Redis 控制面与 Lua 原子操作、活动任务快照、case 额度分配与全局硬闸（ADR-012））、`reaper.py`（失联 Worker 巡检）、`metrics.py`（cgroup 内存 / CPU 采样、任务子进程资源、Redis 指标快照与 1 小时历史，供审计中心系统运行页读取）；只被 `api/v4/runner.py`、`api/v4/jobs.py`、`main.py` 调用，不反向依赖路由层 |
-| `runtime_settings.py` | 运行时模型设置：三个模型名与三个思考开关原子落盘到 `OUTPUT_DIR/settings.json`，保存时写入 `os.environ`，启动时回读；不依赖任何业务管线 |
-| `api/v4/`      | V4 路由层：`router.py`（聚合）、`schemas.py`（响应模型）、`runner.py`（经 `job_scheduler` 入队 + 7 个 derive_*）、`coverage.py` / `jobs.py` / `outputs.py` / `settings.py` |
+| `runtime_settings.py` | 运行时模型设置：原子持久化到 `OUTPUT_DIR/settings.json`，启动时回读。保留旧固定三实例字段；F3-05 只允许对实际注册且可用实例修改当前模型标识与已声明支持的思考开关，不暴露或修改密钥、URL、角色、并发等注册表元数据，也不热改已启动任务快照；不依赖业务管线 |
+| `api/v4/`      | V4 路由层：`router.py`（聚合）、`schemas.py`（响应模型）、`runner.py`（经 `job_scheduler` 入队 + 7 个 derive_*）、`coverage.py` / `jobs.py` / `outputs.py` / `settings.py`；F3-05 增量：`model_diagnostics.py`（仅管理员按需只读诊断），`jobs.py` / `history.py` / `outputs.py` 从原子发布清单投影普通结果、历史与动态下载 |
 | `api/v4/hlr_schemas.py` | HLR 表格样式管理与辅助接口：样式列表 / 新建 / 更新 / 删除、Word 表格 / Excel 表头扫描与试解析（扫描与试解析均不调用 LLM）；内置模板只读（403），未知样式 404、重名 409、配置非法 422 |
 | `api/v4/hlr_detection.py` | 上传前系统类型识别预览接口 `POST /api/v4/hlr/detect-profile`：分块写临时文件（>50MB → 413）、校验 `.docx` / `.xlsx` 后缀、线程池调用 `v4/profile_detection.py`；不创建任务、不落输出、不调用 LLM；损坏文件 → 422；`resolved` / `ambiguous` / `unknown` 均 200 |
 | `v4/profile_detection.py` | HLR 内置系统类型确定性识别（无 FastAPI / LLM / 持久化依赖）：有界提取 `.docx` 表格/段落与 `.xlsx` Sheet 表头/前若干行，按需求编号前缀、结构约束（强信号）与标题/关键词/文件名（弱信号）加权评分；仅候选白名单 `ams` / `fgmc` / `hscu` / `rpdu`（RPDU 仅 `.xlsx`），`generic` / `fsecu` 永不推荐；输出安全摘要证据（不回显完整需求正文）与 `resolved` / `ambiguous` / `unknown` 结论；规则来自各 profile `config.yaml` 的 `auto_detect`（`id_prefixes`、`title_keywords`、`domain_keywords`、`cell_patterns` 等） |
@@ -126,7 +127,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `v4/reference_integration/` | 引用解析增强 B 侧：解析结果白名单投影与缓存、运行时单元与匹配/裁判投影隔离、引用提示段、显式/继承双通道裁判段（`reference_judge.py` 投射显式引用到 `context["judge"]["explicit"]`，`inherited_judge.py` 保留 `context["judge"]["inherited"]`）、引用侧技术断言渲染、共识引用冲突解析与确定性门控（`reference_verdict.py`）、非规范辅助展示与受限报告脱敏、聚合与统计、附件及存储适配；`units.py` 对模型可见但报告禁显的继承引用若实际生成裁判条目仅追加安全 `REPORT_DISALLOWED` 报告缺口；引用技术内容作为需求侧断言不写回父级证据或规范覆盖/阻断，`inconsistent_attributes` 可携带可选 `origin` 来源，不改匹配输入与结果 |
 | `v4/comparison/` | 多模型裁判、Review Agent 共识、一星复查、报告生成 |
 | `v4/degradation/` | Provider 健康跟踪（NETWORK / TIMEOUT / 软错误分类计数、半开恢复、指数退避）、Case 预算（`budget.py` 的 per-case wait / hard deadline）、熔断、星级降级；`concurrency.py` 仅保留降级专用的进程级 executor / 信号量与 `_submit_with_gate` 背压闸门 |
-| `v4/doc_generators/` | xlsx 报告生成（反向：条目化 / 单模型 / 多模型 / 不一致分析） |
+| `v4/doc_generators/` | xlsx 报告生成（反向：条目化 / 单模型 / 多模型 / 不一致分析）。旧任务沿用固定生成器；F3-05 新任务的 `dynamic_report_excel_generator.py` 按冻结采用结果生成实际被采用实例的报告，普通报告只呈现中性采用情况与真实模型文字，不回传回退、失败、管理员诊断或凭据 |
 | `v4/llm/`       | LLM 抽象层：`factory.py`（env 驱动 + mock fallback）、`deadline.py`（Deadline 协议与 StaticDeadline）、`streaming.py`（OpenAI 兼容传输：非流式 / SSE、usage 记录、单一重试入口 `chat_with_retry`）、deepseek/minimax/qwen client、`mock_llm.py` |
 | `v4/prompts/`   | Prompt Markdown 文本资产（reverse_judge / consensus / re_review） |
 | `v4/traceability/` | 追溯表预筛选（独立零耦合模块） |
@@ -251,14 +252,17 @@ backend/app/audit/
 
 前端核心代码位于 `frontend/src/`。
 
-| 模块            | 职责          |
-| ------------- | ----------- |
-| `components/` | 页面组件        |
-| `api/`        | 后端 API 调用封装 |
-| `content/`    | 构建期静态内容（使用说明 HTML：由使用说明文档按序重排编号后生成） |
-| `styles/`     | 页面样式（如使用说明弹层样式） |
+| 模块 | 职责 |
+| --- | --- |
+| `components/` | 页面组件；`CorrectnessResultView.tsx` 与 `HistoryList.tsx` 按权威口径展示中性采用统计、清单报告与旧任务兼容视图；`AdminTaskDiagnostics.tsx` 仅由管理员结果页按需挂载；旧 `ErrorDiagnostics.tsx` 保持原权限与范围 |
+| `api/` | 后端 API 调用封装；`index.ts` 提供编码后的清单地址、清单 xlsx 预览和按实例增量设置保存；`diagnostics.ts` 独立封装管理员只读接口，校验版本化白名单形状后才生成展示模型，错误映射为固定安全文案并保留重试属性 |
+| `hooks/` | `useAnalysisJob.ts` 管理任务挂接与结果读取；已完成任务的结果加载失败不转成任务失败页，单飞重试只重读结果并防重复、过期响应覆盖及重复挂接 |
+| `utils/` | `taskView.ts` 为纯分类器：`overview` 与 `reports` 同时合法才为 v1，均为空才按旧六键判断 legacy/unavailable，非法或缺失一侧为 invalid，绝不退回旧布尔或按文件名猜产物；仅清单中存在的 EoICD/多模型 xlsx 进入预览 |
+| `pages/` | `CorrectnessPage.tsx` 接续旧错误/日志视图并接入结果重试与管理员按需诊断；`SettingsPage.tsx` 渲染动态模型实例、脏状态、逐实例撤销及服务端确认合并，不展示旧固定哨兵或适配器内部信息 |
+| `styles/` | 页面与模块样式；`task-view.css`、`admin-diagnostics.css`、`settings-runtime.css` 分别约束中性结果、管理员诊断与动态设置；诊断表仅在外层滚动，窄屏不撑破面板 |
+| `content/` | 构建期静态内容（使用说明 HTML：由使用说明文档按序重排编号后生成） |
 
-前端应通过 `frontend/src/api/` 统一访问后端接口，不建议在页面组件中分散编写原始请求逻辑。
+普通结果与历史共享 v1/legacy 分类语义，但不共用一个展示组件：结果页负责报告预览与下载，历史页只按发布清单列出下载并保留日志等旧入口；管理员诊断只存在于结果页显式展开的面板，不进入历史或普通下载。前端应通过 `frontend/src/api/` 统一访问后端接口，不在页面组件中分散编写原始请求逻辑；前端不签发权限或诊断事实，只消费已验证的后端投影。
 
 ## 7. 主流程数据流
 
@@ -554,7 +558,7 @@ backend/app/
     ├── reference_integration/ # 引用解析增强 B 侧：白名单投影、上下文单元、显式/继承裁判段、引用冲突门控、报告展示与聚合
     ├── comparison/         # multi_judge + review_agent + re_review + 报告生成；panel_contract.py 为冻结路径的采用面板／归因／角色事件契约
     ├── orchestration/      # F3-04 后端编排：shared_scheduler.py 进程共享执行池与任务限额；decision_store.py 缓存→账本→原子决定；step4.py 严格绑定／取消桥／持久化阶段
-    ├── reporting/          # 分析叙述构建；按冻结角色链实际成功归属并在全失败时确定性回退
+    ├── reporting/          # 分析叙述构建；F3-05 增加 adoption_projection（普通中性采用投影）、output_manifest（原子发布、完整性校验与下载白名单）、admin_diagnostics（仅管理员按需只读的四角色概览及服务端逐需求筛选分页；白名单/脱敏/有界）
     ├── doc_generators/     # xlsx 报告生成（反向）
     ├── prompts/            # reverse_judge / consensus / re_review .md
     ├── llm/                # factory / deepseek_client / minimax_client / qwen_client / mock_llm；streaming 保留返回模型归因
@@ -630,18 +634,24 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
    外层随后映射 Job 状态；独立异常原样传播，中途 I/O 错误前已完整写入的有效缓存条目可保留。
    模块: comparison/{review_agent,re_review}.py、reference_integration/{aggregate,reference_verdict}.py
 
-6. 报告生成
-   后端沿用 6 份 xlsx 与默认文件名：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析
-   + 只含不一致条目的分析报告；动态清单／下载／API 告警留 F3-05，前端留 F3-06。
-   三份单模型与一份多模型报告统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 /
+6. 报告生成与原子发布（F3-04/F3-05）
+   旧任务不改写，继续使用固定生成器、固定文件名与原下载路由。带冻结快照的新任务从第一份
+   输出前就写入发布标记，按冻结采用事实生成实际被采用实例的单模型报告；默认候选全部实际
+   采用且分析可用时保留旧六文件及布局，动态报告只为自己的已发布产物建条目，无空壳或猜测回退。
+   普通报告只保留中性“模型采用情况”、真实模型生成/缓存文字与真实评审意见；规则/模板回退、
+   保守或失败说明由固定中性文字替代，不写失败计数或原因；显式模拟保留规范合成计数并标注
+   “模拟”；K=0 使用中性无采用措辞。单模型与多模型报告统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 /
    已覆盖 / 无匹配），明细含需求原文、详细 ICD 信息及实际采用来源；分析摘要不一致点与
    待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红。
-   不一致问题清单只收 final_coverage_status=inconsistent 的条目：固定六列（需求编号 / 原文 /
-   ICD信息 / 差异类型 / 不一致点 / 分析）；合成叙述按冻结角色链调用并记录实际成功／失败尝试，
-   全失败时回退确定性事实文本，不展示失败模型为生成者；条目数据落盘 analysis_report_data.json。
+   不一致问题清单只收 final_coverage_status=inconsistent：固定六列，真实叙述失败时普通报告
+   不把规则回退当模型生成；条目数据仍落 analysis_report_data.json。输出在 staging 写齐并校验后
+   原子发布 output_manifest.json，普通结果/历史/下载仅消费已验证的清单；失败、取消或中途
+   崩溃保留的半成品不当作可用旧产物。管理员四角色摘要与逐需求状态由独立只读模块从最终审计
+   投影，按需白名单输出，不进入普通报告、普通 DTO 或下载流程。
    模块: doc_generators/{excel_generator,diff_report_excel_common,
-         diff_report_excel_generator,analysis_report_excel_generator}.py
-   + comparison/report_generator.py + reporting/analysis_report_builder.py
+         diff_report_excel_generator,analysis_report_excel_generator,dynamic_report_excel_generator}.py
+   + comparison/report_generator.py + reporting/{analysis_report_builder,adoption_projection,output_manifest,admin_diagnostics}.py
+   + api/v4/model_diagnostics.py；普通前端消费见 §6
 ```
 
 F3-04 的持久化采用“先提交可恢复事实、后发布决定”顺序：成功尝试的缓存先持久化，账本保留不可变尝试与归因审计，冻结账本归档后才原子写决定标记。恢复只接受每个已采用数据都完整有效的整套尝试；未知、缺失或损坏的残留不复用也不删除旧尝试，整案以新 `attempt_id` 计算。恢复只在本机重绑同一冻结实例（同实例轮换凭证可用当前安全绑定）；实例缺失、禁用或非秘密绑定变化给出明确不可恢复提示，不切换实例或回落环境变量。账本、决定与诊断标记不写凭证。重复的目录级 `StageDurabilityError` 通过任务目录失败标记在后续重试／CLI／直接管线入口尽早阻断，原始错误不被标记写入失败掩盖；换新目录或人工修复后重启。commit-wins 指进入成功提交后不再因取消回滚，并不吞掉独立提交／回调异常；调用方在回收返回值后自行检查取消并映射任务状态。
@@ -659,8 +669,10 @@ F3-04 的持久化采用“先提交可恢复事实、后发布决定”顺序�
 │   └── traceability/                   # 仅 enable_traceability_prefilter=true 时存在
 │       ├── <file1>.xlsx
 │       └── <file2>.xlsx
-└── output/                             # V4 pipeline 写出的产物
-    ├── EoICD条目化清单.xlsx           # 对外下载 (URL: .../outputs/eoicd-xlsx)
+└── output/                             # V4 pipeline 写出的产物（旧任务固定文件；新任务以发布清单为准）
+    ├── .f3-05-publisher                 # 冻结新任务发布者标记；先于首份输出写入，旧任务不改写
+    ├── output_manifest.json             # F3-05 原子发布的采用总览与报告白名单；普通结果/历史/下载的权威来源
+    ├── EoICD条目化清单.xlsx           # 旧任务固定下载 (URL: .../outputs/eoicd-xlsx)；新任务走清单键
     ├── EoICD与SWHLR单模型差异分析报告_DeepSeek.xlsx   # 对外 (URL: .../consistency/deepseek)
     ├── EoICD与SWHLR单模型差异分析报告_MiniMax.xlsx    # 对外 (URL: .../consistency/minimax)
     ├── EoICD与SWHLR单模型差异分析报告_Qwen.xlsx       # 对外 (URL: .../consistency/qwen)
@@ -683,7 +695,7 @@ F3-04 的持久化采用“先提交可恢复事实、后发布决定”顺序�
 
 API 任务的 `judge_selection` 同时随任务清单持久化；上述账本、决定、选择与诊断文件均为内部事实或审计产物，不新增下载 API。不可打断的旧调用即使返回也只是迟到结果，不写角色缓存或票；目录失败标记不能替代磁盘修复或备份。
 
-6 类对外下载对应 `V4_OUTPUT_FILES` 常量（`backend/app/api/v4/runner.py`），是 SSoT。8 个 JSON 中间产物按 ADR-001 D7 不作为下载 API 暴露；唯一例外是 `reverse_matches.json` 的**只读查看**子路由（`GET /jobs/{job_id}/intermediates/reverse-matches`，浏览器内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节），其余 7 类仍不暴露。
+旧任务 6 类固定下载对应 `V4_OUTPUT_FILES` 常量（`backend/app/api/v4/runner.py`），继续作为旧路由兼容依据。F3-05 新任务的对外产物以 `output_manifest.json` 的 `reports[]` 为唯一 SSoT：由后端给出不透明 `key`、标签、动态文件名、可用性与顺序，经清单下载路由解析，不根据模型名、角色或旧布尔键猜文件。没有发布标记或有效清单的新任务半成品不得当作旧任务产物。8 个 JSON 中间产物按 ADR-001 D7 一般不作为下载 API 暴露；唯一例外是 `reverse_matches.json` 的**只读查看**子路由（`GET /jobs/{job_id}/intermediates/reverse-matches`，浏览器内联渲染、非下载，见 `docs/architecture/api.md` 第 10 / 14.4 节），其余仍不暴露。
 
 ### 12.4 V4 LLM 抽象层
 

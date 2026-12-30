@@ -124,6 +124,30 @@ export interface V4ReferenceSummary {
   all_verified?: boolean
 }
 
+/** F3-05 普通任务的中性模型采用概况：只统计实际采用，不是调用次数或票数。 */
+export interface PublicAdoptedModelV1 {
+  instance_id: string
+  display_name: string
+  adopted_requirement_count: number
+}
+
+export interface PublicTaskOverviewV1 {
+  total_requirements: number
+  adopted_models: PublicAdoptedModelV1[]
+  zero_adopted_requirements: number
+}
+
+/** 清单描述符；key 是不透明下载键，label / 顺序原样来自服务端。 */
+export interface PublicReportV1 {
+  key: string
+  kind: string
+  label: string
+  filename: string
+  exists: boolean
+  display_name?: string | null
+  model_instance_id?: string | null
+}
+
 export interface V4JobResultResponse {
   job_id: string
   status: string
@@ -155,6 +179,9 @@ export interface V4JobResultResponse {
   security_level_label?: string
   /** 引用解析增强安全摘要；未启用或旧任务为 null/缺省 */
   reference_summary?: V4ReferenceSummary | null
+  /** F3-05 增量字段；旧任务/旧后端缺省或为 null，不得据此补造采用统计。 */
+  overview?: PublicTaskOverviewV1 | null
+  reports?: PublicReportV1[] | null
 }
 
 // ========== V4 Forward (Completeness) Types ==========
@@ -264,6 +291,9 @@ export interface V4HistoryItem {
   attachments: V4HistoryAttachment[]
   /** 上传的输入文件下载清单。普通用户恒为空数组（后端不下发） */
   inputs?: V4HistoryInput[] | null
+  /** F3-05 反向任务的轻量中性概况与清单；旧任务缺省或为 null。 */
+  overview?: PublicTaskOverviewV1 | null
+  reports?: PublicReportV1[] | null
 }
 
 export interface V4HistoryDeleteResponse {
@@ -286,6 +316,30 @@ export interface V4ModelSettings {
   customized: boolean
   /** 仅 customized=true 时有值（ISO 8601，带 +08:00 偏移） */
   updated_at: string | null
+  /** 实际注册实例的公开只读元数据；旧后端没有此字段。 */
+  models?: V4ModelOption[] | null
+}
+
+export interface V4ModelOption {
+  id: string
+  display_name: string
+  adapter: string
+  model: string
+  default_model: string
+  roles: string[]
+  thinking: boolean
+  thinking_supported: boolean
+  thinking_default: boolean
+  max_concurrency?: number | null
+  enabled: boolean
+  configured: boolean
+  status: 'available' | 'unconfigured' | 'disabled' | string
+  overridden: Record<string, boolean>
+}
+
+/** 动态设置只提交实际实例的 model / thinking 增量，不提交任何秘密或注册表字段。 */
+export interface V4DynamicModelUpdate {
+  models: Record<string, { model?: string; thinking?: boolean }>
 }
 
 /** PUT /api/v4/settings 请求体（模型名 + 思考开关全量提交）。 */

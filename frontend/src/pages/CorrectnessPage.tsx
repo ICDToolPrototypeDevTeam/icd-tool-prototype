@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { CircleStop, Download, TriangleAlert } from 'lucide-react'
+import { CircleStop, Download, RefreshCw, TriangleAlert } from 'lucide-react'
+import AdminTaskDiagnostics from '../components/AdminTaskDiagnostics'
 import CorrectnessFileUpload from '../components/CorrectnessFileUpload'
 import CorrectnessResultView from '../components/CorrectnessResultView'
+import { useAuth } from '../auth/AuthContext'
 import HlrSchemaEditor from '../components/HlrSchemaEditor'
 import InterruptedTasks from '../components/InterruptedTasks'
 import TaskProgressBoard from '../components/progress/TaskProgressBoard'
@@ -33,6 +35,7 @@ import type {
 
 export default function CorrectnessPage() {
   const job = useAnalysisJob<V4JobResultResponse>()
+  const { user } = useAuth()
   const { mockMode } = useMockMode()
   const { lines: logLines, truncated: logTruncated } = useJobLogs(job.jobId)
 
@@ -378,7 +381,26 @@ export default function CorrectnessPage() {
         </>
       )}
 
-      {job.pageState === 'processing' && (
+      {job.pageState === 'processing' && job.resultLoadFailed && (
+        <section className="tv-result-retry" role="alert">
+          <TriangleAlert size={24} aria-hidden="true" />
+          <div>
+            <h2>结果加载失败</h2>
+            <p>任务已完成，但分析结果加载失败，请重试。</p>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={job.retryResult}
+              disabled={job.resultLoadRetrying}
+            >
+              <RefreshCw size={15} className={job.resultLoadRetrying ? 'tv-spin' : undefined} aria-hidden="true" />
+              {job.resultLoadRetrying ? '正在重新加载…' : '重新加载结果'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {job.pageState === 'processing' && !job.resultLoadFailed && (
         <TaskProgressBoard
           taskType="correctness"
           progress={job.progress}
@@ -415,6 +437,7 @@ export default function CorrectnessPage() {
             onNewTask={handleReset}
             mock={job.mock}
           />
+          {user?.is_admin === true && <AdminTaskDiagnostics jobId={job.resultData.job_id} />}
         </>
       )}
 

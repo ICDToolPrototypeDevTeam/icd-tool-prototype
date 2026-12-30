@@ -1775,3 +1775,85 @@ GET /api/v4/audit/system/history?minutes=30
 | 日志不存在 / `log_id` 非法 | 404 |
 | MongoDB 不可用 | 503（审计查询依赖 Mongo） |
 | Redis 不可用 | 系统状态接口仍返回 200，相关字段为 `null` / `available=false` |
+
+## 20. F3-05 多模型对外投影、动态设置与管理员诊断
+
+本节记录 F3-05 的增量契约；与前面固定三模型的旧章节不一致时，以本节为准。所有接口仍在 `/api/v4` 下，登录、归属与角色校验保持既有边界。
+
+### 20.1 普通任务结果与历史的增量字段
+
+`GET /jobs/{job_id}/result` 的反向结果和 `GET /history` 的任务项新增可选 `overview`、`reports`，旧字段保持兼容：
+
+```json
+{
+  "summary": "既有 V4JobResultSummary，不变",
+  "outputs": {"eoicd_xlsx": true, "consensus_xlsx": true, "analysis_xlsx": true},
+  "overview": {
+    "total_requirements": 12,
+    "adopted_models": [{"instance_id": "judge-a", "display_name": "裁判甲", "adopted_requirement_count": 10}],
+    "zero_adopted_requirements": 2
+  },
+  "reports": [
+    {"key": "一致性单模型报告的不透明清单键", "kind": "consistency_single_xlsx", "label": "裁判甲 单模型差异分析报告", "filename": "报告.xlsx", "exists": true, "display_name": "裁判甲", "model_instance_id": "judge-a"},
+    {"key": "consensus_xlsx", "kind": "consensus_xlsx", "label": "多模型差异分析报告", "filename": "报告.xlsx", "exists": true}
+  ]
+}
+```
+
+- `overview` 只描述已发布任务的实际模型采用情况：`adopted_models` 仅为每条需求最终实际采用的模型及正数需求条数；多个模型可同时被不同需求采用，各模型条数不可相加作为需求总数。`zero_adopted_requirements` 为无实际采用模型而保守处理的已发布需求数；全部为零时 `adopted_models=[]`。它不是调用次数、票数或成功调用数。
+- 显式 MOCK 新任务的普通投影保留真实规范合成计数，但 `display_name` 与报告 `label` 显式标注“模拟”，不冒充真实模型调用。管理员真实角色统计不把合成结果计为真实调用。
+- `reports` 是有序的输出清单：`key` 和 `filename` 是服务端给出的事实，不根据模型名、角色或旧固定布尔键推测。`exists=false` 表示该清单项不可下载。`kind` 是产物类型（如 `eoicd_xlsx`、`consistency_single_xlsx`、`consensus_xlsx`、`analysis_xlsx`），动态实例不固定供应商或数量。`model_instance_id`、`display_name` 仅适用于单模型报告。
+- 新任务从一次原子发布的输出清单读取结果与下载；清单缺失、损坏或未发布时，历史接口不会用旧 `outputs` 布尔值补造成功清单。携带冻结模型快照的任务从写入第一份输出前就记为清单发布者，因而运行中、失败、取消或中途崩溃留下的半成品也不会被当成旧任务可用输出。旧任务/旧后端无新增字段或均为 `null` 时，旧 `outputs` 决定哪些旧固定入口可用；全部为 false 应显示输出不可用，不回退到固定六份文件。不得把两种状态混为一个“都以旧布尔为准”。
+- 普通结果、历史与报告中不返回逐次调用审计、角色失败原因、模型返回原始内容、凭据、URL 或内部诊断字段。用户可见分析文字仅保留真实模型生成/缓存及真实评审意见；新普通报告不再把回退、失败、MOCK 规则模板当成模型生成说明，固定中性说明为“本需求未提供模型生成的分析说明，请以结构化判定结果为准。”。已生成旧任务和旧工作簿不重写。
+
+### 20.2 清单输出下载
+
+```text
+GET /jobs/{job_id}/outputs/manifest/{key}
+```
+
+`key` 来自结果/历史的 `reports[].key`，按不透明字符串原样传给服务端，不支持客户端拼接文件名或路径。要求已登录、具备该任务归属访问权（管理员按既有规则放行）；服务端按任务已发布清单白名单解析并仅返回允许的 xlsx，响应带对应文件名。清单无效/不可用或键不在清单内时拒绝；不退回旧固定下载路由。下载记录使用该清单项标签。旧 `/outputs/eoicd-xlsx`、`/outputs/consistency/{model}` 等固定入口保留给旧任务，新前端按描述符使用清单入口。
+
+### 20.3 运行时模型设置的动态公开契约
+
+`GET /settings`、`PUT /settings`（仍仅系统管理员）保留旧固定字段以兼容既有调用方，并新增公开 `models` 列表。公开项字段为 `id`、`display_name`、`adapter`、`model`、`default_model`、`roles`、`thinking`、`thinking_supported`、`thinking_default`、`max_concurrency`、`enabled`、`configured`、`status`、`overridden.{model,thinking}`；前端只展示实际注册实例，不从旧固定字段臆造缺失实例，旧后端无 `models` 时不能假定三实例可编辑。
+
+- `status` 为 `available`（已启用且已配置）、`unconfigured`（已启用但未完成部署配置）或 `disabled`。`adapter` 等是只读公开元数据，不是可编辑注册表字段。
+- 新前端按实例提交增量：
+
+```json
+{"models": {"judge-a": {"model": "实际生效的模型标识", "thinking": true}}}
+```
+
+  每实例补丁可只带 `model` 和/或受支持的 `thinking`，至少一个字段；空模型名、空补丁、未知字段、未知/禁用实例、类型不合法或对不支持思考的模型提交 `thinking` 拒绝。角色、启用状态、并发和注册表本身不在此接口可改。不得把 URL、密钥或任意注册表字段作为模型名提交；对外只允许实际模型标识与已声明支持的思考开关。
+- 保存只影响之后新建并启动的任务快照，不热改运行中、已完成或历史任务；排队中/待恢复任务若需按旧配置重建可能明确失败，不能承诺旧任务自动采用新设置。旧固定三字段更新保留兼容，不得与新动态请求混用。配置不可读/损坏等服务端错误使用安全错误，不回显设置文件路径、异常原文或凭据。
+
+### 20.4 管理员模型诊断（按需只读）
+
+以下两个只读接口均同时要求系统管理员与既有业务访问校验（未登录 401，非管理员 403，未知任务 404 固定“任务不存在或不可访问”，非法查询 422 固定“分页或过滤参数不合法”）。它们不创建/恢复任务、不调用模型、不写下载记录；普通结果/历史响应不会内嵌此类诊断，旧错误诊断接口与日志的既有权限/范围不因 F3-05 改变。
+
+#### 20.4.1 角色概览
+
+```text
+GET /admin/tasks/{job_id}/model-diagnostics
+```
+
+仅从任务最终文件读取并归并；返回版本化封套。最终角色审计记录冻结快照中的公开显示名（`public_model_names`）和规范需求 ID（`requirement_ids`，由 `case_id` 映射到 `hlr_id`），管理员投影据此显示，不把内部 `case_id` 冒充规范需求编号；缺少这些增量字段的旧审计记录按既有清单与结果回退。可用时 `overview.roles` 按 `judge`（裁判）、`reviewer`（评审）、`re_review`（低星复查）、`narrator`（叙述）排序，每角色含 `role`、三态 `executed`（true 已执行、false 未执行、null 未记录）、`models` 行与稀疏 `coverage`；不可用时为 `available=false, reason_code="not_complete"|"not_recorded", overview=null`，不伪造四角色零成功记录。某角色无审计记录时保留角色并标 `executed=null`、`models=[]`，只呈现已记录的覆盖字段。
+
+`models` 每行字段为 `{instance_id, display_name, configured_model, returned_models, status_code, count}`，每行是同实例、同状态的观测汇总，不是累计票数。状态码值域：`succeeded`、`restored`、`completed`、`cache`、`mock`、`failed`、`fallback`、`conservative`、`skipped`、`not_invoked`、`returned`、`configured`、`unknown`；未来未知值按未识别处理，不擅自当成成功或失败。合成模拟用 `mock` 与普通显示名记录在管理员视角；普通投影另标“模拟”。
+
+`configured_model=null` 表示未记录请求模型，`returned_models=[]` 表示未记录返回模型，均不是“没有配置/没有返回”。管理员诊断可说明真实失败、回退、预算、取消、早停、晚到未采用等；不与普通中性报告混用。角色 `coverage` 为稀疏事实字段：裁判 `requirements_total/with_adopted/without_adopted/unknown_adoption`（可选 `restored_cases`）；评审 `requirements_total`、`sources.{fresh,cache,fallback,conservative,mock}`、`k_distribution` 的 `"0".."3"`、`failed_role_attempts`；复查 `attempted_cases/updated_cases/updated_judges/skipped_zero_judge_cases` 与 `sources.{fresh,cache,mock,failed}`；叙述 `entries_total`、`sources.{llm,cache,fallback,conservative,mock,unknown}`、`failed_role_attempts`。缺失字段是未记录，不默认成零或健康；不得跨阶段相加计数。K=0 时可同时看到裁判失败尝试、评审保守处理、复查未执行，互不矛盾。
+
+#### 20.4.2 逐需求采用与候选诊断
+
+```text
+GET /admin/tasks/{job_id}/requirements?page=1&page_size=50&model_id=judge-a&cause_code=timeout&query=REV-0001
+```
+
+参数均可省略：`page` 默认 1（数字最多 18 位），`page_size` 默认 50（1–100），`model_id`/`query` 最长 200 字符，`cause_code` 最长 64 字符；服务端清洗并校验，不合法 422。`query` 为对 `case_id` 或 `requirement_id` 的不区分大小写子串过滤；`model_id` 匹配已采用行或其他候选行中的同实例；`cause_code=adopted` 只匹配实际采用，其他原因码只匹配未采用候选。条件按 AND 组合；后端分页筛选，不向客户端下发全量缓存。
+
+返回字段为 `schema_version=1`、`available`、`reason_code`、`items[]`、`total`、`page`、`page_size`、`filters.{model_id,cause_code,query}`。每条 `items` 为 `{case_id, requirement_id, adopted:[{instance_id,display_name}], others:[{instance_id,display_name,status_code,cause_code}]}`。不可用页仍为 200：`available=false`、`reason_code="not_complete"|"not_recorded"`、`items=[]`、`total=0`，保留规范化的分页与过滤回显。
+
+- `adopted` 只列该需求实际采用的实例；`others` 是未采用候选/调用状态，不能简单称为失败票。`adopted=[]` 是保守无实际采用，不是成功调用或模型返回过意见。
+- `others.status_code` 值域同概览的状态码；`adopted` 不携带失败原因。`cause_code` 值域：`authentication`、`configuration`、`timeout`、`rate_limit`、`server`、`transport`、`invalid_output`、`incomplete`、`early_stop`、`budget`、`cancelled`、`grace_expired`、`late_background`、`adopted`、`invoked_not_adopted`、`restored_details_unavailable`、`unknown`。`early_stop`（达到采用目标后未继续）、`budget`、`cancelled`、`late_background` 等不等同于提供方故障；只有管理员界面解释这些原因，普通报告不展示。
+- 诊断输出仅白名单字段、受控状态/原因码与有界标识，不回传原始模型消息、请求/响应正文、usage、URL 或密钥。模型名、显示名和实例标识去控制字符并限长 200 字符，保留合法长标识（包括注册允许的最长 64 字符实例 ID）及内部空格；只有明确的端点、凭据赋值、认证值、密钥/令牌形态才使整个模型标识回退固定占位，不做部分打码。非空但不可展示的 `model_id` 过滤值返回 422，不静默放宽为全量；合法长标识可正常过滤与回显。`case_id` 和规范需求编号是业务可读标识，仅去控制字符并限长，不做凭据形态猜测。最终审计写入的公开展示名和需求编号在生成端同样清洗限长，超长或清洗后为空的值丢弃并按缺失时回退；内部匹配键不使用展示副本。

@@ -17,6 +17,7 @@ from app.api.v4 import (
     hlr_detection,
     hlr_schemas,
     jobs,
+    model_diagnostics,
     outputs,
     settings,
 )
@@ -56,3 +57,4 @@ router.include_router(history.router, dependencies=_business_only)
 router.include_router(settings.router, dependencies=_business_only)
 router.include_router(hlr_schemas.router, dependencies=_business_only)
 router.include_router(hlr_detection.router, dependencies=_business_only)
+router.include_router(model_diagnostics.router, dependencies=_business_only)

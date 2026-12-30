@@ -1095,14 +1095,35 @@ def generate_analysis_report(
     *,
     total_tokens: Optional[int] = None,
     reference_notes=None,
+    neutral: bool = False,
 ) -> None:
-    """Write the six-column inconsistency workbook."""
+    """Write the six-column inconsistency workbook.
+
+    ``neutral`` is the F3-05 presentation boundary: model/cache prose is kept;
+    fallback, failure placeholders and mock rule prose are replaced with a
+    fixed explanation without exposing failure reasons or counts.  The
+    historical default keeps the legacy renderer unchanged.
+    """
+    from app.v4.reporting.adoption_projection import NEUTRAL_ANALYSIS_TEXT
+
     entries = list(data.entries)
     cleaned_entries = []
     for entry in entries:
-        analysis = strip_reference_sections(entry.analysis)
-        if analysis != entry.analysis:
-            entry = entry.model_copy(update={"analysis": analysis})
+        if neutral:
+            analysis = strip_reference_sections(str(entry.analysis or ""))
+            if (
+                data.mock
+                or entry.narrative_source not in ("llm", "cache")
+                or not analysis.strip()
+            ):
+                analysis = NEUTRAL_ANALYSIS_TEXT
+                entry = entry.model_copy(update={"analysis": analysis, "narrative_error": ""})
+            elif analysis != entry.analysis:
+                entry = entry.model_copy(update={"analysis": analysis})
+        else:
+            analysis = strip_reference_sections(entry.analysis)
+            if analysis != entry.analysis:
+                entry = entry.model_copy(update={"analysis": analysis})
         cleaned_entries.append(entry)
     entries = cleaned_entries
 
@@ -1132,13 +1153,17 @@ def generate_analysis_report(
         f"比对基准：{baseline}",
         f"日期：{_report_date(data.generated_at)}",
     ]
-    if data.mock:
-        meta_parts.append("MOCK 模式，分析文字为规则生成")
-    fallback_count = sum(
-        1 for entry in entries if entry.narrative_source == "fallback"
-    )
-    if fallback_count:
-        meta_parts.append(f"{fallback_count} 条分析文字因模型调用未成功而采用规则生成")
+    if neutral:
+        if data.mock:
+            meta_parts.append("运行方式：模拟运行（模拟合成数据，不代表实际模型调用）")
+    else:
+        if data.mock:
+            meta_parts.append("MOCK 模式，分析文字为规则生成")
+        fallback_count = sum(
+            1 for entry in entries if entry.narrative_source == "fallback"
+        )
+        if fallback_count:
+            meta_parts.append(f"{fallback_count} 条分析文字因模型调用未成功而采用规则生成")
     ws.merge_cells("A2:F2")
     meta_cell = ws.cell(row=2, column=1, value=" ｜ ".join(meta_parts))
     meta_cell.font = _META_FONT
@@ -1243,7 +1268,7 @@ def generate_analysis_report(
         "EoICD 中 BitOffsetWithinDS / BitOffsetWithinMsg 为位段起始偏移，"
         "ParameterSize 为位宽。",
     )
-    if total_tokens is not None:
+    if total_tokens is not None and not neutral:
         note_row = _add_note(ws, note_row, f"总 Token 用量：{total_tokens:,}")
     note_row = _add_note(
         ws,

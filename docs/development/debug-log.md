@@ -4179,3 +4179,40 @@ verified
 1. 最终规则是“以实际返回作审计，以发布作未决并发采用线性化”，采用顺序不必等于实际完成顺序；这是明确的架构契约，不把它继续称为排序缺陷。
 2. 发布排序假定调度器注入时钟单调；生产路径每项完成均写发布标记，直接构造的不带标记旧辅助事件才回退原始时刻。物理池由首次单例获取固定，之后更大请求只能复用并收紧／告警，运行中不扩容；过小池需占用归零并显式重置后才能改变，属于已确认容量边界。
 3. W1 原有晚到背景／取消边界及 F3-04 提交边界继续适用；新功能、真实环境验收与提交由用户决定。中间失败记录与错误候选证据只保留在工程外供复盘，不写成正式契约。
+
+### BUG-20261230-001：Python 3.11 不接受调度结果的不可哈希直接默认值，导致后端启动导入失败
+
+#### 状态与关联
+
+- 状态：已验证修复（容器内 Python 3.11.18 导入、实际镜像重建及后端／Worker 启动通过；尚未做真实模型端到端任务验收）。
+- 发现日期：2026-12-30，用户本地启动时后端容器退出，退出码 1。
+- 关联：F3-01～F3-03 引入的 `backend/app/v4/orchestration/contracts.py`（提交 `e35b796`）。本轮只修复启动错误，不调整调度、模型或环境配置。
+
+#### 问题现象
+
+后端在业务逻辑执行前于模块导入阶段退出；日志调用链为 `app.main` → API 路由 → `app.v4.llm.compatible_client` → `app.v4.orchestration` → `app.v4.orchestration.contracts`，在 `CaseRaceResult` 的 `@dataclass(frozen=True)` 处理期间报 `ValueError: mutable default <class 'mappingproxy'> for field judgments is not allowed: use default_factory`。
+
+#### 复现方式与影响范围
+
+1. 在原镜像 `icd-tool-backend:local` 内执行 `docker run --rm --entrypoint python icd-tool-backend:local -B -c "import app.v4.orchestration.contracts"`，Python 3.11 下稳定退出 1，调用栈定位 `contracts.py:732`；本机 Python 3.14.5 导入正常，因此此前本地测试未暴露这一版本兼容问题。
+2. 影响 Python 3.11 镜像中所有导入该共享契约的后端／Worker 启动路径，与 `.env` 中的模型、密钥或数据库连接无关；后端未进入 Uvicorn 监听阶段。
+
+#### 原因分析
+
+`CaseRaceResult` 的 `judgments` 和 `failures` 均以 `MappingProxyType({})` 作为直接默认值。`mappingproxy` 不可哈希，Python 3.11 的 `dataclasses._get_field` 将其判为不允许的可变直接默认值；`frozen=True` 只禁止实例字段重新赋值，不改变类创建时的默认值校验。错误先报 `judgments`，只改该字段后 `failures` 会报同类错误。后端数据类静态检查仅发现这两处。
+
+#### 修复方案与修改文件
+
+1. `backend/app/v4/orchestration/contracts.py`：导入 `field`，两个字段改用 `field(default_factory=lambda: MappingProxyType({}))`。每个实例通过工厂获得独立的空只读映射，保留原字段类型及默认值意图；既有 `__post_init__` 对判定内容的冻结、排序、校验不变，不改成普通字典或删除默认值。未调整业务逻辑、依赖、Dockerfile 或其他配置。
+2. `docs/development/debug-log.md`：补充本记录。
+
+#### 验证方式与结果
+
+1. 候选修法先在工程外临时副本验证，获用户确认后修改实际文件。以原镜像的 Python 3.11.18 只读挂载修改后的 `backend/`，导入 `app.v4.orchestration.contracts` 成功；两个默认值均为独立、不可赋值的空 `mappingproxy`，缺省 `failures`、显式失败映射、判定解冻输出和冻结字段赋值保护检查通过；Python 语法编译退出 0。证据：`C:/tmp/icd_fast3_verify/f306_startup_fix_py311.log`、`f306_startup_contracts_py311.log`（修复前失败）。
+2. `docker compose build backend worker` 退出 0，沿用项目 Dockerfile 的 `python:3.11-slim`，应用代码层重新复制，依赖层复用缓存；`docker compose up -d --no-build backend worker` 退出 0。新镜像 ID `sha256:a2b22dde1b23bd37f80cf67499632691a61d35123445a6c22cee938255c8acd6`。
+3. 后端与 Worker 均为 `running`、退出码 0、重启次数 0，后端容器内 `python --version` 为 3.11.18；后端日志出现 `Application startup complete` 与 `Uvicorn running on http://0.0.0.0:8000`；Worker 已连接 Redis、显示 `celery@… ready`；`GET http://localhost:8000/api/v4/health` 返回 `{"status":"ok","api_version":"v4","database":"ok"}`。证据：`C:/tmp/icd_fast3_verify/f306_startup_build_py311.log`、`f306_startup_up_py311.log`、`f306_startup_runtime_check.log`。
+
+#### 遗留问题
+
+1. 本次验收范围是 Python 3.11 导入、镜像重建、服务启动与健康检查；未执行真实模型调用或完整分析任务。启动日志提示当前没有活跃授权管理员，这是账号初始化事项，不是本次启动失败的原因；是否补充配置由用户决定。
+2. 本地 Python 3.14 不能替代项目交付镜像 Python 3.11 的兼容性验证；本次未新增工程内测试脚本，证据保留在工程外。

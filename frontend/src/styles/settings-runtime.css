@@ -1,0 +1,37 @@
+/* F3-06：模型设置只列实际声明的公开实例；沿用设置卡片，不增加部署字段编辑。 */
+.settings-runtime__row { align-items: start; }
+.settings-runtime__row .model-field__badge { margin-top: 2px; }
+.settings-runtime__name { flex-wrap: wrap; overflow-wrap: anywhere; }
+.settings-runtime__id { font-family: Consolas, Menlo, monospace; overflow-wrap: anywhere; }
+.settings-runtime__status { font-weight: 500; }
+.settings-runtime__status--available { color: #047857; }
+.settings-runtime__status--readonly { color: #64748b; }
+.settings-runtime__control { gap: 7px; }
+.settings-runtime__label { font-size: 12px; font-weight: 600; color: #334155; }
+.settings-runtime__value {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-light);
+  color: var(--text-primary);
+  font-family: Consolas, Menlo, monospace;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.settings-runtime__hint { font-size: 12px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+.settings-runtime__actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.settings-runtime__reset.btn { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+.settings-runtime__reset.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.settings-compat {
+  margin: 16px 0;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-light);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-runtime__reset.btn { transition: none; }
+}

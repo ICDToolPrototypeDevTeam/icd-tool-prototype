@@ -62,6 +62,12 @@ from app.job_manager import Job, JobStatus, job_manager
 from app.task_quota import ensure_can_submit, submission_slot
 from app.v4.config import get_output_root
 from app.v4.reference_integration.report_view import build_safe_reference_summary
+from app.v4.reporting.output_manifest import (
+    PUBLISHER_MARKER,
+    load_task_result_read_model,
+    output_flags_from_manifest,
+    read_manifest,
+)
 
 import json
 from pathlib import Path
@@ -247,7 +253,14 @@ def _reverse_result(job, base_outputs_dir: Path) -> V4JobResultResponse:
     mock_models = derive_mock_models(base_outputs_dir)
     security_levels, security_level_label_text = _job_security_levels(job)
 
-    outputs = derive_outputs(base_outputs_dir)
+    manifest, manifest_status = read_manifest(base_outputs_dir, job.job_id)
+    read_model = load_task_result_read_model(base_outputs_dir, job.job_id) if manifest is not None else None
+    if manifest_status == "ok":
+        outputs = output_flags_from_manifest(read_model)
+    elif manifest_status == "invalid" or (base_outputs_dir / PUBLISHER_MARKER).exists():
+        outputs = output_flags_from_manifest(None)
+    else:
+        outputs = derive_outputs(base_outputs_dir)
     res = job.result or {}
 
     summary = V4JobResultSummary(
@@ -297,6 +310,8 @@ def _reverse_result(job, base_outputs_dir: Path) -> V4JobResultResponse:
         security_levels=security_levels,
         security_level_label=security_level_label_text,
         reference_summary=reference_summary,
+        overview=read_model["overview"] if read_model else None,
+        reports=read_model["reports"] if read_model else None,
     )
 
 

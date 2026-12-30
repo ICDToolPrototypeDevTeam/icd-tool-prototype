@@ -12,6 +12,7 @@ import type {
   V4HistoryDeleteResponse,
   V4ModelSettings,
   V4ModelSettingsUpdate,
+  V4DynamicModelUpdate,
   HlrSchemaItem,
   HlrSchemaConfig,
   HlrSchemaScanTable,
@@ -527,7 +528,22 @@ export async function getForwardJobResultV4(jobId: string): Promise<V4ForwardJob
 }
 
 export function getDownloadUrlV4(jobId: string, kind: V4DownloadKind): string {
-  return `${API_V4_BASE}/jobs/${jobId}/outputs/${kind}`
+  return `${API_V4_BASE}/jobs/${encodeURIComponent(jobId)}/outputs/${kind}`
+}
+
+/** 清单描述中的产物键由后端给出；这里只做 URL 编码，不拼文件名或猜测类别。 */
+export function getManifestDownloadUrlV4(jobId: string, key: string): string {
+  return `${API_V4_BASE}/jobs/${encodeURIComponent(jobId)}/outputs/manifest/${encodeURIComponent(key)}`
+}
+
+export async function getManifestPreviewHtmlV4(
+  jobId: string,
+  key: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const res = await apiFetch(getManifestDownloadUrlV4(jobId, key), { signal })
+  if (!res.ok) throw new Error('Failed to fetch preview')
+  return xlsxToHtml(await res.arrayBuffer())
 }
 
 export function getForwardDownloadUrlV4(jobId: string, kind: V4ForwardDownloadKind): string {
@@ -592,16 +608,16 @@ export async function deleteHistoryV4(jobIds: string[]): Promise<V4HistoryDelete
 
 // ========== 运行时模型设置 ==========
 
-/** 读取服务器当前生效的三个模型名。 */
+/** 读取服务器当前公开的模型设置；动态界面只使用返回的 models，不假设固定三实例。 */
 export async function getModelSettingsV4(): Promise<V4ModelSettings> {
   const res = await apiFetch(`${API_V4_BASE}/settings`)
   if (!res.ok) throw new ApiError(res.status, await res.text())
   return res.json()
 }
 
-/** 保存三个模型名；后端落盘后立即生效，无需重启服务。 */
+/** 旧契约保留给旧客户端；新界面仅提交实际修改的公开模型名/受支持思考开关。 */
 export async function updateModelSettingsV4(
-  payload: V4ModelSettingsUpdate,
+  payload: V4ModelSettingsUpdate | V4DynamicModelUpdate,
 ): Promise<V4ModelSettings> {
   const res = await apiFetch(`${API_V4_BASE}/settings`, {
     method: 'PUT',

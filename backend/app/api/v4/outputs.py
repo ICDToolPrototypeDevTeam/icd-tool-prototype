@@ -25,6 +25,11 @@ from app.auth.deps import current_user
 from app.auth.models import User
 from app.job_manager import MANIFEST_NAME, job_manager
 from app.v4.config import get_output_root
+from app.v4.reporting.output_manifest import (
+    PUBLISHER_MARKER,
+    read_manifest,
+    resolve_manifest_download,
+)
 
 
 router = APIRouter()
@@ -123,6 +128,40 @@ def _output_root(job_id: str, expected_task_type: str, user: User) -> Path:
     return root
 
 
+def _legacy_download_path(root: Path, job_id: str, key: str) -> Optional[Path]:
+    """New tasks: old fixed keys are served only through the manifest allowlist.
+
+    Historical tasks keep their original physical-file behaviour.  A partial or
+    invalid publication never falls back to bare filesystem existence.
+    """
+    _manifest, status = read_manifest(root, job_id)
+    if status == "ok":
+        resolved = resolve_manifest_download(root, job_id, key)
+        return resolved[0] if resolved is not None else None
+    if status == "invalid" or (root / PUBLISHER_MARKER).exists():
+        return None
+    candidate = root / V4_OUTPUT_FILES[key]
+    return candidate if candidate.is_file() else None
+
+
+@router.get('/jobs/{job_id}/outputs/manifest/{key}')
+def download_manifest_report(
+    job_id: str,
+    key: str,
+    user: User = Depends(current_user),
+    request: Request = None,
+):
+    started = time.perf_counter()
+    root = _output_root(job_id, "correctness", user)
+    resolved = resolve_manifest_download(root, job_id, key)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail='report unavailable')
+    path, artifact = resolved
+    filename = _stamped_name(artifact["filename"], path)
+    _record_download(request, user, job_id, "correctness", artifact["label"], path, started)
+    return FileResponse(path=path, filename=filename, media_type=MEDIA_XLSX)
+
+
 @router.get('/jobs/{job_id}/outputs/eoicd-xlsx')
 def download_eoicd_xlsx(
     job_id: str,
@@ -131,8 +170,8 @@ def download_eoicd_xlsx(
 ):
     started = time.perf_counter()
     root = _output_root(job_id, "correctness", user)
-    f = root / V4_OUTPUT_FILES["eoicd_xlsx"]
-    if not f.exists():
+    f = _legacy_download_path(root, job_id, "eoicd_xlsx")
+    if f is None:
         raise HTTPException(status_code=404, detail='eoicd xlsx not generated (job may be running or failed)')
     filename = _stamped_name(V4_OUTPUT_FILES["eoicd_xlsx"], f)
     _record_download(
@@ -154,8 +193,8 @@ def download_consensus_xlsx(
 ):
     started = time.perf_counter()
     root = _output_root(job_id, "correctness", user)
-    f = root / V4_OUTPUT_FILES["consensus_xlsx"]
-    if not f.exists():
+    f = _legacy_download_path(root, job_id, "consensus_xlsx")
+    if f is None:
         raise HTTPException(status_code=404, detail='consensus xlsx not generated (job may be running or failed)')
     filename = _stamped_name(V4_OUTPUT_FILES["consensus_xlsx"], f)
     _record_download(
@@ -177,8 +216,8 @@ def download_analysis_xlsx(
 ):
     started = time.perf_counter()
     root = _output_root(job_id, "correctness", user)
-    f = root / V4_OUTPUT_FILES["analysis_xlsx"]
-    if not f.exists():
+    f = _legacy_download_path(root, job_id, "analysis_xlsx")
+    if f is None:
         raise HTTPException(
             status_code=404,
             detail='analysis xlsx not generated (job may be running or failed)',
@@ -212,8 +251,8 @@ def download_consistency_xlsx(
     key = f"consistency_{model}_xlsx"
     if key not in V4_OUTPUT_FILES:
         raise HTTPException(status_code=400, detail=f"unknown output kind: {key}")
-    f = root / V4_OUTPUT_FILES[key]
-    if not f.exists():
+    f = _legacy_download_path(root, job_id, key)
+    if f is None:
         raise HTTPException(
             status_code=404,
             detail=f'consistency {model} xlsx not generated (job may be running or failed)',
