@@ -1,25 +1,27 @@
 # -*- coding: utf-8 -*-
-"""运行时模型设置（F3-02）：v1→v2 兼容、非秘密动态 model/thinking 覆盖。
+"""运行时模型设置（F3-02）：非秘密动态 model/thinking/roles 覆盖。
 
 存储位置不变：``OUTPUT_DIR/settings.json``（与历史结果同卷，容器重建不丢）。
-新格式（schema_version=2）只保存已注册模型实例的 **非秘密** 覆盖：
+新格式（schema_version=3）只保存已注册模型实例的 **非秘密** 覆盖：
 
 .. code-block:: json
 
     {
-      "schema_version": 2,
+      "schema_version": 3,
       "models": {
-        "deepseek": {"model": "deepseek-chat", "thinking": false},
+        "deepseek": {"model": "deepseek-chat", "thinking": false, "roles": ["judge", "reviewer"]},
         "gateway-judge": {"model": "gw-model"}
       },
       "updated_at": "2026-12-29T12:00:00+08:00"
     }
 
 约束：
-- 只接受 ``model`` 与 ``thinking`` 两个字段；绝不接受、读取或写回 ``api_key`` /
-  ``url`` / ``base_url`` 等密钥或端点字段。密钥与端点只来自本地注册表。
+- 只接受 ``model``、``thinking`` 与 ``roles`` 三个字段；绝不接受、读取或写回
+  ``api_key`` / ``url`` / ``base_url`` 等密钥或端点字段。密钥与端点只来自本地注册表。
+- ``roles`` 是该实例的生效角色覆盖（非空子集：judge/labeler/reviewer/narrator）；
+  回退链顺序始终按模型注册表实例顺序，与 roles 列表顺序无关。
 - 旧 v1 文件（无 ``schema_version``，三个 ``*_model`` / ``*_thinking`` 字段）仍可
-  读取；读取不改写文件，下一次保存时升级为 v2（只含非秘密 model/thinking）。
+  读取；读取不改写文件，下一次保存时升级为 v3（只含非秘密 model/thinking/roles）。
   v1 文件中的未知顶层字段（即使被手工塞入密钥/URL）一律忽略且不会写回。
 - 旧 key/url 等字段出现在 v2 结构中视为无效文件，整体回落为“无运行时覆盖”。
 - 有效值解析统一交给 :mod:`app.model_registry` 的 ``resolve_thinking``；本模块
@@ -45,15 +47,17 @@ from typing import Any, Optional
 
 from app.model_registry import (
     LEGACY_DEFAULT_MODELS,
+    VALID_ROLES,
     ModelRegistry,
     ModelSpec,
+    effective_roles,
     legacy_thinking_enabled,
     load_registry,
     resolve_thinking,
 )
 
 SETTINGS_FILE_NAME = "settings.json"
-SETTINGS_SCHEMA_VERSION = 2
+SETTINGS_SCHEMA_VERSION = 3
 
 # 前端旧字段名 → (环境变量名, factory/注册表中的 provider 键)。顺序即页面展示顺序。
 MODEL_FIELDS: dict[str, tuple[str, str]] = {
@@ -78,7 +82,7 @@ DEFAULT_MODELS: dict[str, str] = dict(LEGACY_DEFAULT_MODELS)
 # 服务器时区常为 UTC；updated_at 固定带东八区偏移，与历史结果的时间口径一致
 _CN_TZ = timezone(timedelta(hours=8))
 
-_ALLOWED_OVERRIDE_FIELDS = frozenset({"model", "thinking"})
+_ALLOWED_OVERRIDE_FIELDS = frozenset({"model", "thinking", "roles"})
 _V2_TOP_LEVEL_FIELDS = frozenset({"schema_version", "models", "updated_at"})
 _SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -114,12 +118,19 @@ class ModelOverride:
 
     model: str | None = None
     thinking: bool | None = None
+    roles: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.model is not None and not isinstance(self.model, str):
             raise ValueError("ModelOverride.model must be a string or None")
         if self.thinking is not None and not isinstance(self.thinking, bool):
             raise ValueError("ModelOverride.thinking must be a boolean or None")
+        if self.roles is not None:
+            if isinstance(self.roles, (str, bytes)) or not isinstance(self.roles, tuple):
+                raise ValueError("ModelOverride.roles must be a tuple of role names or None")
+            for role in self.roles:
+                if not isinstance(role, str) or role not in VALID_ROLES:
+                    raise ValueError("ModelOverride.roles contains an unsupported role")
 
 
 @dataclass(frozen=True)
@@ -158,6 +169,8 @@ class RuntimeSettings:
                 entry["model"] = override.model
             if override.thinking is not None:
                 entry["thinking"] = override.thinking
+            if override.roles is not None:
+                entry["roles"] = list(override.roles)
             if entry:
                 models[model_id] = entry
         return {
@@ -212,6 +225,26 @@ def _clean_thinking(field_name: str, value: object) -> bool:
     if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
         return bool(value)
     raise SettingsValidationError(f"{field_name} 必须是布尔值")
+
+
+def _clean_roles(field_name: str, value: object) -> tuple[str, ...]:
+    """Validate a role list (non-empty, unique subset of VALID_ROLES).
+
+    Canonical order follows VALID_ROLES; chain order is always the model
+    registry order and never this list order.
+    """
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise SettingsValidationError(f"{field_name} 必须是角色名称列表")
+    picked: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or item not in VALID_ROLES:
+            raise SettingsValidationError(
+                f"{field_name} 含不支持的角色；允许: {', '.join(VALID_ROLES)}"
+            )
+        picked.add(item)
+    if not picked:
+        raise SettingsValidationError(f"{field_name} 至少需要选择一个角色")
+    return tuple(role for role in VALID_ROLES if role in picked)
 
 
 def _model_values(**raw: object) -> dict[str, str]:
@@ -276,15 +309,17 @@ def _parse_v2_entry(model_id: str, entry: object) -> dict[str, object]:
         if not isinstance(key, str) or key not in _ALLOWED_OVERRIDE_FIELDS:
             # Never echo arbitrary keys/values: a tampered file may contain a secret.
             raise SettingsValidationError(
-                f"models.{model_id} 含不允许的字段（仅允许 model 与 thinking）"
+                f"models.{model_id} 含不允许的字段（仅允许 model、thinking 与 roles）"
             )
     cleaned: dict[str, object] = {}
     if "model" in entry:
         cleaned["model"] = _clean_model_name(f"models.{model_id}.model", entry["model"])
     if "thinking" in entry:
         cleaned["thinking"] = _clean_thinking(f"models.{model_id}.thinking", entry["thinking"])
+    if "roles" in entry:
+        cleaned["roles"] = _clean_roles(f"models.{model_id}.roles", entry["roles"])
     if not cleaned:
-        raise SettingsValidationError(f"models.{model_id} 至少需要 model 或 thinking")
+        raise SettingsValidationError(f"models.{model_id} 至少需要 model、thinking 或 roles")
     return cleaned
 
 
@@ -293,8 +328,8 @@ def _parse_v2(raw: Mapping[str, Any]) -> tuple[dict[str, dict[str, object]], Opt
     if unknown_top:
         raise SettingsValidationError("设置文件含不允许的顶层字段")
     models_raw = raw.get("models")
-    if not isinstance(models_raw, Mapping) or not models_raw:
-        raise SettingsValidationError("models 必须是非空对象")
+    if not isinstance(models_raw, Mapping):
+        raise SettingsValidationError("models 必须是对象")
     overrides: dict[str, dict[str, object]] = {}
     for model_id, entry in models_raw.items():
         if not isinstance(model_id, str) or not _SAFE_ID_PATTERN.match(model_id):
@@ -320,8 +355,8 @@ def _read_persisted_raw(
     try:
         if "schema_version" in raw:
             version = raw["schema_version"]
-            if isinstance(version, bool) or version != SETTINGS_SCHEMA_VERSION:
-                raise SettingsValidationError("不支持的 schema_version（仅支持 2）")
+            if isinstance(version, bool) or version not in (2, SETTINGS_SCHEMA_VERSION):
+                raise SettingsValidationError("不支持的 schema_version（仅支持 2、3）")
             overrides, updated_at = _parse_v2(raw)
         else:
             overrides, updated_at = _parse_v1(raw)
@@ -332,7 +367,7 @@ def _read_persisted_raw(
 
 
 def _public_models_payload(overrides: Mapping[str, Mapping[str, object]]) -> dict[str, dict[str, object]]:
-    """Whitelist serializer: only model/thinking, deterministically sorted."""
+    """Whitelist serializer: only model/thinking/roles, deterministically sorted."""
     payload: dict[str, dict[str, object]] = {}
     for model_id in sorted(overrides):
         entry = overrides[model_id]
@@ -341,6 +376,8 @@ def _public_models_payload(overrides: Mapping[str, Mapping[str, object]]) -> dic
             cleaned["model"] = entry["model"]
         if entry.get("thinking") is not None:
             cleaned["thinking"] = entry["thinking"]
+        if entry.get("roles") is not None:
+            cleaned["roles"] = list(entry["roles"])
         if cleaned:
             payload[model_id] = cleaned
     return payload
@@ -395,6 +432,7 @@ def _runtime_from_raw(
         models[model_id] = ModelOverride(
             model=entry.get("model"),  # type: ignore[arg-type]
             thinking=entry.get("thinking"),  # type: ignore[arg-type]
+            roles=entry.get("roles"),  # type: ignore[arg-type]
         )
     return RuntimeSettings(models=models, customized=True, updated_at=updated_at)
 
@@ -463,6 +501,41 @@ def effective_model_settings(settings: RuntimeSettings, registry: ModelRegistry)
     )
 
 
+def effective_roles_by_id(registry: ModelRegistry, settings: RuntimeSettings) -> dict[str, tuple[str, ...]]:
+    """Effective role tuple for every registered instance (runtime override wins)."""
+    roles_by_id: dict[str, tuple[str, ...]] = {}
+    for spec in registry.specs:
+        override = settings.models.get(spec.id)
+        if override is not None and override.roles is not None:
+            roles_by_id[spec.id] = tuple(override.roles)
+        else:
+            roles_by_id[spec.id] = tuple(spec.roles)
+    return roles_by_id
+
+
+def describe_role_resolution(registry: ModelRegistry, settings: RuntimeSettings) -> dict[str, Any]:
+    """Public role assignment preview for the settings UI (no secrets/endpoints).
+
+    Preview uses declared/effective roles over enabled instances (mock-style
+    availability) so it never raises on an unconfigured deployment; actual
+    task execution still applies configured-key and judge_selection checks.
+    """
+    from app.model_snapshot import resolve_role_chains
+
+    roles_by_id = effective_roles_by_id(registry, settings)
+    judge_ids = list(
+        registry.enabled_judge_ids(mock=True, roles_by_id=roles_by_id)
+    )
+    chains = resolve_role_chains(registry, mock=True, roles_by_id=roles_by_id)
+    return {
+        "judge_candidates": judge_ids,
+        "judge_target": min(3, len(judge_ids)),
+        "labeler": list(chains.get("labeler", ())),
+        "reviewer": list(chains.get("reviewer", ())),
+        "narrator": list(chains.get("narrator", ())),
+    }
+
+
 def describe_model_options(registry: ModelRegistry, settings: RuntimeSettings) -> list[dict[str, Any]]:
     """Public, secret-free metadata for GET/PUT ``/api/v4/settings`` (all declared models)."""
     options: list[dict[str, Any]] = []
@@ -475,13 +548,19 @@ def describe_model_options(registry: ModelRegistry, settings: RuntimeSettings) -
             status = "unconfigured"
         else:
             status = "available"
+        roles = effective_roles(spec, effective_roles_by_id(registry, settings))
+        effective_model = _effective_model_name(spec, override)
+        display_name = (
+            effective_model if spec.display_name == spec.model else spec.display_name
+        )
         options.append({
             "id": spec.id,
-            "display_name": spec.display_name,
+            "display_name": display_name,
             "adapter": spec.adapter,
-            "model": _effective_model_name(spec, override),
+            "model": effective_model,
             "default_model": spec.model,
-            "roles": list(spec.roles),
+            "roles": list(roles),
+            "default_roles": list(spec.roles),
             "thinking": _effective_thinking_for(spec, override, registry),
             "thinking_supported": spec.thinking_supported,
             "thinking_default": spec.thinking_default,
@@ -492,6 +571,7 @@ def describe_model_options(registry: ModelRegistry, settings: RuntimeSettings) -
             "overridden": {
                 "model": bool(override is not None and override.model is not None),
                 "thinking": bool(override is not None and override.thinking is not None),
+                "roles": bool(override is not None and override.roles is not None),
             },
         })
     return options
@@ -513,11 +593,19 @@ def get_model_settings(
     return effective_model_settings(settings, reg)
 
 
-def _apply(values: Mapping[str, object]) -> None:
-    """把旧三家模型名与思考开关写入进程环境；仅用于旧（未快照化）调用路径。"""
-    for field_name, (env_name, _provider) in MODEL_FIELDS.items():
+def _apply(values: Mapping[str, object], registry: ModelRegistry | None = None) -> None:
+    """把旧三家模型名与思考开关写入进程环境；仅用于旧（未快照化）调用路径。
+
+    当注册表使用通用实例 ID（不含 deepseek/minimax/qwen 旧标识）时，不覆盖
+    旧环境变量，避免影响仍读取 .env 旧配置的路径（如正向管线）。
+    """
+    for field_name, (env_name, provider) in MODEL_FIELDS.items():
+        if registry is not None and registry.get_spec(provider) is None:
+            continue
         os.environ[env_name] = str(values[field_name])
-    for field_name, (env_name, _provider) in THINKING_FIELDS.items():
+    for field_name, (env_name, provider) in THINKING_FIELDS.items():
+        if registry is not None and registry.get_spec(provider) is None:
+            continue
         os.environ[env_name] = "1" if values[field_name] else "0"
 
 
@@ -544,7 +632,11 @@ def _to_overrides(settings: RuntimeSettings | Mapping[str, ModelOverride]) -> di
     else:
         source = settings
     return {
-        model_id: ModelOverride(model=override.model, thinking=override.thinking)
+        model_id: ModelOverride(
+            model=override.model,
+            thinking=override.thinking,
+            roles=override.roles,
+        )
         for model_id, override in source.items()
     }
 
@@ -563,12 +655,14 @@ def _write_runtime_update(
             entry["model"] = override.model
         if override.thinking is not None:
             entry["thinking"] = override.thinking
+        if override.roles is not None:
+            entry["roles"] = list(override.roles)
         if entry:
             payload_overrides[model_id] = entry
     _write_persisted(target, payload_overrides, updated_at)
     new_settings = RuntimeSettings(models=overrides, customized=True, updated_at=updated_at)
     effective = effective_model_settings(new_settings, registry)
-    _apply(_settings_values(effective))
+    _apply(_settings_values(effective), registry=registry)
     return new_settings
 
 
@@ -625,7 +719,12 @@ def update_model_settings(
                 thinking_value = cleaned_thinking[thinking_field]
             else:
                 thinking_value = bool(getattr(base_effective, thinking_field))
-            merged[provider] = ModelOverride(model=str(values[field_name]), thinking=thinking_value)
+            previous = merged.get(provider)
+            merged[provider] = ModelOverride(
+                model=str(values[field_name]),
+                thinking=thinking_value,
+                roles=previous.roles if previous is not None else None,
+            )
         new_settings = _write_runtime_update(target=target, registry=reg, overrides=merged)
     return effective_model_settings(new_settings, reg)
 
@@ -633,10 +732,10 @@ def update_model_settings(
 def _validate_dynamic_updates(
     updates: Mapping[str, object],
     registry: ModelRegistry,
-) -> dict[str, ModelOverride]:
+) -> dict[str, dict[str, object]]:
     if not isinstance(updates, Mapping) or not updates:
         raise SettingsValidationError("至少需要提供一个已注册模型的更新")
-    cleaned: dict[str, ModelOverride] = {}
+    cleaned: dict[str, dict[str, object]] = {}
     for model_id, raw_patch in updates.items():
         if not isinstance(model_id, str):
             raise SettingsValidationError("模型实例 ID 必须是字符串")
@@ -648,6 +747,8 @@ def _validate_dynamic_updates(
                 patch["model"] = raw_patch.model
             if raw_patch.thinking is not None:
                 patch["thinking"] = raw_patch.thinking
+            if raw_patch.roles is not None:
+                patch["roles"] = raw_patch.roles
         else:
             patch = raw_patch  # type: ignore[assignment]
         if not isinstance(patch, Mapping) or not patch:
@@ -656,24 +757,58 @@ def _validate_dynamic_updates(
             if not isinstance(key, str) or key not in _ALLOWED_OVERRIDE_FIELDS:
                 # Do not echo arbitrary keys/values (may be secret material).
                 raise SettingsValidationError(
-                    f"models.{label} 只允许更新 model 与 thinking，禁止保存密钥或端点字段"
+                    f"models.{label} 只允许更新 model、thinking 与 roles，禁止保存密钥或端点字段"
                 )
-        model_name: str | None = None
-        thinking: bool | None = None
+        normalized: dict[str, object] = {}
         if "model" in patch:
-            model_name = _clean_model_name(f"models.{label}.model", patch["model"])
+            normalized["model"] = _clean_model_name(f"models.{label}.model", patch["model"])
         if "thinking" in patch:
             value = patch["thinking"]
             if not isinstance(value, bool):
                 raise SettingsValidationError(f"models.{label}.thinking 必须是布尔值")
-            thinking = value
+            normalized["thinking"] = value
             spec = registry.get_spec(model_id)
-            if thinking is True and (spec is None or not spec.thinking_supported):
+            if value is True and (spec is None or not spec.thinking_supported):
                 raise SettingsValidationError(
                     f"models.{label}.thinking 不支持开启：该模型实例未声明思考能力"
                 )
-        cleaned[model_id] = ModelOverride(model=model_name, thinking=thinking)
+        if "roles" in patch:
+            value = patch["roles"]
+            if value is None:
+                normalized["roles"] = None
+            else:
+                normalized["roles"] = _clean_roles(f"models.{label}.roles", value)
+        cleaned[model_id] = normalized
     return cleaned
+
+
+def _validate_role_configuration(
+    registry: ModelRegistry,
+    overrides: Mapping[str, ModelOverride],
+) -> None:
+    """Each role must have at least one enabled, configured explicit declarer."""
+    missing: list[str] = []
+    for role in VALID_ROLES:
+        covered = False
+        for spec in registry.specs:
+            if not spec.enabled or not registry.is_configured(spec.id):
+                continue
+            override = overrides.get(spec.id)
+            roles = (
+                override.roles
+                if override is not None and override.roles is not None
+                else spec.roles
+            )
+            if role in roles:
+                covered = True
+                break
+        if not covered:
+            missing.append(role)
+    if missing:
+        raise SettingsValidationError(
+            "角色配置不完整：每个角色至少需要一个已启用且已配置密钥的模型实例；缺少: "
+            + ", ".join(missing)
+        )
 
 
 def update_runtime_settings(
@@ -682,12 +817,14 @@ def update_runtime_settings(
     registry: ModelRegistry | None = None,
     path: Path | None = None,
 ) -> RuntimeSettings:
-    """动态更新已注册且启用实例的 ``model`` / ``thinking``（非秘密字段）。
+    """动态更新已注册且启用实例的 ``model`` / ``thinking`` / ``roles``（非秘密字段）。
 
-    - 未知实例、禁用实例、任何非 model/thinking 字段（``api_key`` / ``url`` /
+    - 未知实例、禁用实例、任何其他字段（``api_key`` / ``url`` /
       ``base_url`` 等）、非法类型均抛 :class:`SettingsValidationError`，不落盘。
-    - 只更新给出的字段；未给出的字段保留已保存的覆盖值。
-    - 成功时原子写入 v2 并返回新的不可变 :class:`RuntimeSettings`；旧返回值与
+    - 只更新给出的字段；未给出的字段保留已保存的覆盖值；``roles: null``
+      清除角色覆盖、回到 YAML 默认。
+    - 更新 roles 时校验四个角色各至少有一个启用且已配置的显式声明实例。
+    - 成功时原子写入 v3 并返回新的不可变 :class:`RuntimeSettings`；旧返回值与
       已构建的任务快照不受影响。
     """
     reg = load_registry() if registry is None else registry
@@ -699,9 +836,12 @@ def update_runtime_settings(
         for model_id, patch in cleaned.items():
             previous = merged.get(model_id, ModelOverride())
             merged[model_id] = ModelOverride(
-                model=patch.model if patch.model is not None else previous.model,
-                thinking=patch.thinking if patch.thinking is not None else previous.thinking,
+                model=patch["model"] if "model" in patch else previous.model,
+                thinking=patch["thinking"] if "thinking" in patch else previous.thinking,
+                roles=patch["roles"] if "roles" in patch else previous.roles,
             )
+        if any("roles" in patch for patch in cleaned.values()):
+            _validate_role_configuration(reg, merged)
         return _write_runtime_update(target=target, registry=reg, overrides=merged)
 
 
@@ -724,7 +864,7 @@ def load_persisted_settings(
             return None
         settings = _runtime_from_raw(raw, reg)
         effective = effective_model_settings(settings, reg)
-        _apply(_settings_values(effective))
+        _apply(_settings_values(effective), registry=reg)
     print(
         "[settings] 已加载运行时模型设置 "
         f"({target}): deepseek={effective.deepseek_model}, "

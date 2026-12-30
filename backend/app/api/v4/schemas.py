@@ -406,11 +406,12 @@ class V4HistoryDeleteResponse(BaseModel):
 
 
 class V4ModelOverrideUpdate(BaseModel):
-    """PUT /api/v4/settings 的单个模型实例更新（F3-02 动态形式）。
+    """PUT /api/v4/settings 的单个模型实例更新（F3-02 动态形式 + 角色配置）。
 
-    只允许 ``model`` 与 ``thinking`` 两个非秘密字段。字段类型严格：
+    只允许 ``model``、``thinking`` 与 ``roles`` 三个非秘密字段。字段类型严格：
     ``model`` 必须是非空字符串（先去首尾空格再校验长度，与旧模型名契约一致），
-    ``thinking`` 必须是布尔值；显式 ``null`` / 数字 / 字符串均在路由层返回 422。
+    ``thinking`` 必须是布尔值；``roles`` 为角色名称列表，显式 ``null`` 表示
+    清除角色覆盖、回到 YAML 默认。其他非法值在路由层返回 422。
 
     ``extra="allow"`` 不是放行未知字段：路由会检查 ``model_extra``，发现任何
     其他字段（包括 ``api_key`` / ``url`` / ``base_url`` 等）都会显式返回 422，
@@ -422,6 +423,7 @@ class V4ModelOverrideUpdate(BaseModel):
 
     model: Optional[StrictStr] = Field(default=None, min_length=1, max_length=200)
     thinking: Optional[StrictBool] = None
+    roles: Optional[list[StrictStr]] = None
 
 
 class V4ModelSettingsUpdate(BaseModel):
@@ -458,6 +460,7 @@ class V4ModelOption(BaseModel):
     model: str
     default_model: str
     roles: list[str]
+    default_roles: list[str] = Field(default_factory=list)
     thinking: bool
     thinking_supported: bool
     thinking_default: bool
@@ -466,6 +469,16 @@ class V4ModelOption(BaseModel):
     configured: bool
     status: str
     overridden: dict[str, bool]
+
+
+class V4RoleResolution(BaseModel):
+    """按生效角色解析出的分工预览（链顺序 = 模型注册表实例顺序）。"""
+
+    judge_candidates: list[str] = Field(default_factory=list)
+    judge_target: int = 0
+    labeler: list[str] = Field(default_factory=list)
+    reviewer: list[str] = Field(default_factory=list)
+    narrator: list[str] = Field(default_factory=list)
 
 
 class V4ModelSettings(BaseModel):
@@ -484,6 +497,7 @@ class V4ModelSettings(BaseModel):
     updated_at: Optional[str] = None
     # F3-02：已声明模型的非秘密公开元数据（含当前有效值/角色/思考/adapter/状态）
     models: list[V4ModelOption] = Field(default_factory=list)
+    role_resolution: Optional[V4RoleResolution] = None
 
 
 # ============================================================================

@@ -116,8 +116,9 @@ def _call_label_api(
     temperature: float,
     max_tokens: int,
     max_retries: int = 2,
+    error_sink: list[str] | None = None,
 ) -> HLRLabel | None:
-    """Call DeepSeek API via factory `llm` to label one HLR requirement.
+    """Call the labeler LLM via factory `llm` to label one HLR requirement.
 
     Goes through `app.v4.llm.factory.get_llm` so retries / URL construction /
     response unwrapping live in exactly one place. Outer retry loop catches:
@@ -126,7 +127,8 @@ def _call_label_api(
     Factory internal retry is disabled (max_retries=0) to avoid 3x3 retry storm.
 
     Returns None when all attempts fail —— 调用方须用空标签兜底且不得把该
-    失败结果写入 llm_cache，否则失败会被固化成「已完成」。
+    失败结果写入 llm_cache，否则失败会被固化成「已完成」。``error_sink`` 非空
+    时把最终失败原因写入列表由调用方汇总（候选回退时不直接按 error 级别打印）。
     """
     messages = [
         {"role": "system", "content": system_prompt},
@@ -159,12 +161,20 @@ def _call_label_api(
             if attempt < max_retries:
                 time.sleep(1.0)
                 continue
-            print(f"  [label] {hlr.requirement_id}: JSON parse error — {e}", file=sys.stderr)
+            message = f"JSON parse error — {e}"
+            if error_sink is not None:
+                error_sink.append(message)
+            else:
+                print(f"  [label] {hlr.requirement_id}: {message}", file=sys.stderr)
         except Exception as e:
             if attempt < max_retries:
                 time.sleep(2.0)
                 continue
-            print(f"  [label] {hlr.requirement_id}: API error — {e}", file=sys.stderr)
+            message = f"API error — {e}"
+            if error_sink is not None:
+                error_sink.append(message)
+            else:
+                print(f"  [label] {hlr.requirement_id}: {message}", file=sys.stderr)
 
     return None
 
@@ -229,9 +239,10 @@ def label_hlrs(
     Returns:
         dict mapping hlr_id → HLRLabel.
 
-    LLM client (api_key / base_url / model / mock flag) is read from env via
-    `app.v4.llm.factory.get_llm`. Per-arg overrides removed in 2026-07-27
-    because every other LLM site in V4 also goes through this single channel.
+    When a frozen task snapshot is bound to the runtime context (new reverse
+    tasks), the labeler role chain ``snapshot.roles["labeler"]`` is used in
+    order with first-success fallback; otherwise the historical single
+    ``deepseek`` env-driven client is used unchanged.
     """
     # Try batch cache first.  When a reference-context digest is supplied,
     # the recorded digest must match exactly; missing/mismatched digests are
@@ -253,19 +264,54 @@ def label_hlrs(
     # Build profile-aware system prompt once for the batch.
     system_prompt = _build_system_prompt(profile)
 
+    # Resolve the labeler candidate chain. New snapshot tasks use the frozen
+    # roles["labeler"] chain (registry order, first success wins; default YAML
+    # has only deepseek, so behavior/output stays unchanged). Tasks without a
+    # bound snapshot keep the historical env-driven single provider path.
     try:
-        llm = get_llm(LABEL_PROVIDER)
-    except Exception as e:
-        # factory raises ValueError when API key is missing and mock is off;
-        # fall back to empty labels (callers can store them in cache).
-        print(f"  [label] {type(e).__name__}: {e} — using fallback (empty labels)", file=sys.stderr)
+        from app.runtime_context import current_model_snapshot
+        snapshot = current_model_snapshot()
+    except Exception:  # noqa: BLE001 — context lookup is best-effort only
+        snapshot = None
+
+    candidate_specs: list[dict] = []
+    if snapshot is not None:
+        for instance_id in tuple(getattr(snapshot, "roles", {}).get("labeler") or ()):
+            binding = snapshot.resolve_client(instance_id)
+            candidate_specs.append({
+                "id": instance_id,
+                "model": str(getattr(binding, "model", "") or ""),
+                "binding": binding,
+                "legacy": False,
+            })
+    else:
+        candidate_specs.append({
+            "id": LABEL_PROVIDER,
+            "model": resolve_model(LABEL_PROVIDER) if cache is not None else "",
+            "binding": None,
+            "legacy": True,
+        })
+
+    clients: list[tuple[dict, object]] = []
+    for cand in candidate_specs:
+        try:
+            if cand["legacy"]:
+                llm = get_llm(LABEL_PROVIDER)
+            else:
+                llm = get_llm(cand["id"], binding=cand["binding"])
+        except Exception as e:
+            # factory raises ValueError when API key is missing and mock is off;
+            # try the next candidate, otherwise fall back to empty labels.
+            print(f"  [label] {type(e).__name__}: {e} — candidate {cand['id']} unavailable", file=sys.stderr)
+            continue
+        clients.append((cand, llm))
+    if not clients:
+        print("  [label] no labeler candidate available — using fallback (empty labels)", file=sys.stderr)
         return {req_internal_key(hlr): _fallback_label(hlr) for hlr in hlr_reqs}
 
     labels: dict[str, HLRLabel] = {}
     total = len(hlr_reqs)
     hits = 0
-    # 注意：LLMCache 定义了 __len__，空缓存为假值，判空必须用 is not None
-    model = resolve_model(LABEL_PROVIDER) if cache is not None else ""
     # 同一任务同一时刻只处于一个阶段：Step 2 的并行峰值只取决于当前额度。
     # ADR-012：Celery 模式下使用全局公平分配的动态额度；inline / CLI 仍用 env。
     if dynamic is not None:
@@ -277,57 +323,81 @@ def label_hlrs(
         # 各睡 0.2s 只会把并行收益吃掉。
         throttle_s = _throttle_seconds() if label_concurrency <= 1 else 0.0
 
-    print(f"  [label] Labeling {total} SWHLRs via {llm.model}...")
+    primary_llm = clients[0][1]
+    print(f"  [label] Labeling {total} SWHLRs via {primary_llm.model}...")
+    if len(clients) > 1:
+        chain_desc = " → ".join(f"{cand['id']}({cand['model']})" for cand, _ in clients)
+        print(f"  [label] Labeler chain: {chain_desc}")
     # 第一遍在主线程过缓存（每条一个取消检查点，命中即成形）；未命中的条目
     # 收进 pending 统一下发到线程池。缓存命中的判定与计数只在主线程发生，
     # 日志顺序与串行版本一致，tracker 的 reused 计数也不会被并发打乱。
-    pending: list[tuple[int, HLRRequirement, str, str]] = []
+    pending: list[tuple[int, HLRRequirement, str, dict[str, str]]] = []
     for idx, hlr in enumerate(hlr_reqs):
         # 每条一个取消检查点：单条标注就是一次秒级模型调用，检查只是一次 Event 读取，
         # 成本可忽略。原先按步长（每 20 条）落位时，十几条的批次在整批之内只有 idx=0
         # 那一次检查 —— 用户点终止后要等剩余条目全部标完才停。
         raise_if_cancelled()
         user_prompt = _build_label_prompt(hlr)
-        key = ""
+        keys: dict[str, str] = {}
+        hit_lbl: HLRLabel | None = None
         if cache is not None:
-            key = compute_key(
-                kind=cache_kind,
-                provider=LABEL_PROVIDER,
-                model=model,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                params=LABEL_PARAMS,
-            )
-            payload = cache.get(key)
-            if payload is not None:
-                lbl = HLRLabel(**payload)
-                hits += 1
-                if tracker is not None:
-                    tracker.add(reused=1)
-                labels[req_internal_key(hlr)] = lbl
-                print(f"  [label] {idx + 1}/{total} {hlr.requirement_id} HIT "
-                      f"bus={lbl.bus_types} devices={lbl.devices[:3]}...")
-                continue
-        pending.append((idx, hlr, user_prompt, key))
+            for cand, _ in clients:
+                key = compute_key(
+                    kind=cache_kind,
+                    provider=cand["id"],
+                    model=cand["model"],
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    params=LABEL_PARAMS,
+                )
+                keys[cand["id"]] = key
+                if hit_lbl is not None:
+                    continue
+                payload = cache.get(key)
+                if payload is not None:
+                    hit_lbl = HLRLabel(**payload)
+        if hit_lbl is not None:
+            hits += 1
+            if tracker is not None:
+                tracker.add(reused=1)
+            labels[req_internal_key(hlr)] = hit_lbl
+            print(f"  [label] {idx + 1}/{total} {hlr.requirement_id} HIT "
+                  f"bus={hit_lbl.bus_types} devices={hit_lbl.devices[:3]}...")
+            continue
+        pending.append((idx, hlr, user_prompt, keys))
 
-    def _label_one(item: tuple[int, HLRRequirement, str, str]) -> HLRLabel:
-        _, hlr, user_prompt, key = item
-        lbl = _call_label_api(llm, hlr, system_prompt, user_prompt, **LABEL_PARAMS)
-        if lbl is None:
-            lbl = _fallback_label(hlr)  # 失败结果不写缓存（失败原因见 _call_label_api 的 stderr 行），下次运行仍会重试
-        elif cache is not None:
-            cache.put(
-                key,
-                kind=cache_kind,
-                provider=LABEL_PROVIDER,
-                model=model,
-                case_id=hlr.requirement_id,
-                payload=lbl.model_dump(),
-                params=LABEL_PARAMS,
+    def _label_one(item: tuple[int, HLRRequirement, str, dict[str, str]]) -> HLRLabel:
+        _, hlr, user_prompt, keys = item
+        failures: list[str] = []
+        for cand, llm in clients:
+            candidate_errors: list[str] = []
+            lbl = _call_label_api(
+                llm, hlr, system_prompt, user_prompt,
+                error_sink=candidate_errors, **LABEL_PARAMS,
             )
-        return lbl
+            if lbl is not None:
+                if failures:
+                    print(f"  [label] {hlr.requirement_id} 前序候选失败"
+                          f"（{'；'.join(failures)}），已由 {cand['id']}({cand['model']}) 替补成功")
+                if cache is not None:
+                    cache.put(
+                        keys[cand["id"]],
+                        kind=cache_kind,
+                        provider=cand["id"],
+                        model=cand["model"],
+                        case_id=hlr.requirement_id,
+                        payload=lbl.model_dump(),
+                        params=LABEL_PARAMS,
+                    )
+                return lbl
+            reason = "；".join(candidate_errors) or "调用失败"
+            failures.append(f"{cand['id']}({cand['model']}): {reason}")
+        # 全部候选失败才回落空标签；失败结果不写缓存，下次运行仍会重试。
+        print(f"  [label] {hlr.requirement_id}: 所有标签候选均失败"
+              f"（{'；'.join(failures) or '无可用候选'}），使用空标签兜底", file=sys.stderr)
+        return _fallback_label(hlr)
 
-    def _on_labeled(_pos: int, item: tuple[int, HLRRequirement, str, str], lbl: HLRLabel) -> None:
+    def _on_labeled(_pos: int, item: tuple[int, HLRRequirement, str, dict[str, str]], lbl: HLRLabel) -> None:
         idx, hlr = item[0], item[1]
         if tracker is not None:
             tracker.add(rerun=1)

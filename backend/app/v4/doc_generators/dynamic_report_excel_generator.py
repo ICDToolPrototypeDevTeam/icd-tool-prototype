@@ -6,6 +6,8 @@ or by re-counting candidates.  Legacy generators remain untouched.
 """
 from __future__ import annotations
 
+import hashlib
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -355,6 +357,119 @@ def generate_dynamic_single_report(
                                                   system_name=system_name, has_reference=bool(reference_notes)),
         reference_notes=reference_notes,
     )
+
+
+def _sheet_title_for_model(facts: TaskUsageFacts, model_id: str, used: set[str]) -> str:
+    """Excel-safe (<=31 chars, no []:*?/\\) unique sheet title for one model."""
+    label = facts.public_label(model_id)
+    cleaned = re.sub(r"[\[\]:*?/\\]", "_", label).strip(" '\t")
+    cleaned = cleaned or model_id or "模型"
+    candidate = cleaned[:31]
+    if candidate.casefold() in used:
+        digest = hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:6]
+        suffix = f"-{digest}"
+        candidate = cleaned[: 31 - len(suffix)] + suffix
+    counter = 2
+    base = candidate
+    while candidate.casefold() in used:
+        suffix = f"-{counter}"
+        candidate = base[: 31 - len(suffix)] + suffix
+        counter += 1
+    used.add(candidate.casefold())
+    return candidate
+
+
+def _write_single_models_summary(ws, *, rows_by_model, facts, generated_at, system_name, has_reference):
+    widths = (24, 12, 12, 60, 18, 18, 12)
+    ws.sheet_view.showGridLines = False
+    for column, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(column)].width = width
+    meta = [f"生成时间：{generated_at[:19]}"]
+    if system_name:
+        meta.insert(0, f"系统：{system_name}")
+    if facts.is_mock:
+        meta.append("运行方式：模拟运行（模拟合成数据，不代表实际模型调用）")
+    row = write_summary_title(
+        ws, title="EoICD 与 SWHLR 单模型差异分析报告", meta_lines=meta, last_column=7
+    )
+    if facts.is_mock:
+        row = write_text_row(
+            ws, row, "本报告为模拟运行结果，仅用于流程验证；模型采用情况按模拟事实列示。", last_column=7
+        )
+    row = write_section(ws, row, "判定分类说明", 7)
+    for label, desc in _status_descriptions_for(has_reference):
+        row = _write_label_desc(ws, row, label, desc, 7)
+    row = write_text_row(
+        ws,
+        row,
+        "说明：每个模型一张明细 sheet（名称见下方模型列表），仅列示该模型实例实际被采用的需求及有效判断；未参与的需求不形成判定行。",
+        last_column=7,
+    )
+    for index, model in enumerate(facts.models, start=1):
+        rows = rows_by_model[model.instance_id]
+        display = facts.public_label(model.instance_id)
+        row = write_section(ws, row, f"模型 {index}：{display}", 7)
+        meta_parts = [f"实例：{model.instance_id}"]
+        if model.configured_model:
+            meta_parts.append(f"模型：{model.configured_model}")
+        meta_parts.append("单模型")
+        meta_parts.append(f"实际采用需求：{len(rows)} 条")
+        row = write_text_row(ws, row, " ｜ ".join(meta_parts), last_column=7)
+        counts = Counter(normalize_status(item.status) for item in rows)
+        total = len(rows)
+        data = [
+            [
+                status_label(key),
+                counts.get(key, 0),
+                f"{counts.get(key, 0) / total * 100:.1f}%" if total else "0%",
+            ]
+            for key in _STATUS_KEYS
+        ]
+        data.append(["合计", total, "100%" if total else "0%"])
+        row = write_table(ws, row, ["判定结果", "数量", "占比"], data, widths=[20, 10, 10])
+        row += 1
+    ws.print_area = f"A1:G{row}"
+
+
+def generate_dynamic_single_models_report(
+    output_path, *, facts, multi_out, consensus_out, cases,
+    system_name="", reference_notes=None,
+):
+    """One workbook: summary sheet + one detail sheet per actually adopted model."""
+    if not facts.models:
+        raise ValueError("single-model workbook requires at least one actually adopted model")
+    rows_by_model = {}
+    for model in facts.models:
+        rows = _single_rows(facts, model.instance_id, multi_out, consensus_out, cases)
+        allowed = {req.case_id for req in facts.requirements if model.instance_id in req.adopted_order}
+        if any(r.case_id not in allowed for r in rows):
+            raise ValueError("single report row escaped canonical adoption")
+        data = build_analysis_data(system_name=system_name)
+        prepare_rows(rows, data)
+        rows_by_model[model.instance_id] = rows
+    generated_at = datetime.now(timezone.utc).isoformat()
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "说明与统计"
+    _write_single_models_summary(
+        ws,
+        rows_by_model=rows_by_model,
+        facts=facts,
+        generated_at=generated_at,
+        system_name=system_name,
+        has_reference=bool(reference_notes),
+    )
+    used_titles = {ws.title.casefold()}
+    for model in facts.models:
+        title = _sheet_title_for_model(facts, model.instance_id, used_titles)
+        detail_ws = wb.create_sheet(title)
+        write_detail_sheet(detail_ws, rows_by_model[model.instance_id], include_consensus=False)
+    append_reference_sheet(wb, reference_notes)
+    wb.properties.creator = "ICD工具原型"
+    wb.properties.subject = "EoICD 与软件高层需求差异分析"
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(output_path))
 
 
 def generate_dynamic_consensus_report(

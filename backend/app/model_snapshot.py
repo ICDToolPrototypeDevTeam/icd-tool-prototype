@@ -310,7 +310,12 @@ def _role_is_available(registry: ModelRegistry, spec: ModelSpec, mock: bool) -> 
     return registry.is_configured(spec.id)
 
 
-def resolve_role_chains(registry: ModelRegistry, *, mock: bool = False) -> dict[str, tuple[str, ...]]:
+def resolve_role_chains(
+    registry: ModelRegistry,
+    *,
+    mock: bool = False,
+    roles_by_id: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, tuple[str, ...]]:
     """Resolve ordered, de-duplicated, non-empty fallback chains per role.
 
     Rules (ADR-016 D2 / spec §3.3):
@@ -326,12 +331,22 @@ def resolve_role_chains(registry: ModelRegistry, *, mock: bool = False) -> dict[
        enabled eligible instance naturally leads.
     4. If no eligible model exists at all, raise :class:`InvalidModelConfig` with a
        clear, secret-free configuration error.
+
+    ``roles_by_id`` optionally overrides each instance's declared roles with
+    effective runtime roles (settings.json). The chain order is always the
+    registry config order, regardless of how roles are listed.
     """
     specs = tuple(registry.specs)
     eligible = [spec for spec in specs if _role_is_available(registry, spec, mock)]
+
+    def effective_roles(spec: ModelSpec) -> tuple[str, ...]:
+        if roles_by_id is not None and spec.id in roles_by_id:
+            return tuple(roles_by_id[spec.id])
+        return tuple(spec.roles)
+
     chains: dict[str, tuple[str, ...]] = {}
     for role in AUXILIARY_ROLES:
-        declared = [spec.id for spec in eligible if role in spec.roles]
+        declared = [spec.id for spec in eligible if role in effective_roles(spec)]
         if declared:
             chain = _dedupe(declared)
         else:
@@ -381,15 +396,9 @@ def build_run_snapshot(
     )
 
 
-def runtime_override_for(runtime_settings: Any, model_id: str) -> tuple[str | None, bool | None]:
-    """Read ``(model, thinking)`` overrides for one instance, duck-typed.
-
-    Accepts a ``RuntimeSettings``-like object exposing ``.models`` (mapping of
-    id to objects with ``.model``/``.thinking``) or a plain mapping of id to
-    mapping/object overrides. ``None`` means "no runtime overrides".
-    """
+def _runtime_override_entry(runtime_settings: Any, model_id: str) -> Any:
     if runtime_settings is None:
-        return None, None
+        return None
     container = getattr(runtime_settings, "models", None)
     if container is None:
         if isinstance(runtime_settings, Mapping):
@@ -407,7 +416,37 @@ def runtime_override_for(runtime_settings: Any, model_id: str) -> tuple[str | No
             raise InvalidModelConfig("runtime_settings must expose a 'models' mapping")
     if not isinstance(container, Mapping):
         raise InvalidModelConfig("runtime_settings.models must be a mapping")
-    override = container.get(model_id)
+    return container.get(model_id)
+
+
+def runtime_roles_for(runtime_settings: Any, model_id: str) -> tuple[str, ...] | None:
+    """Read the per-instance ``roles`` override (``None`` = no role override)."""
+    override = _runtime_override_entry(runtime_settings, model_id)
+    if override is None:
+        return None
+    if isinstance(override, Mapping):
+        raw = override.get("roles")
+    else:
+        raw = getattr(override, "roles", None)
+    if raw is None:
+        return None
+    if isinstance(raw, (str, bytes)):
+        raise InvalidModelConfig("runtime roles override must be a sequence of role names")
+    try:
+        roles = tuple(raw)
+    except TypeError:
+        raise InvalidModelConfig("runtime roles override must be a sequence of role names") from None
+    return roles
+
+
+def runtime_override_for(runtime_settings: Any, model_id: str) -> tuple[str | None, bool | None]:
+    """Read ``(model, thinking)`` overrides for one instance, duck-typed.
+
+    Accepts a ``RuntimeSettings``-like object exposing ``.models`` (mapping of
+    id to objects with ``.model``/``.thinking``) or a plain mapping of id to
+    mapping/object overrides. ``None`` means "no runtime overrides".
+    """
+    override = _runtime_override_entry(runtime_settings, model_id)
     if override is None:
         return None, None
     if isinstance(override, Mapping):
@@ -469,4 +508,5 @@ __all__ = [
     "compute_snapshot_revision",
     "resolve_role_chains",
     "runtime_override_for",
+    "runtime_roles_for",
 ]

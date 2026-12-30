@@ -24,7 +24,13 @@ PUBLISHER_MARKER = ".f3-05-publisher"
 PUBLICATION = "f3-05"
 _KEYS = ("schema_version", "task_id", "publication", "reports", "model_usage", "created_at")
 _ARTIFACT_KEYS = ("key", "kind", "label", "filename", "exists", "display_name", "model_instance_id")
-_KINDS = frozenset({"eoicd_xlsx", "consistency_single_xlsx", "consensus_xlsx", "analysis_xlsx"})
+_KINDS = frozenset({
+    "eoicd_xlsx",
+    "consistency_single_xlsx",
+    "single_models_xlsx",
+    "consensus_xlsx",
+    "analysis_xlsx",
+})
 _KEY_RE = re.compile(r"^[A-Za-z0-9_:-]{1,100}$")
 
 

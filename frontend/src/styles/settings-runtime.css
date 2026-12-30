@@ -1,37 +1,526 @@
-/* F3-06：模型设置只列实际声明的公开实例；沿用设置卡片，不增加部署字段编辑。 */
-.settings-runtime__row { align-items: start; }
-.settings-runtime__row .model-field__badge { margin-top: 2px; }
-.settings-runtime__name { flex-wrap: wrap; overflow-wrap: anywhere; }
-.settings-runtime__id { font-family: Consolas, Menlo, monospace; overflow-wrap: anywhere; }
-.settings-runtime__status { font-weight: 500; }
-.settings-runtime__status--available { color: #047857; }
-.settings-runtime__status--readonly { color: #64748b; }
-.settings-runtime__control { gap: 7px; }
-.settings-runtime__label { font-size: 12px; font-weight: 600; color: #334155; }
-.settings-runtime__value {
-  padding: 10px 12px;
+/* 模型设置页：沿用平台白底卡片与主色，信息左对齐，控制项克制。 */
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 28px 0 8px;
+}
+
+.settings-page__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.settings-page__title {
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+
+.settings-page__subtitle {
+  margin-top: 6px;
+  max-width: 70ch;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.settings-page__meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.settings-pill {
+  padding: 3px 10px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 999px;
+  background: var(--white);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.settings-pill--on {
+  border-color: rgba(0, 102, 204, 0.3);
+  background: rgba(0, 102, 204, 0.06);
+  color: var(--primary-dark);
+}
+
+.settings-page__updated {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.settings-panel {
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.settings-panel__head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-panel__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-panel__desc {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+/* ---- 角色分工 ---- */
+.role-map {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr);
+  padding: 4px 20px 10px;
+}
+
+.role-map__row {
+  display: contents;
+}
+
+.role-map__role,
+.role-map__detail {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.role-map__row:last-child .role-map__role,
+.role-map__row:last-child .role-map__detail {
+  border-bottom: none;
+}
+
+.role-map__role {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.role-map__detail {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.role-map__chain {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.role-map__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.role-map__name {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.role-map__arrow {
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.role-map__empty {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.role-map__rule {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* ---- 模型实例 ---- */
+.model-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.model-item {
+  padding: 18px 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+.model-item:last-child {
+  border-bottom: none;
+}
+
+.model-item__id {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.model-item__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: #eef4fb;
+  color: var(--primary-dark);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+}
+
+.model-item--readonly .model-item__badge {
   background: var(--bg-light);
+  color: var(--text-secondary);
+}
+
+.model-item__heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.model-item__name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.model-item__code {
+  font-family: Consolas, Menlo, monospace;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.model-item__status {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.model-item__status--ok {
+  color: #047857;
+}
+
+.model-item__status--muted {
+  color: var(--text-secondary);
+}
+
+.model-item__body {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.1fr) minmax(110px, 0.55fr) minmax(290px, 1.7fr) auto;
+  align-items: start;
+  gap: 14px 18px;
+  margin-top: 14px;
+  padding-left: 48px;
+}
+
+.model-item__field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.field-input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--white);
   color: var(--text-primary);
   font-family: Consolas, Menlo, monospace;
   font-size: 13px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.field-input:hover {
+  border-color: #cbd5e1;
+}
+
+.field-input:focus-visible {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(0, 102, 204, 0.12);
+}
+
+.field-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
-.settings-runtime__hint { font-size: 12px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
-.settings-runtime__actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-.settings-runtime__reset.btn { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
-.settings-runtime__reset.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.switch-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.switch-line input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.role-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.role-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--white);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.role-option:hover {
+  border-color: #cbd5e1;
+}
+
+.role-option input[type='checkbox'] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.role-option--checked {
+  border-color: rgba(0, 102, 204, 0.35);
+  background: rgba(0, 102, 204, 0.06);
+  color: var(--primary-dark);
+  font-weight: 500;
+}
+
+.role-option:focus-within {
+  outline: 2px solid rgba(0, 102, 204, 0.35);
+  outline-offset: 1px;
+}
+
+.model-item__actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-end;
+  min-height: 34px;
+}
+
+.settings-page .btn--compact {
+  padding: 6px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.settings-page .btn--compact:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.model-item__readonly {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 10px;
+  padding-left: 48px;
+}
+
+/* ---- 说明、反馈与操作 ---- */
+.settings-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 20px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-light);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.settings-note svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--primary);
+}
+
+.settings-message {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 20px 0;
+  padding: 10px 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.settings-message svg {
+  flex-shrink: 0;
+}
+
+.settings-message--ok {
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  background: rgba(16, 185, 129, 0.07);
+  color: #047857;
+}
+
+.settings-message--error {
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  background: rgba(239, 68, 68, 0.06);
+  color: var(--danger);
+}
+
+.settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 16px 20px 20px;
+}
+
+.settings-page .settings-actions .btn {
+  padding: 9px 18px;
+  font-size: 13px;
+}
+
 .settings-compat {
-  margin: 16px 0;
-  padding: 16px 18px;
+  padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--bg-light);
+  background: var(--white);
   color: var(--text-secondary);
   font-size: 13px;
   line-height: 1.7;
 }
+
+.settings-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 40px 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.settings-state--error {
+  color: var(--danger);
+}
+
+@media (max-width: 980px) {
+  .model-item__body {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    padding-left: 0;
+  }
+
+  .model-item__field--roles {
+    grid-column: 1 / -1;
+  }
+
+  .model-item__actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+
+  .model-item__readonly {
+    padding-left: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .settings-page {
+    padding-top: 18px;
+  }
+
+  .role-map {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 2px 16px 8px;
+  }
+
+  .role-map__role {
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+
+  .role-map__detail {
+    padding-top: 4px;
+  }
+
+  .model-item {
+    padding: 16px;
+  }
+
+  .model-item__body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .settings-note,
+  .settings-message {
+    margin-left: 16px;
+    margin-right: 16px;
+  }
+
+  .settings-actions {
+    padding: 14px 16px 16px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .settings-runtime__reset.btn { transition: none; }
+  .field-input,
+  .role-option {
+    transition: none;
+  }
 }

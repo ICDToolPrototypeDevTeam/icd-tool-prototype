@@ -51,6 +51,42 @@
 
 ## 3. 开发记录
 
+### 2026-12-30 反向模型角色前端配置、评审正文裁判名与单模型报告合并
+
+#### 任务目标
+
+仅针对反向管线，在不影响默认配置输出质量的前提下完成三项：① 管理员前端模型设置开放角色配置（裁判/标签/评审（共识）/润色），按实例多选，`labeler/reviewer/narrator` 可按注册表实例顺序替补；② 评审最终分析正文引用的裁判名按实际调用模型填写；③ 单模型报告合并为一个工作簿（1 张说明与统计 + 每模型 1 张明细 sheet），不再按模型拆多个文件。正向管线与旧任务产物不改写。
+
+#### 完成内容
+
+1. 角色配置：`settings.json` schema 升 3（兼容读 1/2），`ModelOverride` 增 `roles`（非空去重子集，`roles:null` 清除覆盖回 YAML 默认）；只有动态更新包含 roles 时校验四角色各至少一个启用且已配置密钥的显式声明实例。`settings.py` 动态更新接受 `roles`；GET/PUT 返回生效/默认角色、`overridden.roles` 与 `role_resolution`（judge 候选与 target=min(3,N)、labeler/reviewer/narrator 解析链）；旧全量三模型更新保留已有 roles 覆盖。快照构建、`select_judges`、`resolve_role_chains` 使用生效角色；任务提交预检 `_resolve_requested_judges` 同步使用运行时角色。反向 Step 2 `label_hlrs` 在存在冻结快照时按 `roles["labeler"]` 链逐模型尝试并回退，默认链仅 deepseek，提示词、参数与缓存键口径不变；无快照旧路径保持原有单 deepseek 路径。前端 SettingsPage 重写为简洁白底信息布局：顶部角色分工（标明回退顺序=实例列表顺序）、每实例模型标识/思考/四角色勾选/撤销与脏字段保存，修正角色标签。
+2. 评审正文模型名：`consensus.md` 中自然语言/示例的裁判称呼改用 `{{judgeN_model}}`（结构化字段保留 `{{judgeN}}`；旧路径渲染缺省把两者都映射为实例 ID，K=1/2/3 渲染逐字节不变）；新快照路径注入实际模型名（pipeline 从 Step 4 metadata attributions 取 provider 返回模型优先、否则配置模型，同案重名附实例 ID），并在系统提示追加“结构化字段用标识、正文用模型名”约定；用户提示每条裁判标注实际模型；评审输出校验对 `providers/consistent_agents/divergent_agents` 增加唯一模型名别名到实例 ID 的回映射；缓存命名空间升至 `f3-04.consensus.dynamic-panel.v3`。
+3. 报告合并：`adoption_projection` 新任务产物改为单一 `single_models_xlsx`（`EoICD与SWHLR单模型差异分析报告.xlsx`），模型顺序改为快照配置顺序；`dynamic_report_excel_generator.generate_dynamic_single_models_report` 生成“说明与统计”（分模型列示实例、模型、实际采用数与判定分布）+ 每模型明细 sheet（列与旧单模型明细一致，sheet 名清洗且去重）；pipeline 冻结尾只生成这一份；manifest 允许新 kind，旧任务旧逐模型产物与固定下载路由不变。
+
+#### 新增/修改文件
+
+修改：`backend/app/runtime_settings.py`、`backend/app/model_registry.py`、`backend/app/model_snapshot.py`、`backend/app/api/v4/{settings,schemas,coverage}.py`、`backend/app/v4/{pipeline.py,matching/hlr_labeler.py,comparison/review_agent.py,prompts/consensus.md,reporting/adoption_projection.py,reporting/output_manifest.py,doc_generators/dynamic_report_excel_generator.py}`、`frontend/src/{pages/SettingsPage.tsx,styles/settings-runtime.css,types.ts}`、`docs/architecture/api.md`、`docs/architecture/current-architecture.md`、`docs/project/workflow.md`、`CHANGELOG.md`、本纪要。无新增生产文件与删除文件；未改 `models.yaml`（仅模板此前已对齐 10）。
+
+#### 验证方式及结果
+
+1. `python -m compileall` 全部修改后端模块：通过。
+2. 角色与快照离线冒烟（临时输出目录、本地注册表、不调用真实模型）：默认 `role_resolution` judge=(deepseek,minimax,qwen)/labeler=(deepseek)/reviewer,narrator=(deepseek,minimax,qwen)；覆盖 qwen roles 后 judge=(deepseek,minimax)、labeler=(deepseek,qwen)、narrator=(deepseek,minimax)；清除覆盖恢复；取消所有角色返回 `SettingsValidationError`；settings API GET/PUT 返回 roles/default_roles/role_resolution 正常。
+3. 评审提示词校验：与 `git HEAD` 旧模板+旧渲染对比，K=1/2/3 legacy 渲染逐字节一致；新路径含实际模型名映射块；带模型名的评审 JSON 经别名归一化后 `providers/consistent_agents` 正确回映实例 ID。
+4. 报告与清单：合成事实生成合并工作簿，sheet 为 `说明与统计/DeepSeek/MiniMax`，统计与明细列正确；`project_public_artifacts` 产出 4 份（eoicd/single_models_xlsx/consensus/analysis），`publish_output_manifest` 校验通过。
+5. 回归：`python -m pytest tests/test_hlr_labeler_throttle.py tests/test_analysis_report.py -q` → 9 passed；`tests/test_runtime_settings.py` 6 passed / 2 failed（既有基线：本地 models.yaml 存在与旧 v1 文件断言过时，非本次引入）。`cd frontend && npm run build` 退出码 0（Vite 5.4.21，2291 模块）。
+6. 未执行真实模型/网关调用、Docker/Celery/Redis 实机、浏览器人工验收与全量回归。
+
+#### 遗留问题
+
+1. 真实模型下新评审提示词对输出质量的影响、真实返回模型名归属需在隔离真实环境复验；前端页面尚未用真实后端浏览器验收。
+2. `runtime_settings._validate_role_configuration` 要求角色至少一个“启用且已配置密钥”的显式声明实例，mock 模式无密钥时前端保存角色会被拒绝（符合当前管理页只编辑可用实例的口径）。
+3. 外部 F3 测试目录当前不存在；旧 `tests/test_runtime_settings.py` 两处旧断言与当前模型注册表/文件格式漂移未修正。
+
+#### 下一步建议
+
+1. 用户在真实/隔离环境验收角色配置保存、新任务角色分工和合并单模型工作簿；确认真实模型下评审正文称呼符合预期。
+2. 再决定是否同步修正过时旧测试与制作新交付包；Git 操作由用户执行。
+
 ### 2026-12-30 F3-05 普通中性投影、管理员诊断与动态设置后端，以及 F3-06 前端接入
 
 #### 任务目标

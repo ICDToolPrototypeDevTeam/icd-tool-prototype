@@ -109,7 +109,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `job_log.py`   | 任务日志缓冲、stdout/stderr Tee、线程归属与 job.log 落盘；Celery 模式下 API 进程按字节偏移从 `job.log` 增量同步 Worker 日志（只消费完整行，二进制追加避免 CRLF 字节错位）；不依赖任何 `app.*` 业务模块 |
 | `job_scheduler.py` | **inline 模式**的进程内任务队列：固定 `MAX_CONCURRENT_JOBS`（默认 2）个常驻工作线程领取任务（新任务 FIFO，续跑任务插队首，不抢占执行中任务）；出队时做票据比对（同一任务的旧条目丢弃）与跳过裁决（排队期间被终止 / 放弃的任务不执行，原因写入该任务日志）。Celery 模式下不使用 |
 | `execution/` | 任务执行层（ADR-008）：`config.py`（执行模式与 env 解析）、`celery_app.py`（Celery 应用与长任务参数、worker 启停时启停指标上报）、`dispatcher.py`（投递 / revoke）、`tasks.py`（Worker 侧入口：认领、心跳、执行反向管线，认领后上报任务进程 PID）、`control.py`（Redis 控制面与 Lua 原子操作、活动任务快照、case 额度分配与全局硬闸（ADR-012））、`reaper.py`（失联 Worker 巡检）、`metrics.py`（cgroup 内存 / CPU 采样、任务子进程资源、Redis 指标快照与 1 小时历史，供审计中心系统运行页读取）；只被 `api/v4/runner.py`、`api/v4/jobs.py`、`main.py` 调用，不反向依赖路由层 |
-| `runtime_settings.py` | 运行时模型设置：原子持久化到 `OUTPUT_DIR/settings.json`，启动时回读。保留旧固定三实例字段；F3-05 只允许对实际注册且可用实例修改当前模型标识与已声明支持的思考开关，不暴露或修改密钥、URL、角色、并发等注册表元数据，也不热改已启动任务快照；不依赖业务管线 |
+| `runtime_settings.py` | 运行时模型设置：原子持久化到 `OUTPUT_DIR/settings.json`（schema v3，兼容读取 v1/v2），启动时回读。保留旧固定三实例字段；只允许对实际注册且可用实例修改当前模型标识、已声明支持的思考开关与角色（judge/labeler/reviewer/narrator 非空子集，`roles:null` 清除覆盖回 YAML 默认；更新角色时校验每个角色至少有一个启用且已配置密钥的显式声明实例），不暴露或修改密钥、URL、并发等注册表元数据，也不热改已启动任务快照；不依赖业务管线 |
 | `api/v4/`      | V4 路由层：`router.py`（聚合）、`schemas.py`（响应模型）、`runner.py`（经 `job_scheduler` 入队 + 7 个 derive_*）、`coverage.py` / `jobs.py` / `outputs.py` / `settings.py`；F3-05 增量：`model_diagnostics.py`（仅管理员按需只读诊断），`jobs.py` / `history.py` / `outputs.py` 从原子发布清单投影普通结果、历史与动态下载 |
 | `api/v4/hlr_schemas.py` | HLR 表格样式管理与辅助接口：样式列表 / 新建 / 更新 / 删除、Word 表格 / Excel 表头扫描与试解析（扫描与试解析均不调用 LLM）；内置模板只读（403），未知样式 404、重名 409、配置非法 422 |
 | `api/v4/hlr_detection.py` | 上传前系统类型识别预览接口 `POST /api/v4/hlr/detect-profile`：分块写临时文件（>50MB → 413）、校验 `.docx` / `.xlsx` 后缀、线程池调用 `v4/profile_detection.py`；不创建任务、不落输出、不调用 LLM；损坏文件 → 422；`resolved` / `ambiguous` / `unknown` 均 200 |
@@ -127,7 +127,7 @@ V4 正向管线（完整性分析；Issue #119 起为多 judge 一致性管线�
 | `v4/reference_integration/` | 引用解析增强 B 侧：解析结果白名单投影与缓存、运行时单元与匹配/裁判投影隔离、引用提示段、显式/继承双通道裁判段（`reference_judge.py` 投射显式引用到 `context["judge"]["explicit"]`，`inherited_judge.py` 保留 `context["judge"]["inherited"]`）、引用侧技术断言渲染、共识引用冲突解析与确定性门控（`reference_verdict.py`）、非规范辅助展示与受限报告脱敏、聚合与统计、附件及存储适配；`units.py` 对模型可见但报告禁显的继承引用若实际生成裁判条目仅追加安全 `REPORT_DISALLOWED` 报告缺口；引用技术内容作为需求侧断言不写回父级证据或规范覆盖/阻断，`inconsistent_attributes` 可携带可选 `origin` 来源，不改匹配输入与结果；`gap_semantics.py` 统一来源说明与阻断缺口的口径，纯外部目标文件未附的 `MISSING_TARGET_FILE` 保留原始解析状态及独立中性说明，不阻断裁判或可信报告，其他缺口/警告/权限按原规则阻断（ADR-017） |
 | `v4/comparison/` | 多模型裁判、Review Agent 共识、一星复查、报告生成 |
 | `v4/degradation/` | Provider 健康跟踪（NETWORK / TIMEOUT / 软错误分类计数、半开恢复、指数退避）、Case 预算（`budget.py` 的 per-case wait / hard deadline）、熔断、星级降级；`concurrency.py` 仅保留降级专用的进程级 executor / 信号量与 `_submit_with_gate` 背压闸门 |
-| `v4/doc_generators/` | xlsx 报告生成（反向：条目化 / 单模型 / 多模型 / 不一致分析）。旧任务沿用固定生成器；F3-05 新任务的 `dynamic_report_excel_generator.py` 按冻结采用结果生成实际被采用实例的报告，普通报告只呈现中性采用情况与真实模型文字，不回传回退、失败、管理员诊断或凭据 |
+| `v4/doc_generators/` | xlsx 报告生成（反向：条目化 / 单模型 / 多模型 / 不一致分析）。旧任务沿用固定生成器；F3-05 新任务的 `dynamic_report_excel_generator.py` 按冻结采用结果生成实际被采用实例的报告：所有实际采用模型合并为一份 `EoICD与SWHLR单模型差异分析报告.xlsx`（1 张“说明与统计”sheet + 每模型 1 张明细 sheet），普通报告只呈现中性采用情况与真实模型文字，不回传回退、失败、管理员诊断或凭据 |
 | `v4/llm/`       | LLM 抽象层：`factory.py`（env 驱动 + mock fallback）、`deadline.py`（Deadline 协议与 StaticDeadline）、`streaming.py`（OpenAI 兼容传输：非流式 / SSE、usage 记录、单一重试入口 `chat_with_retry`）、deepseek/minimax/qwen client、`mock_llm.py` |
 | `v4/prompts/`   | Prompt Markdown 文本资产（reverse_judge / consensus / re_review） |
 | `v4/traceability/` | 追溯表预筛选（独立零耦合模块） |
@@ -316,9 +316,9 @@ Step 5 Review Agent 共识
    模块: v4/comparison/{review_agent,re_review}.py + v4/reference_integration/reference_verdict.py + v4/degradation/context.py
     ↓
 Step 6 报告生成
-   6 份 xlsx：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 1 份不一致问题清单
-   三份单模型与一份多模型报告统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 /
-   已覆盖 / 无匹配），明细含需求原文与详细 ICD 信息；分析摘要保持不变，不一致点与
+   旧任务 6 份 xlsx：条目化清单 + 3 份单模型差异分析 + 1 份多模型差异分析 + 1 份不一致问题清单；
+   新任务（冻结快照 + 发布清单）4 份 xlsx：条目化清单 + 合并单模型差异分析报告（1 张说明与统计 + 每模型 1 张明细 sheet） + 多模型差异分析 + 不一致问题清单
+   多模型报告沿用 6 Sheet 布局（说明与统计 / 汇总 / 不一致 / 待确认 / 已覆盖 / 无匹配），明细含需求原文与详细 ICD 信息；分析摘要保持不变，不一致点与
    待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红
    不一致问题清单只收 inconsistent 条目，固定六列（需求编号 / 原文 / ICD信息 / 差异类型 / 不一致点 / 分析），
    不一致点红色加粗；每条一次 DeepSeek 润色（并发 3，失败回退规则文字）
@@ -639,13 +639,17 @@ backend/forward/            # 正向管线原样代码树（唯一事实源；�
 
 6. 报告生成与原子发布（F3-04/F3-05）
    旧任务不改写，继续使用固定生成器、固定文件名与原下载路由。带冻结快照的新任务从第一份
-   输出前就写入发布标记，按冻结采用事实生成实际被采用实例的单模型报告；默认候选全部实际
-   采用且分析可用时保留旧六文件及布局，动态报告只为自己的已发布产物建条目，无空壳或猜测回退。
-   普通报告只保留中性“模型采用情况”、真实模型生成/缓存文字与真实评审意见；规则/模板回退、
+   输出前就写入发布标记，按冻结采用事实生成实际被采用实例的报告：所有实际采用模型不再
+   各拆一个文件，而是合并为一份 `EoICD与SWHLR单模型差异分析报告.xlsx`（1 张说明与统计 +
+   每模型 1 张明细 sheet，清单 kind=single_models_xlsx）；动态报告只为自己的已发布产物建条目，
+   无空壳或猜测回退。普通报告只保留中性“模型采用情况”、真实模型生成/缓存文字与真实评审意见；规则/模板回退、
    保守或失败说明由固定中性文字替代，不写失败计数或原因；显式模拟保留规范合成计数并标注
-   “模拟”；K=0 使用中性无采用措辞。单模型与多模型报告统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 /
+   “模拟”；K=0 使用中性无采用措辞。多模型报告统一 6 个 Sheet（说明与统计 / 汇总 / 不一致 / 待确认 /
    已覆盖 / 无匹配），明细含需求原文、详细 ICD 信息及实际采用来源；分析摘要不一致点与
    待确认关键原因在摘要原文中红色加粗，已覆盖与无匹配不标红。
+   评审提示词为自然语言正文注入裁判的实际调用模型名（provider 返回模型优先，否则冻结配置模型），
+   结构化 provider 字段继续使用实例标识并支持唯一模型名别名映射；旧路径模板渲染保持逐字节不变。
+   Step 2 标签按冻结 roles["labeler"] 链依实例顺序回退（默认单 deepseek，行为不变）。
    不一致问题清单只收 final_coverage_status=inconsistent：固定六列，真实叙述失败时普通报告
    不把规则回退当模型生成；条目数据仍落 analysis_report_data.json。输出在 staging 写齐并校验后
    原子发布 output_manifest.json，普通结果/历史/下载仅消费已验证的清单；失败、取消或中途
@@ -676,9 +680,10 @@ F3-04 的持久化采用“先提交可恢复事实、后发布决定”顺序�
     ├── .f3-05-publisher                 # 冻结新任务发布者标记；先于首份输出写入，旧任务不改写
     ├── output_manifest.json             # F3-05 原子发布的采用总览与报告白名单；普通结果/历史/下载的权威来源
     ├── EoICD条目化清单.xlsx           # 旧任务固定下载 (URL: .../outputs/eoicd-xlsx)；新任务走清单键
-    ├── EoICD与SWHLR单模型差异分析报告_DeepSeek.xlsx   # 对外 (URL: .../consistency/deepseek)
-    ├── EoICD与SWHLR单模型差异分析报告_MiniMax.xlsx    # 对外 (URL: .../consistency/minimax)
-    ├── EoICD与SWHLR单模型差异分析报告_Qwen.xlsx       # 对外 (URL: .../consistency/qwen)
+    ├── EoICD与SWHLR单模型差异分析报告.xlsx          # 新任务合并单模型报告 (清单 kind=single_models_xlsx)
+    ├── EoICD与SWHLR单模型差异分析报告_DeepSeek.xlsx   # 旧任务固定下载 (URL: .../consistency/deepseek)
+    ├── EoICD与SWHLR单模型差异分析报告_MiniMax.xlsx    # 旧任务固定下载 (URL: .../consistency/minimax)
+    ├── EoICD与SWHLR单模型差异分析报告_Qwen.xlsx       # 旧任务固定下载 (URL: .../consistency/qwen)
     ├── EoICD与SWHLR多模型差异分析报告.xlsx         # 对外 (URL: .../consensus-xlsx)
     ├── EoICD与SWHLR不一致问题清单.xlsx           # 对外 (URL: .../analysis-xlsx)
     ├── analysis_report_data.json        # 内部（人读版报告条目快照；任务完成后保留）

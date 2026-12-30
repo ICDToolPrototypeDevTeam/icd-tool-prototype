@@ -23,6 +23,9 @@ LEGACY_FILENAMES = {
     "qwen": "EoICD与SWHLR单模型差异分析报告_Qwen.xlsx",
 }
 EOICD_FILENAME = "EoICD条目化清单.xlsx"
+SINGLE_MODELS_KEY = "single_models_xlsx"
+SINGLE_MODELS_KIND = "single_models_xlsx"
+SINGLE_MODELS_FILENAME = "EoICD与SWHLR单模型差异分析报告.xlsx"
 CONSENSUS_FILENAME = "EoICD与SWHLR多模型差异分析报告.xlsx"
 ANALYSIS_FILENAME = "EoICD与SWHLR不一致问题清单.xlsx"
 ADOPTION_SHEET_TITLE = "模型采用情况"
@@ -237,8 +240,7 @@ def project_adoption_facts(
     if flattened != list(top_order):
         raise AdoptionFactsError("task adopted_order differs from final case adoption")
 
-    ordered_ids = [i for i in LEGACY_INSTANCE_ORDER if i in counts]
-    ordered_ids += [i for i in models_by_id if i in counts and i not in ordered_ids]
+    ordered_ids = [i for i in models_by_id if i in counts]
     models: list[ModelUsageFact] = []
     for instance_id in ordered_ids:
         spec = models_by_id[instance_id]
@@ -330,15 +332,15 @@ def project_public_artifacts(
         "display_name": None,
         "model_instance_id": None,
     }]
-    for model in facts.models:
+    if facts.models:
         reports.append({
-            "key": _single_key(model.instance_id),
-            "kind": "consistency_single_xlsx",
-            "label": f"{facts.public_label(model.instance_id)} 单模型差异分析报告",
-            "filename": _single_filename(facts, model.instance_id),
+            "key": SINGLE_MODELS_KEY,
+            "kind": SINGLE_MODELS_KIND,
+            "label": "单模型差异分析报告" + suffix,
+            "filename": SINGLE_MODELS_FILENAME,
             "exists": True,
-            "display_name": facts.public_label(model.instance_id),
-            "model_instance_id": model.instance_id,
+            "display_name": None,
+            "model_instance_id": None,
         })
     reports.append({
         "key": "consensus_xlsx",

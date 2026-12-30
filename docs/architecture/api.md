@@ -59,8 +59,8 @@ API 设计应遵守以下原则：
 | `/api/v4/jobs/{job_id}/outputs/forward-docx`   | `GET`  | 下载正向完整性分析报告（docx）            |
 | `/api/v4/history`                              | `GET`  | 查询服务器上保留的历史结果（磁盘口径，含内存中没有的已完成任务） |
 | `/api/v4/history/delete`                       | `POST` | 硬删除历史结果（整目录，含上传的输入文件；需 `confirm=true`） |
-| `/api/v4/settings`                             | `GET`  | 查询当前生效的模型名与思考开关（运行时设置） |
-| `/api/v4/settings`                             | `PUT`  | 保存模型名与思考开关并立即生效（落盘 `output/settings.json`，无需重启） |
+| `/api/v4/settings`                             | `GET`  | 查询当前生效的模型名、思考开关、实例列表与角色分工（运行时设置） |
+| `/api/v4/settings`                             | `PUT`  | 保存模型名、思考开关与角色并立即生效（落盘 `output/settings.json`，无需重启） |
 | `/api/v4/hlr-schemas`                          | `GET`  | 查询内置模板与自定义 HLR 表格样式列表（第 16 节） |
 | `/api/v4/hlr-schemas`                          | `POST` | 新建自定义 HLR 表格样式（201） |
 | `/api/v4/hlr-schemas/{schema_id}`              | `PUT`  | 更新自定义样式（内置模板只读） |
@@ -1802,7 +1802,7 @@ GET /api/v4/audit/system/history?minutes=30
 
 - `overview` 只描述已发布任务的实际模型采用情况：`adopted_models` 仅为每条需求最终实际采用的模型及正数需求条数；多个模型可同时被不同需求采用，各模型条数不可相加作为需求总数。`zero_adopted_requirements` 为无实际采用模型而保守处理的已发布需求数；全部为零时 `adopted_models=[]`。它不是调用次数、票数或成功调用数。
 - 显式 MOCK 新任务的普通投影保留真实规范合成计数，但 `display_name` 与报告 `label` 显式标注“模拟”，不冒充真实模型调用。管理员真实角色统计不把合成结果计为真实调用。
-- `reports` 是有序的输出清单：`key` 和 `filename` 是服务端给出的事实，不根据模型名、角色或旧固定布尔键推测。`exists=false` 表示该清单项不可下载。`kind` 是产物类型（如 `eoicd_xlsx`、`consistency_single_xlsx`、`consensus_xlsx`、`analysis_xlsx`），动态实例不固定供应商或数量。`model_instance_id`、`display_name` 仅适用于单模型报告。
+- `reports` 是有序的输出清单：`key` 和 `filename` 是服务端给出的事实，不根据模型名、角色或旧固定布尔键推测。`exists=false` 表示该清单项不可下载。`kind` 是产物类型（如 `eoicd_xlsx`、`single_models_xlsx`、`consensus_xlsx`、`analysis_xlsx`）；`consistency_single_xlsx` 仅旧任务的逐模型清单使用。新任务的所有实际采用模型合并为一份 `single_models_xlsx`（`EoICD与SWHLR单模型差异分析报告.xlsx`）：首张“说明与统计”sheet 给出各模型身份与判定分布，之后每个实际被采用模型各一张明细 sheet；该清单项 `model_instance_id`、`display_name` 为空。动态实例不固定供应商或数量。
 - 新任务从一次原子发布的输出清单读取结果与下载；清单缺失、损坏或未发布时，历史接口不会用旧 `outputs` 布尔值补造成功清单。携带冻结模型快照的任务从写入第一份输出前就记为清单发布者，因而运行中、失败、取消或中途崩溃留下的半成品也不会被当成旧任务可用输出。旧任务/旧后端无新增字段或均为 `null` 时，旧 `outputs` 决定哪些旧固定入口可用；全部为 false 应显示输出不可用，不回退到固定六份文件。不得把两种状态混为一个“都以旧布尔为准”。
 - 普通结果、历史与报告中不返回逐次调用审计、角色失败原因、模型返回原始内容、凭据、URL 或内部诊断字段。用户可见分析文字仅保留真实模型生成/缓存及真实评审意见；新普通报告不再把回退、失败、MOCK 规则模板当成模型生成说明，固定中性说明为“本需求未提供模型生成的分析说明，请以结构化判定结果为准。”。已生成旧任务和旧工作簿不重写。
 
@@ -1816,16 +1816,16 @@ GET /jobs/{job_id}/outputs/manifest/{key}
 
 ### 20.3 运行时模型设置的动态公开契约
 
-`GET /settings`、`PUT /settings`（仍仅系统管理员）保留旧固定字段以兼容既有调用方，并新增公开 `models` 列表。公开项字段为 `id`、`display_name`、`adapter`、`model`、`default_model`、`roles`、`thinking`、`thinking_supported`、`thinking_default`、`max_concurrency`、`enabled`、`configured`、`status`、`overridden.{model,thinking}`；前端只展示实际注册实例，不从旧固定字段臆造缺失实例，旧后端无 `models` 时不能假定三实例可编辑。
+`GET /settings`、`PUT /settings`（仍仅系统管理员）保留旧固定字段以兼容既有调用方，并新增公开 `models` 列表与 `role_resolution`。公开项字段为 `id`、`display_name`、`adapter`、`model`、`default_model`、`roles`、`default_roles`、`thinking`、`thinking_supported`、`thinking_default`、`max_concurrency`、`enabled`、`configured`、`status`、`overridden.{model,thinking,roles}`；`roles` 为生效角色（运行时覆盖优先于 models.yaml），`default_roles` 为注册表默认。`role_resolution` 给出解析后的裁判候选（`judge_candidates`、`judge_target=min(3,N)`）、`reviewer`、`narrator`、`labeler` 回退链（顺序固定为 registry 实例顺序，与 roles 列表顺序无关；某角色无显式声明时沿用默认回落）。前端只展示实际注册实例，不从旧固定字段臆造缺失实例，旧后端无 `models` 时不能假定三实例可编辑。
 
-- `status` 为 `available`（已启用且已配置）、`unconfigured`（已启用但未完成部署配置）或 `disabled`。`adapter` 等是只读公开元数据，不是可编辑注册表字段。
+- `status` 为 `available`（已启用且已配置）、`unconfigured`（已启用但未完成部署配置）或 `disabled`。`adapter` 等是只读公开元数据，不是可编辑注册表字段。实例 ID 可用通用序号（如 `model-1`），前端按序号展示并以模型名区分；`adapter` 省略时按 URL 主机名推断，`display_name` 省略时默认取生效模型名。
 - 新前端按实例提交增量：
 
 ```json
-{"models": {"judge-a": {"model": "实际生效的模型标识", "thinking": true}}}
+{"models": {"judge-a": {"model": "实际生效的模型标识", "thinking": true, "roles": ["judge", "reviewer"]}}}
 ```
 
-  每实例补丁可只带 `model` 和/或受支持的 `thinking`，至少一个字段；空模型名、空补丁、未知字段、未知/禁用实例、类型不合法或对不支持思考的模型提交 `thinking` 拒绝。角色、启用状态、并发和注册表本身不在此接口可改。不得把 URL、密钥或任意注册表字段作为模型名提交；对外只允许实际模型标识与已声明支持的思考开关。
+  每实例补丁可只带 `model`、受支持的 `thinking` 和/或 `roles`，至少一个字段；`roles` 为 judge / labeler / reviewer / narrator 的非空去重子集，显式 `null` 清除该实例角色覆盖、回到 YAML 默认。空模型名、空补丁、未知字段、未知/禁用实例、类型不合法、对不支持思考的模型提交 `thinking`、空角色列表，以及角色配置后任一角色缺少已启用且已配置密钥的显式声明实例均返回 422。`settings.json` 写入 `schema_version=3`（兼容读取 v1/v2）。启用状态、并发和注册表本身不在此接口可改。不得把 URL、密钥或任意注册表字段作为模型名提交；对外只允许实际模型标识、已声明支持的思考开关与角色列表。
 - 保存只影响之后新建并启动的任务快照，不热改运行中、已完成或历史任务；排队中/待恢复任务若需按旧配置重建可能明确失败，不能承诺旧任务自动采用新设置。旧固定三字段更新保留兼容，不得与新动态请求混用。配置不可读/损坏等服务端错误使用安全错误，不回显设置文件路径、异常原文或凭据。
 
 ### 20.4 管理员模型诊断（按需只读）

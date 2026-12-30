@@ -81,6 +81,30 @@ def _dynamic_changes(before_options: list[dict], after_options: list[dict]) -> d
             changes[f'{model_id}.thinking'] = (
                 f'{_format_value(previous["thinking"])} → {_format_value(option["thinking"])}'
             )
+        if previous.get('roles') != option.get('roles'):
+            changes[f'{model_id}.roles'] = (
+                f'{"、".join(previous.get("roles") or []) or "无"} → '
+                f'{"、".join(option.get("roles") or []) or "无"}'
+            )
+    return changes
+
+
+def _role_changes(before_options: list[dict], after_options: list[dict]) -> dict[str, str]:
+    """Roles may also change on legacy provider ids; audit them separately."""
+    before_by_id = {option['id']: option for option in before_options}
+    changes: dict[str, str] = {}
+    for option in after_options:
+        model_id = option['id']
+        if model_id not in _LEGACY_PROVIDER_IDS:
+            continue
+        previous = before_by_id.get(model_id)
+        if previous is None:
+            continue
+        if previous.get('roles') != option.get('roles'):
+            changes[f'{model_id}.roles'] = (
+                f'{"、".join(previous.get("roles") or []) or "无"} → '
+                f'{"、".join(option.get("roles") or []) or "无"}'
+            )
     return changes
 
 
@@ -99,8 +123,18 @@ def _current_state(registry: ModelRegistry):
     return runtime, legacy, options
 
 
-def _to_response(settings: runtime_settings.ModelSettings, options: list[dict]) -> V4ModelSettings:
-    return V4ModelSettings(**asdict(settings), models=options)
+def _to_response(
+    settings: runtime_settings.ModelSettings,
+    options: list[dict],
+    registry: ModelRegistry | None = None,
+    runtime=None,
+) -> V4ModelSettings:
+    role_resolution = None
+    if registry is not None and runtime is not None:
+        role_resolution = runtime_settings.describe_role_resolution(registry, runtime)
+    return V4ModelSettings(
+        **asdict(settings), models=options, role_resolution=role_resolution
+    )
 
 
 def _apply_update_payload(payload: V4ModelSettingsUpdate, registry: ModelRegistry) -> None:
@@ -132,7 +166,7 @@ def _apply_update_payload(payload: V4ModelSettingsUpdate, registry: ModelRegistr
         for model_id, entry in models.items():
             if getattr(entry, 'model_extra', None):
                 raise runtime_settings.SettingsValidationError(
-                    'models 条目只允许更新 model 与 thinking，禁止保存密钥或端点字段'
+                    'models 条目只允许更新 model、thinking 与 roles，禁止保存密钥或端点字段'
                 )
             fields_set = entry.model_fields_set
             patch: dict[str, object] = {}
@@ -148,9 +182,11 @@ def _apply_update_payload(payload: V4ModelSettingsUpdate, registry: ModelRegistr
                         'models 条目的 thinking 必须是布尔值'
                     )
                 patch['thinking'] = entry.thinking
+            if 'roles' in fields_set:
+                patch['roles'] = list(entry.roles) if entry.roles is not None else None
             if not patch:
                 raise runtime_settings.SettingsValidationError(
-                    'models 条目至少需要提供 model 或 thinking'
+                    'models 条目至少需要提供 model、thinking 或 roles'
                 )
             updates[model_id] = patch
         runtime_settings.update_runtime_settings(updates, registry=registry)
@@ -180,7 +216,7 @@ def get_settings(user: User = Depends(current_admin)) -> V4ModelSettings:
     """返回当前生效值（旧三字段 + 动态模型公开元数据）；仅管理员可读。"""
     registry = _load_registry_or_503()
     _runtime, legacy, options = _current_state(registry)
-    return _to_response(legacy, options)
+    return _to_response(legacy, options, registry, _runtime)
 
 
 @router.put('/settings', response_model=V4ModelSettings)
@@ -193,6 +229,7 @@ def update_settings(
     started = time.perf_counter()
     registry = _load_registry_or_503()
     _before_runtime, before, before_options = _current_state(registry)
+    before_role_options = before_options
     try:
         _apply_update_payload(payload, registry)
     except runtime_settings.SettingsValidationError as exc:
@@ -232,6 +269,7 @@ def update_settings(
     _after_runtime, updated, after_options = _current_state(registry)
     changes = _settings_changes(before, updated)
     changes.update(_dynamic_changes(before_options, after_options))
+    changes.update(_role_changes(before_role_options, after_options))
     record_event(
         request=request,
         category=catalog.CATEGORY_OPERATION,
@@ -248,4 +286,4 @@ def update_settings(
         detail=changes or {'变更内容': '无'},
         duration_ms=elapsed_ms(started),
     )
-    return _to_response(updated, after_options)
+    return _to_response(updated, after_options, registry, _after_runtime)

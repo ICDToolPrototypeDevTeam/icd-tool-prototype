@@ -96,9 +96,16 @@ def _resolve_requested_judges(
         # (same semantics as app.v4.llm.factory.use_mock_llm()).
         mock = bool(mock_mode_enabled())
     try:
+        from app import runtime_settings as _runtime_settings
+
+        runtime = _runtime_settings.get_runtime_settings(registry=reg)
+        roles_by_id = _runtime_settings.effective_roles_by_id(reg, runtime)
+    except Exception:  # noqa: BLE001 — role preview/preflight falls back to registry roles
+        roles_by_id = None
+    try:
         if requested is not None:
-            reg.select_judges(requested, mock=mock)
-        elif not reg.enabled_judge_ids(mock=mock):
+            reg.select_judges(requested, mock=mock, roles_by_id=roles_by_id)
+        elif not reg.enabled_judge_ids(mock=mock, roles_by_id=roles_by_id):
             raise InvalidModelConfig(
                 "no available judge model: configure at least one enabled judge instance "
                 "with a non-empty api_key in the local model registry, or enable mock mode"

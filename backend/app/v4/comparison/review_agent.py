@@ -81,7 +81,7 @@ REVIEW_FAILURE_ANALYSIS = "Review API error after retries"
 #: v2 (R3a): actual attribution is provider-returned only; missing/invalid
 #: provenance is "unknown".  v1 entries (which could label configured models
 #: as actual) are intentionally unreachable.
-REVIEW_CACHE_NAMESPACE = "f3-04.consensus.dynamic-panel.v2"
+REVIEW_CACHE_NAMESPACE = "f3-04.consensus.dynamic-panel.v3"
 #: Self-describing envelope schema stored in the new-namespace cache payload.
 REVIEW_CACHE_SCHEMA = "f3-04.consensus.reviewer-result.v2"
 #: Role / stage names used in role_usage events.
@@ -108,6 +108,7 @@ def review_judgments(
     *,
     snapshot: "TaskModelSnapshot | None" = None,
     degradation_config: DegradationConfig | None = None,
+    judge_model_names_by_case_id: Mapping[str, Mapping[str, str]] | None = None,
 ) -> ConsensusOutput:
     """Review per-case multi-agent judgments and produce consensus.
 
@@ -145,6 +146,7 @@ def review_judgments(
             reference_context_by_case_id=reference_context_by_case_id,
             snapshot=snapshot,
             degradation_config=degradation_config,
+            judge_model_names_by_case_id=judge_model_names_by_case_id,
         )
     return _review_judgments_legacy(
         multi_results,
@@ -634,15 +636,21 @@ def _consensus_section_map() -> dict[int, str]:
     return _consensus_sections
 
 
-def render_consensus_system_prompt(k: int, judge_names: Sequence[str]) -> str:
+def render_consensus_system_prompt(
+    k: int,
+    judge_names: Sequence[str],
+    *,
+    model_names: Sequence[str] | None = None,
+) -> str:
     """Render the dynamic reviewer system prompt for actual adopted panel K.
 
     Only the K-matching template section is used and the actual adopted
-    instance ids (in adopted order) are substituted for ``{{judgeN}}``.
-    No unadopted instance, reviewer candidate or static three-name roster is
-    ever projected.  Rendering with ``k=3`` and the historical legacy roster
-    reproduces the old consensus.md bytes exactly (legacy cache keys stay
-    valid); the new path always uses its own namespace regardless.
+    instance ids (in adopted order) are substituted for ``{{judgeN}}``;
+    ``{{judgeN_model}}`` receives the actual model name (for prose fields) and
+    falls back to the instance id when ``model_names`` is omitted so legacy
+    rendering stays byte-identical.  When model names are supplied, a naming
+    convention block is appended: structured provider fields keep instance
+    ids, prose uses actual model names.
     """
     if isinstance(k, bool) or not isinstance(k, int) or k not in (1, 2, 3):
         raise pc.PanelContractError(f"unsupported reviewer panel size K={k!r}")
@@ -654,6 +662,17 @@ def render_consensus_system_prompt(k: int, judge_names: Sequence[str]) -> str:
             raise pc.PanelContractError("judge names must be non-empty strings")
     if len(set(names)) != len(names):
         raise pc.PanelContractError("judge names must be unique")
+    if model_names is None:
+        models = names
+    else:
+        models = tuple(model_names)
+        if len(models) != k:
+            raise pc.PanelContractError(
+                f"panel size K={k} requires exactly {k} model names, got {len(models)}"
+            )
+        for label in models:
+            if not isinstance(label, str) or not label.strip():
+                raise pc.PanelContractError("judge model names must be non-empty strings")
     section = _consensus_section_map().get(k)
     if section is None:
         raise pc.PanelContractError(f"consensus prompt template has no K={k} section")
@@ -662,8 +681,11 @@ def render_consensus_system_prompt(k: int, judge_names: Sequence[str]) -> str:
         "count_cn": {1: "一", 2: "两", 3: "三"}[k],
     }
     for idx, name in enumerate(names, 1):
+        model_label = models[idx - 1]
         values[f"judge{idx}"] = name
         values[f"judge{idx}_cap"] = name[:1].upper() + name[1:]
+        values[f"judge{idx}_model"] = model_label
+        values[f"judge{idx}_model_cap"] = model_label[:1].upper() + model_label[1:]
 
     def _sub(match: re.Match[str]) -> str:
         key = match.group(1)
@@ -672,6 +694,21 @@ def render_consensus_system_prompt(k: int, judge_names: Sequence[str]) -> str:
         return values[key]
 
     rendered = _TEMPLATE_TOKEN_RE.sub(_sub, section)
+    if model_names is not None:
+        mapping = "\n".join(
+            f"- 裁判标识 `{name}` → 实际模型名 `{models[idx]}`"
+            for idx, name in enumerate(names)
+        )
+        ids_example = "、".join(f"`{name}`" for name in names)
+        models_example = "、".join(f"`{models[idx]}`" for idx in range(k))
+        rendered += (
+            "\n\n## 裁判标识与实际模型名（必须遵守）\n"
+            f"{mapping}\n\n"
+            f"1. 结构化字段 `providers`、`consistent_agents`、`divergent_agents` "
+            f"必须填写裁判标识（{ids_example}），不得改写为模型名。\n"
+            f"2. `final_analysis` 以及 `detail`、`values` 等自然语言文字中引用裁判时，"
+            f"必须使用对应的实际模型名（{models_example}），不要只写裁判标识。\n"
+        )
     return rendered
 
 
@@ -718,6 +755,7 @@ def _review_judgments_authoritative(
     reference_context_by_case_id: dict[str, dict] | None,
     snapshot: "TaskModelSnapshot",
     degradation_config: DegradationConfig | None,
+    judge_model_names_by_case_id: Mapping[str, Mapping[str, str]] | None = None,
 ) -> ConsensusOutput:
     # Authoritative reviewer path only (legacy snapshot=None path untouched).
     raise_if_cancelled()
@@ -804,6 +842,11 @@ def _review_judgments_authoritative(
             cfg=cfg,
             reference_context=ref_ctx,
             mock_runtime=mock_runtime,
+            judge_model_names=(
+                judge_model_names_by_case_id.get(mr.case_id)
+                if judge_model_names_by_case_id
+                else None
+            ),
         )
 
     def _on_reviewed(pos: int, item, result: ConsensusResult) -> None:
@@ -1058,12 +1101,49 @@ def _configured_model_of(snapshot: "TaskModelSnapshot", instance_id: str) -> str
         return ""
 
 
+def _clean_model_label(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value if ord(ch) >= 32 and ord(ch) != 127).strip()
+    return cleaned[:120]
+
+
+def _review_judge_model_labels(
+    snapshot: "TaskModelSnapshot",
+    panel_order: tuple[str, ...],
+    overrides: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Actual model label per adopted judge for prose; unique per panel."""
+    raw: list[str] = []
+    for instance_id in panel_order:
+        label = ""
+        if isinstance(overrides, Mapping):
+            label = _clean_model_label(overrides.get(instance_id))
+        if not label:
+            label = _clean_model_label(_configured_model_of(snapshot, instance_id))
+        if not label:
+            try:
+                selected = snapshot.models[instance_id]
+                label = _clean_model_label(getattr(selected, "display_name", ""))
+            except Exception:  # noqa: BLE001 — prompt fallback only
+                label = ""
+        raw.append(label or instance_id)
+    counts: dict[str, int] = {}
+    for label in raw:
+        counts[label] = counts.get(label, 0) + 1
+    return tuple(
+        f"{label}（{instance_id}）" if counts[label] > 1 else label
+        for label, instance_id in zip(raw, panel_order)
+    )
+
+
 def _build_authoritative_review_user_prompt(
     *,
     case_id: str,
     panel_order: tuple[str, ...],
     adopted_judgments: dict[str, dict],
     reference_context: dict | None = None,
+    judge_model_names: Mapping[str, str] | None = None,
 ) -> str:
     """Project only the actual adopted judgments to the reviewer (dynamic K)."""
     k = len(panel_order)
@@ -1077,7 +1157,13 @@ def _build_authoritative_review_user_prompt(
     parts.append("")
     for i, provider in enumerate(panel_order, 1):
         judgment = adopted_judgments.get(provider) or {}
-        parts.append(f"### 裁判 {i}: {provider}")
+        model_label = ""
+        if isinstance(judge_model_names, Mapping):
+            model_label = _clean_model_label(judge_model_names.get(provider))
+        heading = f"### 裁判 {i}: {provider}"
+        if model_label:
+            heading += f"（实际模型：{model_label}）"
+        parts.append(heading)
         parts.append(f"- coverage_status: {judgment.get('coverage_status', 'N/A')}")
         parts.append(f"- difference_type: {judgment.get('difference_type', 'N/A')}")
         parts.append(f"- confidence: {judgment.get('confidence', 0):.2f}")
@@ -1138,6 +1224,7 @@ def _review_case_authoritative(
     cfg: DegradationConfig,
     reference_context: dict | None,
     mock_runtime: bool,
+    judge_model_names: Mapping[str, str] | None = None,
 ) -> ConsensusResult:
     # Authoritative reviewer path only (legacy snapshot=None untouched).
     # Cancellation root of the trusted bound Job wins over any late success.
@@ -1153,12 +1240,18 @@ def _review_case_authoritative(
         return result
 
     adopted = _adopted_judgments(mr, panel)
-    system_prompt = render_consensus_system_prompt(k, panel.adopted_order)
+    judge_labels = _review_judge_model_labels(snapshot, panel.adopted_order, judge_model_names)
+    judge_label_map = dict(zip(panel.adopted_order, judge_labels))
+    judge_alias_map = {label: provider for provider, label in judge_label_map.items()}
+    system_prompt = render_consensus_system_prompt(
+        k, panel.adopted_order, model_names=judge_labels
+    )
     user_prompt = _build_authoritative_review_user_prompt(
         case_id=mr.case_id,
         panel_order=panel.adopted_order,
         adopted_judgments=adopted,
         reference_context=reference_context,
+        judge_model_names=judge_label_map,
     )
     messages = [
         {"role": "system", "content": system_prompt},
@@ -1403,6 +1496,7 @@ def _review_case_authoritative(
             panel_order=panel.adopted_order,
             model_results=adopted,
             case_id=mr.case_id,
+            provider_aliases=judge_alias_map,
         )
         if raw is None:
             events.append(
@@ -2099,6 +2193,63 @@ def _build_raw_consensus(fields: dict[str, Any], *, case_id: str, model_results:
     )
 
 
+def _apply_reviewer_provider_aliases(
+    data: Any,
+    panel_order: tuple[str, ...],
+    aliases: Mapping[str, str] | None,
+) -> Any:
+    """Map actual-model-name aliases to canonical panel instance ids.
+
+    Only provider-list fields (``providers`` / ``consistent_agents`` /
+    ``divergent_agents``) are rewritten; prose values and judgment values are
+    untouched.  Exact instance ids always win; alias mapping is only applied
+    when the alias is unique for this panel.
+    """
+    if not isinstance(aliases, Mapping) or not aliases or not isinstance(data, Mapping):
+        return data
+    exact_panel = set(panel_order)
+    exact_alias: dict[str, str] = {}
+    folded: dict[str, set[str]] = {}
+    for alias, canonical in aliases.items():
+        if not isinstance(alias, str) or not isinstance(canonical, str):
+            continue
+        cleaned = alias.strip()
+        if not cleaned or canonical not in exact_panel:
+            continue
+        exact_alias[cleaned] = canonical
+        folded.setdefault(cleaned.casefold(), set()).add(canonical)
+
+    def _map_one(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text in exact_panel:
+            return text
+        if text in exact_alias:
+            return exact_alias[text]
+        matches = folded.get(text.casefold())
+        if matches is not None and len(matches) == 1:
+            return next(iter(matches))
+        return value
+
+    _PROVIDER_LIST_KEYS = ("providers", "consistent_agents", "divergent_agents")
+
+    def _walk(obj: Any) -> Any:
+        if isinstance(obj, Mapping):
+            out: dict[Any, Any] = {}
+            for key, value in obj.items():
+                if key in _PROVIDER_LIST_KEYS and isinstance(value, list):
+                    out[key] = [_map_one(item) for item in value]
+                else:
+                    out[key] = _walk(value)
+            return out
+        if isinstance(obj, list):
+            return [_walk(item) for item in obj]
+        return obj
+
+    return _walk(data)
+
+
 def _parse_and_validate_reviewer_output(
     content: Any,
     *,
@@ -2107,12 +2258,14 @@ def _parse_and_validate_reviewer_output(
     panel_order: tuple[str, ...],
     model_results: Mapping[str, dict],
     case_id: str,
+    provider_aliases: Mapping[str, str] | None = None,
 ) -> tuple[ConsensusResult | None, str | None]:
     if isinstance(finish_reason, str) and finish_reason.strip().lower() in _TRUNCATED_FINISH_REASONS:
         return None, "truncated_output"
     data, code = _strict_extract_reviewer_json(content)
     if data is None:
         return None, code
+    data = _apply_reviewer_provider_aliases(data, panel_order, provider_aliases)
     fields, code = _normalize_reviewer_data(
         data, k=k, panel_order=panel_order, model_results=model_results, lenient=False
     )

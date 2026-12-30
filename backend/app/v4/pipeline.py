@@ -53,6 +53,7 @@ from app.v4.doc_generators.analysis_report_excel_generator import generate_analy
 from app.v4.doc_generators.dynamic_report_excel_generator import (
     generate_dynamic_consensus_report,
     generate_dynamic_single_report,
+    generate_dynamic_single_models_report,
 )
 from app.v4.reporting.adoption_projection import (
     project_adoption_facts,
@@ -1552,6 +1553,52 @@ def _build_role_usage_audit(
     return audit
 
 
+def _review_judge_model_names_by_case(multi_out, snapshot) -> dict[str, dict[str, str]]:
+    """Actual model label per adopted judge and case for reviewer prose.
+
+    Provider-returned model names (model_source == "returned") win; otherwise
+    the frozen effective configured model is used. Structured provider fields
+    stay instance ids; only the natural-language naming guidance uses these.
+    """
+    mapping: dict[str, dict[str, str]] = {}
+    metadata = getattr(multi_out, "metadata", None)
+    cases_meta = metadata.get("cases") if isinstance(metadata, Mapping) else None
+    if not isinstance(cases_meta, (list, tuple)):
+        return mapping
+    for meta in cases_meta:
+        if not isinstance(meta, Mapping):
+            continue
+        case_id = meta.get("case_id")
+        attrs = meta.get("attributions")
+        if not isinstance(case_id, str) or not case_id or not isinstance(attrs, Mapping):
+            continue
+        per: dict[str, str] = {}
+        for provider, attr in attrs.items():
+            if not isinstance(provider, str) or not isinstance(attr, Mapping):
+                continue
+            label = ""
+            if attr.get("model_source") == "returned":
+                raw_returned = attr.get("returned_model")
+                if isinstance(raw_returned, str) and raw_returned.strip():
+                    label = raw_returned.strip()
+            if not label:
+                raw_configured = attr.get("configured_model")
+                if isinstance(raw_configured, str) and raw_configured.strip():
+                    label = raw_configured.strip()
+            if not label:
+                try:
+                    raw_model = getattr(snapshot.models[provider], "model", "")
+                    if isinstance(raw_model, str) and raw_model.strip():
+                        label = raw_model.strip()
+                except Exception:  # noqa: BLE001 — prompt label fallback only
+                    label = ""
+            if label:
+                per[provider] = label
+        if per:
+            mapping[case_id] = per
+    return mapping
+
+
 def _run_frozen_reverse_tail(
     *,
     job: Job,
@@ -1643,6 +1690,7 @@ def _run_frozen_reverse_tail(
     clock.mark("Step 4/6: Multi-agent judging + drain")
     raise_if_cancelled()
     job.update(JobStatus.RUNNING, "Step 5/6: Review agent consensus")
+    review_judge_names = _review_judge_model_names_by_case(multi_out, snapshot)
     consensus_out = review_judgments(
         multi_out.results,
         cache=role_cache,
@@ -1651,6 +1699,7 @@ def _run_frozen_reverse_tail(
         reference_context_by_case_id=review_contexts_by_case,
         snapshot=snapshot,
         degradation_config=cfg,
+        judge_model_names_by_case_id=review_judge_names,
     )
     raise_if_cancelled()
     consensus_path = output_dir / "consensus_results.json"
@@ -1705,6 +1754,7 @@ def _run_frozen_reverse_tail(
                 reference_context_by_case_id=review_contexts_by_case,
                 snapshot=snapshot,
                 degradation_config=cfg,
+                judge_model_names_by_case_id=review_judge_names,
             )
             raise_if_cancelled()
             refreshed_ids = [item.case_id for item in refreshed.results]
@@ -1886,15 +1936,19 @@ def _run_frozen_reverse_tail(
             include_analysis = True
         except Exception as exc:  # optional report: never advertised when absent
             print(f"  [report] optional analysis report not generated: {type(exc).__name__}", file=sys.stderr)
-        for model in facts.models:
-            artifact = by_key[f"consistency_{model.instance_id}_xlsx"] if model.instance_id in ("deepseek", "minimax", "qwen") else next(
-                a for a in planned if a["kind"] == "consistency_single_xlsx" and a["model_instance_id"] == model.instance_id
+        if facts.models:
+            single_artifact = next(
+                a for a in planned if a["kind"] == "single_models_xlsx"
             )
-            print(f"  → {facts.public_label(model.instance_id)} 单模型报告")
-            generate_dynamic_single_report(
-                staging / artifact["filename"], facts=facts, model_id=model.instance_id,
-                multi_out=multi_out, consensus_out=consensus_out, cases=cases,
-                system_name=system_name, reference_notes=reference_notes,
+            print(f"  → 单模型差异分析报告（{len(facts.models)} 个实际采用模型）")
+            generate_dynamic_single_models_report(
+                staging / single_artifact["filename"],
+                facts=facts,
+                multi_out=multi_out,
+                consensus_out=consensus_out,
+                cases=cases,
+                system_name=system_name,
+                reference_notes=reference_notes,
             )
         print("  → 多模型报告")
         consensus_artifact = by_key["consensus_xlsx"]

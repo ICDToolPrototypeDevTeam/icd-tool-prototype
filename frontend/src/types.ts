@@ -318,6 +318,8 @@ export interface V4ModelSettings {
   updated_at: string | null
   /** 实际注册实例的公开只读元数据；旧后端没有此字段。 */
   models?: V4ModelOption[] | null
+  /** 按生效角色解析出的分工预览；旧后端可能没有此字段。 */
+  role_resolution?: V4RoleResolution | null
 }
 
 export interface V4ModelOption {
@@ -327,6 +329,7 @@ export interface V4ModelOption {
   model: string
   default_model: string
   roles: string[]
+  default_roles?: string[]
   thinking: boolean
   thinking_supported: boolean
   thinking_default: boolean
@@ -337,9 +340,17 @@ export interface V4ModelOption {
   overridden: Record<string, boolean>
 }
 
-/** 动态设置只提交实际实例的 model / thinking 增量，不提交任何秘密或注册表字段。 */
+export interface V4RoleResolution {
+  judge_candidates: string[]
+  judge_target: number
+  labeler: string[]
+  reviewer: string[]
+  narrator: string[]
+}
+
+/** 动态设置只提交实际实例的 model / thinking / roles 增量，不提交任何秘密或注册表字段。 */
 export interface V4DynamicModelUpdate {
-  models: Record<string, { model?: string; thinking?: boolean }>
+  models: Record<string, { model?: string; thinking?: boolean; roles?: string[] | null }>
 }
 
 /** PUT /api/v4/settings 请求体（模型名 + 思考开关全量提交）。 */

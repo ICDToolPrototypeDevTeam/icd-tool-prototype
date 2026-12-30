@@ -137,6 +137,16 @@ class ModelSpec:
     max_concurrency: int | None = None
 
 
+def effective_roles(
+    spec: ModelSpec,
+    roles_by_id: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[str, ...]:
+    """Return the effective roles for ``spec`` (runtime override wins over YAML)."""
+    if roles_by_id is not None and spec.id in roles_by_id:
+        return tuple(roles_by_id[spec.id])
+    return tuple(spec.roles)
+
+
 @dataclass(frozen=True, slots=True)
 class ClientBinding:
     """进程内解析后的客户端绑定。
@@ -335,9 +345,9 @@ def _validate_model_id(value: Any) -> str:
     return value
 
 
-def _validate_display_name(model_id: str, value: Any) -> str:
+def _validate_display_name(model_id: str, value: Any, *, default: str | None = None) -> str:
     if value is None:
-        return model_id
+        return default or model_id
     if not isinstance(value, str):
         raise InvalidModelConfig(f"model {model_id!r}: display_name must be a string")
     text = value.strip()
@@ -482,9 +492,9 @@ def _parse_entry(model_id: str, entry: Mapping[str, Any]) -> tuple[ModelSpec, st
     if "id" in entry and entry["id"] != model_id:
         raise InvalidModelConfig(f"model {model_id!r}: id field does not match its mapping key")
 
-    display_name = _validate_display_name(model_id, entry.get("display_name"))
     api_key = _validate_api_key(model_id, entry.get("api_key", ""))
     model_name = _validate_model_name(model_id, entry.get("model"))
+    display_name = _validate_display_name(model_id, entry.get("display_name"), default=model_name)
     url = _validate_url(model_id, entry)
     adapter = _validate_adapter(model_id, entry, url)
     roles = _validate_roles(model_id, entry["roles"]) if "roles" in entry else ("judge",)
@@ -576,7 +586,9 @@ class ModelRegistry:
             return None
         return self._by_id.get(model_id)
 
-    def public_models(self) -> list[dict[str, Any]]:
+    def public_models(
+        self, *, roles_by_id: Mapping[str, Sequence[str]] | None = None
+    ) -> list[dict[str, Any]]:
         """Non-secret projection safe for settings/UI/snapshots (no key or URL)."""
         return [
             {
@@ -584,7 +596,7 @@ class ModelRegistry:
                 "display_name": spec.display_name,
                 "adapter": spec.adapter,
                 "model": spec.model,
-                "roles": list(spec.roles),
+                "roles": list(effective_roles(spec, roles_by_id)),
                 "enabled": spec.enabled,
                 "thinking_default": spec.thinking_default,
                 "thinking_supported": spec.thinking_supported,
@@ -597,7 +609,12 @@ class ModelRegistry:
         binding = self._bindings.get(model_id)
         return bool(binding is not None and binding.api_key.strip())
 
-    def enabled_judge_ids(self, mock: bool = False) -> tuple[str, ...]:
+    def enabled_judge_ids(
+        self,
+        mock: bool = False,
+        *,
+        roles_by_id: Mapping[str, Sequence[str]] | None = None,
+    ) -> tuple[str, ...]:
         """Enabled judge-capable instance ids in config order.
 
         Real mode requires a non-empty local api_key; mock mode accepts any
@@ -605,7 +622,7 @@ class ModelRegistry:
         """
         result: list[str] = []
         for spec in self._specs:
-            if not spec.enabled or "judge" not in spec.roles:
+            if not spec.enabled or "judge" not in effective_roles(spec, roles_by_id):
                 continue
             if not mock and not self._is_configured(spec.id):
                 continue
@@ -616,6 +633,8 @@ class ModelRegistry:
         self,
         requested: Sequence[str] | None,
         mock: bool = False,
+        *,
+        roles_by_id: Mapping[str, Sequence[str]] | None = None,
     ) -> tuple[str, ...]:
         """Resolve explicit candidate ids, or the enabled default set when None.
 
@@ -624,7 +643,7 @@ class ModelRegistry:
         and never falls back to the default panel.
         """
         if requested is None:
-            return self.enabled_judge_ids(mock=mock)
+            return self.enabled_judge_ids(mock=mock, roles_by_id=roles_by_id)
         if isinstance(requested, (str, bytes)) or not isinstance(requested, Sequence):
             raise InvalidModelSelection("requested judges must be a non-empty sequence of model ids")
         if len(requested) == 0:
@@ -639,7 +658,7 @@ class ModelRegistry:
                 raise InvalidModelSelection(f"unknown judge model: {label}")
             if not spec.enabled:
                 raise InvalidModelSelection(f"judge model is disabled: {label}")
-            if "judge" not in spec.roles:
+            if "judge" not in effective_roles(spec, roles_by_id):
                 raise InvalidModelSelection(f"model does not have the judge role: {label}")
             if not mock and not self._is_configured(raw):
                 raise InvalidModelSelection(f"judge model is not configured (missing api_key): {label}")
@@ -707,6 +726,7 @@ class ModelRegistry:
             compute_snapshot_revision,
             resolve_role_chains,
             runtime_override_for,
+            runtime_roles_for,
         )
 
         if policy is None:
@@ -715,13 +735,21 @@ class ModelRegistry:
             raise InvalidModelConfig("policy must be a RacePolicy instance")
         mock_flag = bool(mock)
 
-        candidates = self.select_judges(requested_judges, mock=mock_flag)
+        roles_by_id: dict[str, tuple[str, ...]] = {}
+        for spec in self._specs:
+            override_roles = runtime_roles_for(runtime_settings, spec.id)
+            if override_roles is not None:
+                roles_by_id[spec.id] = override_roles
+
+        candidates = self.select_judges(
+            requested_judges, mock=mock_flag, roles_by_id=roles_by_id
+        )
         if not candidates:
             raise InvalidModelConfig(
                 "no available judge model: configure at least one enabled judge instance with "
                 "a non-empty api_key in the local model registry, or enable mock mode"
             )
-        role_chains = resolve_role_chains(self, mock=mock_flag)
+        role_chains = resolve_role_chains(self, mock=mock_flag, roles_by_id=roles_by_id)
 
         selected_ids: list[str] = []
         for model_id in list(candidates) + [
@@ -745,10 +773,12 @@ class ModelRegistry:
             )
             models[spec.id] = SelectedModel(
                 id=spec.id,
-                display_name=spec.display_name,
+                display_name=(
+                    effective_model if spec.display_name == spec.model else spec.display_name
+                ),
                 adapter=spec.adapter,
                 model=effective_model,
-                roles=tuple(spec.roles),
+                roles=effective_roles(spec, roles_by_id),
                 thinking=effective_thinking,
                 thinking_supported=spec.thinking_supported,
                 thinking_default=spec.thinking_default,
@@ -995,6 +1025,7 @@ __all__ = [
     "ModelSpec",
     "SUPPORTED_ADAPTERS",
     "VALID_ROLES",
+    "effective_roles",
     "legacy_thinking_enabled",
     "load_registry",
     "resolve_thinking",
