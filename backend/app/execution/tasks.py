@@ -210,3 +210,15 @@ def run_reverse_job(self, job_id: str, run_token: str) -> None:
                     f"{job_id}: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
                 )
+        # 账号 FIFO 队列：本任务结束后自动投递同账号下一个排队任务；失败由
+        # API 周期巡检兜底，不影响本任务结果。
+        try:
+            from app import task_queue
+
+            task_queue.on_job_terminal(job)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[queue] promote after job {job_id} failed: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )

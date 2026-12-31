@@ -235,27 +235,37 @@ export default function CompletenessPage() {
       )}
 
       {job.pageState === 'processing' && (
-        <TaskProgressBoard
-          taskType="completeness"
-          progress={job.progress}
-          stage={job.stage}
-          stageIndex={job.stageIndex}
-          stageTotal={job.stageTotal}
-          caseIndex={job.caseIndex}
-          caseTotal={job.caseTotal}
-          resumed={job.resumed}
-          reuse={job.reuse}
-          resumedHint="中断恢复执行，已完成的检查结果将直接复用，不重复调用模型"
-          tokenUsage={job.tokenUsage}
-          mock={job.mock}
-          lines={logLines}
-          truncated={logTruncated}
-          createdAt={job.createdAt}
-          onCancel={job.jobId !== null ? job.cancel : undefined}
-          cancelRequested={job.cancelRequested}
-          onForceCancel={job.jobId !== null ? job.forceCancel : undefined}
-          forceCancelAvailable={job.forceCancelAvailable}
-        />
+        <>
+          <TaskProgressBoard
+            taskType="completeness"
+            progress={job.progress}
+            stage={job.stage}
+            stageIndex={job.stageIndex}
+            stageTotal={job.stageTotal}
+            caseIndex={job.caseIndex}
+            caseTotal={job.caseTotal}
+            resumed={job.resumed}
+            reuse={job.reuse}
+            resumedHint="中断恢复执行，已完成的检查结果将直接复用，不重复调用模型"
+            tokenUsage={job.tokenUsage}
+            mock={job.mock}
+            lines={logLines}
+            truncated={logTruncated}
+            createdAt={job.createdAt}
+            onCancel={job.jobId !== null ? job.cancel : undefined}
+            cancelRequested={job.cancelRequested}
+            onForceCancel={job.jobId !== null ? job.forceCancel : undefined}
+            forceCancelAvailable={job.forceCancelAvailable}
+          />
+          <div className="action-bar" style={{ marginTop: 16, alignItems: 'center' }}>
+            <span style={{ fontSize: 13, color: '#666' }}>
+              当前任务会在后台继续运行，可在「未完成的任务」中查看进度；可继续新建任务，任务将自动排队。
+            </span>
+            <button className="btn btn--secondary" onClick={handleReset}>
+              新建任务
+            </button>
+          </div>
+        </>
       )}
 
       {job.pageState === 'success' && job.resultData && (

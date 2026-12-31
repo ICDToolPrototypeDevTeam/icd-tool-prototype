@@ -110,7 +110,7 @@ Content-Type: multipart/form-data
 
 需登录（未登录 → 401）。创建成功后后端把当前登录用户写入任务归属（`owner_id` / `owner_username`），后续任务级接口按该归属校验。
 
-账号并发配额（ADR-013）：业务用户同一时刻最多 1 个 `pending` / `running` 任务；已有活动任务时创建返回 **429**。管理员不受每账号限制，运行总数由 20 个 Worker 子进程自然限制。
+账号串行与排队（ADR-018，修订 ADR-013）：业务用户同一时刻最多 1 个真正运行的任务（含已投递 Celery、尚未被 Worker 领取的 `pending`）；可以连续提交多个任务，超出运行槽位的任务进入账号 FIFO 队列（`status=pending`，manifest `user_queue_waiting=true`），前一个任务结束后自动开始下一个，不再返回 **429**。管理员不受每账号限制，运行总数由 20 个 Worker 子进程自然限制。
 
 请求字段（multipart）：
 
@@ -228,10 +228,10 @@ GET /api/v4/jobs/{job_id}
 
 **任务执行模式**：由 `JOB_EXECUTOR` 决定，接口行为随之不同（详见第 18 节）。
 
-- **Celery 模式（生产）**：任务落盘 manifest 后投递到 Redis 队列 `icd.reverse`，由独立 Worker 进程执行；并发数由部署参数 `ICD_WORKER_CONCURRENCY`（默认 20）决定，超出部分在 Redis 队列中等待（FIFO，不区分新任务/续跑）。排队中的任务 `status` 为 `pending`、`message` 为「任务已排队，等待 Worker 执行…」。Redis 队列持久化，**API 重启不影响排队任务**（仍是 `pending`，Worker 会执行）；Worker 崩溃/重启由心跳巡检收尾为 `interrupted`（或按控制意图 `canceled` / `abandoned`），可 `resume` 续跑。每个 API 实例都能读到同一份 manifest，多副本部署时状态一致。
-- **inline 模式（pytest / 回滚）**：任务进入**进程内队列**（`backend/app/job_scheduler.py`），由固定 `MAX_CONCURRENT_JOBS`（默认 2，见 `backend/.env.example`）个常驻工作线程领取执行。新任务 FIFO；`resume` 续跑任务**插到队首**，插队只作用于等待队列、不抢占正在执行的任务。排队中的任务 `status` 为 `pending`、`message` 为「任务已排队，等待空闲执行槽位（并发上限 N）」；排队期间被终止 / 放弃的任务**不会被执行**（出队时跳过，原因写入任务日志）。队列本身不跨进程持久化；容器重启后启动扫描把 `pending` / `running` 一并标记为 `interrupted`（可 `resume` / `abandon`）。
+- **Celery 模式（生产）**：任务落盘 manifest 后按账号串行判定（ADR-018）：业务用户账号空闲时投递到 Redis 队列 `icd.reverse`，否则留在账号 FIFO 队列等待（`status=pending`、`message` 为「当前账号已有任务在执行，本任务已排队，等待前一个任务完成后自动开始」，不投递 Celery）；管理员任务直接投递。已投递任务的并发数由部署参数 `ICD_WORKER_CONCURRENCY`（默认 20）决定，超出部分在 Redis 队列中等待（FIFO，不区分新任务/续跑），`message` 为「任务已排队，等待 Worker 执行…」。任务结束 / 被终止 / 被放弃 / 失联被 reaper 收尾后自动推进同账号下一个排队任务；API 启动时与每 10 秒周期巡检兜底推进。Redis 队列与 manifest 均持久化，**API 重启不影响排队任务**；Worker 崩溃/重启由心跳巡检收尾为 `interrupted`（或按控制意图 `canceled` / `abandoned`），可 `resume` 续跑。每个 API 实例都能读到同一份 manifest，多副本部署时状态一致。
+- **inline 模式（pytest / 回滚）**：任务进入**进程内队列**（`backend/app/job_scheduler.py`），由固定 `MAX_CONCURRENT_JOBS`（默认 2，见 `backend/.env.example`）个常驻工作线程领取执行。新任务 FIFO；`resume` 续跑任务**插到队首**，插队只作用于等待队列、不抢占正在执行的任务。同一账号（`serialize_per_user=true`）的多个任务由调度器按账号串行、FIFO 逐个释放，管理员任务不进入账号串行。排队中的任务 `status` 为 `pending`、`message` 为「任务已排队，等待空闲执行槽位（并发上限 N）」；排队期间被终止 / 放弃的任务**不会被执行**（出队时跳过，原因写入任务日志）。队列本身不跨进程持久化；容器重启后启动扫描把 `pending` / `running` 一并标记为 `interrupted`（可 `resume` / `abandon`）。
 
-对排队 / `pending` 任务的 `cancel` 在两种模式下都立即生效（直接落 `canceled`）；已开始执行的任务在检查点协作式停止。`abandon` 在任务已开始执行但尚未收尾时返回 409。
+对排队 / `pending` 任务的 `cancel` 在两种模式下都立即生效（直接落 `canceled`）；已开始执行的任务在检查点协作式停止。`abandon` 在任务已开始执行但尚未收尾时返回 409。取消 / 强制终止 / 放弃当前占用账号运行槽位或排队中的任务后，同账号下一个排队任务自动开始（ADR-018）。
 
 `error` 为结构化失败信息，仅在任务 `failed` 或 `canceled` 时非空，运行中与成功时为 `null`：
 
@@ -444,7 +444,7 @@ Content-Type: multipart/form-data
 
 需登录（未登录 → 401）。创建成功后任务归属写入当前用户，与反向任务同一套归属 / 访问规则。
 
-账号并发配额（ADR-013）：业务用户同一时刻最多 1 个 `pending` / `running` 任务；已有活动任务时创建返回 **429**。管理员不受每账号限制，运行总数由 20 个 Worker 子进程自然限制。
+账号串行与排队（ADR-018，修订 ADR-013）：业务用户同一时刻最多 1 个真正运行的任务（含已投递 Celery、尚未被 Worker 领取的 `pending`）；可以连续提交多个任务，超出运行槽位的任务进入账号 FIFO 队列（`status=pending`，manifest `user_queue_waiting=true`），前一个任务结束后自动开始下一个，不再返回 **429**。管理员不受每账号限制，运行总数由 20 个 Worker 子进程自然限制。
 
 请求字段（multipart）：
 
@@ -571,7 +571,7 @@ GET /api/v4/jobs/{job_id}/outputs/forward-docx
 进程启动时的扫描（`load_interrupted`）按执行模式区分：
 
 - **inline 模式**：仍为 `pending` / `running` 的 manifest 必然来自上一个已退出的进程 → 标记为 `interrupted`（保留原 `updated_at` 作为「中断前的最后进度时间」）并载入内存。
-- **Celery 模式**：`pending` 保持 `pending`（Redis 中的任务消息仍在，Worker 会执行）；`running` 且心跳新鲜（< 300 秒）保持 `running`；心跳过期则按 Redis 控制意图收尾为 `canceled` / `abandoned`，否则 `interrupted`；**Redis 不可达时不做任何判断**（不能把「暂时连不上控制面」当成「Worker 已死」）。
+- **Celery 模式**：`pending` 保持 `pending`（已投递任务在 Redis 队列中，账号队列中的任务 `user_queue_waiting=true` 在 manifest 中；启动扫描后 `reconcile_all` 会推进账号队首）；`running` 且心跳新鲜（< 300 秒）保持 `running`；心跳过期则按 Redis 控制意图收尾为 `canceled` / `abandoned`，否则 `interrupted`；**Redis 不可达时不做任何判断**（不能把「暂时连不上控制面」当成「Worker 已死」）。
 
 已为 `interrupted` 的 manifest 同样载入，因此反复重启不会丢失中断任务。
 
@@ -614,7 +614,7 @@ POST /api/v4/jobs/{job_id}/resume
 
 Celery 模式下续跑额外校验 Worker 租约：控制面仍显示该任务被 Worker 占用且心跳新鲜（< 300 秒）→ **409**（任务可能还在跑，不允许重复启动）；租约已过期/不存在 → 清理旧租约后以新 `run_token` 重新投递。控制面不可达 → **503**。旧队列消息因 `run_token` 不匹配会被 Worker 丢弃，续跑不会被执行两次。正向任务续跑在 Celery 模式下 → **503**（第 18 节）。
 
-账号并发配额（ADR-013）：续跑同样占用业务用户的同时任务额度；若账号已有其他 `pending` / `running` 任务 → **429**。被续跑的任务本身处于 `interrupted` / `canceled`，不计入配额。管理员不受每账号限制。
+账号串行与排队（ADR-018）：续跑任务同样按账号串行；若账号已有运行 / 已投递任务或排队任务，续跑任务进入账号 FIFO 队列等待自动开始，不再返回 **429**；仍处于 `interrupted` / `canceled` 的旧任务不占用运行槽位。管理员不受每账号限制。
 
 按 manifest 中的参数快照（`judge_providers` / `use_mock_llm` / `controller_profile` / `no_refine` / `analysis_mode` / 追溯表等）重跑，走与新建任务完全相同的启动路径。前端不接受也不传递任何覆盖参数。
 
@@ -624,7 +624,7 @@ Celery 模式下续跑额外校验 Worker 租约：控制面仍显示该任务�
 { "job_id": "<uuid>", "status": "pending", "message": "任务已继续执行（将重新运行分析流程）" }
 ```
 
-`:status` 是入队后的**真实状态**：`pending` = 已重新入队、等待空闲执行槽位（与首次提交一致，`GET /jobs/{id}` 的 `message` 为排队提示），任务被工作线程领走时才翻为 `running`，见第 5 节「任务队列」。队列为空时这一瞬间即完成。
+`:status` 是入队后的**真实状态**：`pending` = 已重新入队或进入账号 FIFO 队列、等待空闲执行槽位或前一个同账号任务结束（与首次提交一致，`GET /jobs/{id}` 的 `message` 为排队提示），任务被 Worker 领走时才翻为 `running`，见第 5 节「任务队列」。队列为空时这一瞬间即完成。
 
 重跑成本说明（反向/正确性管线）：
 

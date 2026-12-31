@@ -66,6 +66,14 @@ _start_lock = threading.Lock()
 _workers_started = False
 _worker_count = 0
 
+# 按账号串行（业务用户同一时刻只运行 1 个任务；管理员 Job.serialize_per_user=False
+# 不进入本机制）。同一账号的任务在 _owner_pending 中按原优先级 / 入队顺序排好，
+# 每次只把队首一个释放进主队列；上一个任务结束后再释放下一个，保证串行与 FIFO。
+_owner_lock = threading.Lock()
+_running_owners: set[str] = set()
+_owner_pending: dict[str, list[tuple]] = {}
+_owner_released: dict[str, tuple] = {}
+
 
 def max_concurrent_jobs() -> int:
     """当前生效的并发上限（工作线程启动后即固定；未启动时按 env 计算）。"""
@@ -107,8 +115,12 @@ def submit(job: Job, fn: Callable[[], None]) -> None:
         JobStatus.PENDING,
         f'任务已排队，等待空闲执行槽位（并发上限 {_worker_count}）',
     )
-    priority = _PRIORITY_RESUMED if job.resumed else _PRIORITY_NEW
-    _queue.put((priority, next(_seq), job, token, fn))
+    item = _enqueue_item(job, token, fn)
+    owner = _serialization_owner(job)
+    if owner is not None:
+        _submit_serialized(owner, item)
+    else:
+        _queue.put(item)
 
 
 def _skip_reason(job: Job) -> Optional[str]:
@@ -139,22 +151,87 @@ def _mark_skipped(job: Job, reason: str) -> None:
         print(f'[queue] 任务在排队等待期间{reason}，跳过执行（未开始任何步骤）')
 
 
+def _serialization_owner(job: Job) -> Optional[str]:
+    """需要按账号串行的任务返回账号 id；管理员 / 未归属任务返回 None。"""
+    if getattr(job, 'serialize_per_user', False) and job.owner_id:
+        return str(job.owner_id)
+    return None
+
+
+def _enqueue_item(job: Job, token: object, fn: Callable[[], None]) -> tuple:
+    priority = _PRIORITY_RESUMED if job.resumed else _PRIORITY_NEW
+    return (priority, next(_seq), job, token, fn)
+
+
+def _release_owner_head_locked(owner: str) -> None:
+    """调用方需持有 _owner_lock：空闲时把账号队首释放进主队列。"""
+    if owner in _running_owners or owner in _owner_released:
+        return
+    items = _owner_pending.get(owner)
+    if not items:
+        return
+    head = items.pop(0)
+    if not items:
+        _owner_pending.pop(owner, None)
+    _owner_released[owner] = head
+    _queue.put(head)
+
+
+def _submit_serialized(owner: str, item: tuple) -> None:
+    with _owner_lock:
+        items = _owner_pending.setdefault(owner, [])
+        items.append(item)
+        items.sort(key=lambda entry: (entry[0], entry[1]))
+        _release_owner_head_locked(owner)
+
+
+def _finish_released_without_run(owner: str, item: tuple) -> None:
+    """队首任务因旧票据 / 被跳过而未执行：释放下一个等待任务。"""
+    with _owner_lock:
+        if _owner_released.get(owner) is item:
+            _owner_released.pop(owner, None)
+            if owner not in _running_owners:
+                _release_owner_head_locked(owner)
+
+
+def _finish_owner(owner: str) -> None:
+    """账号当前任务结束：释放运行槽位并放行下一个排队任务。"""
+    with _owner_lock:
+        _running_owners.discard(owner)
+        _owner_released.pop(owner, None)
+        _release_owner_head_locked(owner)
+
+
 def _worker_loop() -> None:
     while True:
-        _priority, _seq_no, job, token, fn = _queue.get()
+        item = _queue.get()
+        _priority, _seq_no, job, token, fn = item
+        owner = _serialization_owner(job)
+        started_owner = False
         try:
             if job.queue_token is not token:
                 # 旧票据：该任务排队期间被终止后又「继续」，本次重新入队已取代
                 # 这张票；两张票都执行会让同一任务跑两遍（甚至并发跑两遍）。
+                if owner is not None:
+                    _finish_released_without_run(owner, item)
                 continue
             reason = _skip_reason(job)
             if reason is not None:
                 _mark_skipped(job, reason)
+                if owner is not None:
+                    _finish_released_without_run(owner, item)
                 continue
+            if owner is not None:
+                with _owner_lock:
+                    _owner_released.pop(owner, None)
+                    _running_owners.add(owner)
+                started_owner = True
             fn()
         except BaseException:  # noqa: BLE001 — 含逃逸的 JobCancelled 与任何管线异常
             # 单任务异常绝不能杀死工作线程，否则后续排队任务全部饿死
             with job_log_context(job.job_id, job):
                 traceback.print_exc()
         finally:
+            if started_owner and owner is not None:
+                _finish_owner(owner)
             _queue.task_done()

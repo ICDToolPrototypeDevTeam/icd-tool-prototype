@@ -248,6 +248,22 @@ end
 return 0
 """
 
+_ACQUIRE_LOCK_LUA = """
+-- KEYS[1]=lock key  ARGV[1]=token ARGV[2]=ttl_ms
+if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then
+  return 1
+end
+return 0
+"""
+
+_RELEASE_LOCK_LUA = """
+-- KEYS[1]=lock key  ARGV[1]=token
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
 
 # ---------------------------------------------------------------- 控制面操作
 
@@ -258,6 +274,22 @@ def ping() -> bool:
         return bool(_run(lambda client: client.ping()))
     except RedisUnavailable:
         return False
+
+
+def acquire_lock(key: str, token: str, ttl_ms: int) -> bool:
+    """获取带过期时间的 Redis 分布式锁（SET NX PX）；返回是否成功。"""
+    return int(
+        _run(
+            lambda client: client.eval(
+                _ACQUIRE_LOCK_LUA, 1, key, token, int(ttl_ms)
+            )
+        )
+    ) == 1
+
+
+def release_lock(key: str, token: str) -> None:
+    """释放自己持有的分布式锁（只删 token 匹配的键）。"""
+    _run(lambda client: client.eval(_RELEASE_LOCK_LUA, 1, key, token))
 
 
 # ---------------------------------------------------------------- 动态并发额度

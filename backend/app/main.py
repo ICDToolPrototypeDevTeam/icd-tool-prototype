@@ -96,11 +96,25 @@ async def lifespan(app: FastAPI):
 
     # Celery 模式：API 侧巡检失联 Worker（inline 模式没有跨进程任务，不需要）
     reaper_stop = None
+    promoter_stop = None
     if use_celery():
         from app.execution.reaper import start_reaper
+        from app import task_queue
 
         reaper_stop = start_reaper(get_output_root() / 'v4')
+        # 业务用户账号队列：启动先推进一次（API 重启后恢复排队任务），再启动
+        # 周期兜底巡检，覆盖 Worker 被 OOM/强杀等未触发任务结束回调的场景。
+        try:
+            task_queue.reconcile_all()
+        except Exception as e:  # noqa: BLE001 — 队列恢复失败不影响启动
+            print(
+                f'[queue] startup reconcile failed: {type(e).__name__}: {e}',
+                file=sys.stderr,
+            )
+        promoter_stop = task_queue.start_promoter()
     yield
+    if promoter_stop is not None:
+        promoter_stop.set()
     if reaper_stop is not None:
         reaper_stop.set()
     # 先停采样与审计写入，再关 Mongo：写入器最后一批日志仍需要数据库。

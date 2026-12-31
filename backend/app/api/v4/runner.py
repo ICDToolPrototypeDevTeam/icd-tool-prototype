@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Optional
 
 from app import job_scheduler
+from app import task_queue
 from app.execution import config as execution_config
 from app.execution import dispatcher
 from app.forward import artifacts as forward_artifacts
@@ -1156,6 +1157,10 @@ def launch_v4_pipeline(
         manifest_params["reference_options"] = normalized_ref_options
     if main_snapshot is not None:
         manifest_params["reference_main"] = main_snapshot
+    # 每次运行都从「未排队」开始；是否进入账号队列由 task_queue.submit_job
+    # 在落盘参数后按当前账号是否已有活动任务决定。
+    job.user_queue_waiting = False
+    job.queued_at = None
     job.set_dir(job_dir, manifest_params)
     # 登记即「已承诺运行」：在此之前失败的上传请求不会留下 pending 幽灵任务
     # （见 JobManager.new_job）。
@@ -1163,7 +1168,8 @@ def launch_v4_pipeline(
 
     if execution_config.use_celery():
         try:
-            dispatcher.submit_reverse(job)
+            # 业务用户按账号串行：空闲立即投递 Celery，否则进入账号队列等待。
+            task_queue.submit_job(job)
         except dispatcher.QueueUnavailable as exc:
             # 入队失败 ≠ 任务失败：输入已保存，队列恢复后用户可点「继续」。
             # 落 interrupted（可续跑态），而不是 failed（终态）。
@@ -1350,6 +1356,8 @@ def launch_forward_pipeline(
         trace_files=tuple(trace_files),
         controller_profile=controller_profile,
     )
+    job.user_queue_waiting = False
+    job.queued_at = None
     job.set_dir(job_dir, {
         "hlr_path": _rel_path(job_dir, hlr_path),
         "publisher_path": _rel_path(job_dir, publisher_path),

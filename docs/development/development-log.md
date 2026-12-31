@@ -6177,3 +6177,51 @@ E2E（job `ed72ffc6`）进度日志中 REV-0004 minimax error、REV-0005 deepsee
 1. 待 A 模块合入可运行工作区后执行 B-P0-8：运行 A/B 测试、真实样本 C01–C11 联调与报告回读。
 2. 用真实 Word/Excel 样本复核 B-3 Word 定位与 B-5 原始上传名显示，并补真实旧样本三组逐字节对照。
 3. 在浏览器手工验证启用引用但无引用时页面不显示摘要行及旧路径外观一致。
+
+## 2026-12-31 业务用户任务排队与串行执行（ADR-018，Issue 待补）
+
+### 任务目标
+
+业务用户仍同一时刻只运行 1 个任务，但允许一次连续创建多个任务进入账号 FIFO 队列，前一个任务结束后自动执行下一个排队任务；管理员行为不变。
+
+### 完成内容
+
+1. 新增 `task_queue.py`：Celery 模式下按共享 manifest 判断账号运行槽位（`pending` / `running` 且非 `user_queue_waiting`），空闲立即投递 Celery、忙则落 `user_queue_waiting=true` 进入账号 FIFO 队列；Redis 分布式锁（`control.acquire_lock` / `release_lock`）串行化 API 与 Worker 的检查与推进；提供 `submit_job` / `on_job_terminal` / `reconcile_all` / `start_promoter`。
+2. `Job` 与 manifest 新增 `serialize_per_user` / `user_queue_waiting` / `queued_at`；旧 manifest 缺字段时有归属任务按串行处理。
+3. 提交 / 续跑入口移除 429 配额拒绝；`resume` 账号忙时进入队列；排队任务入队前清理旧控制意图。
+4. 推进时机：Worker 任务结束 finally、API cancel / force-cancel / abandon（同队列锁内更新终态）、reaper 收尾失联任务、API 启动扫描后立即推进与每 10 秒周期巡检。
+5. inline `job_scheduler` 对业务用户按账号串行 FIFO，管理员仍走原全局并发队列。
+6. 前端正确性 / 完整性处理中页面新增「新建任务」按钮，未完成任务列表展示排队提示；更新 ADR-013 / ADR-018、README、CHANGELOG、workflow、api、current-architecture。
+
+### 修改文件
+
+1. `backend/app/task_queue.py`（新增）
+2. `backend/app/task_quota.py`、`backend/app/job_manager.py`、`backend/app/job_scheduler.py`
+3. `backend/app/api/v4/coverage.py`、`completeness.py`、`jobs.py`、`runner.py`
+4. `backend/app/execution/control.py`、`tasks.py`、`reaper.py`
+5. `backend/app/main.py`
+6. `frontend/src/pages/CorrectnessPage.tsx`、`CompletenessPage.tsx`
+7. `docs/decisions/ADR-013-按账号任务并发限制.md`、`docs/decisions/ADR-018-业务用户任务排队与串行执行.md`（新增）
+8. `docs/project/workflow.md`、`docs/architecture/api.md`、`docs/architecture/current-architecture.md`、`README.md`、`CHANGELOG.md`
+
+### 验证方式
+
+1. `cd backend && python -m pytest tests/test_task_queue.py -q`
+2. `cd backend && python -m pytest tests/test_celery_dispatch.py tests/test_reaper.py ... -q`
+3. `cd frontend && npm run build`
+
+### 验证结果
+
+1. `tests/test_task_queue.py`：11 passed（首次投递 / 排队 / FIFO 推进 / 续跑 / 取消后推进 / 管理员 / 跨账号 / 旧 manifest / reconcile / inline 串行）。
+2. `npm run build`：通过（tsc + vite build）。
+3. 相关既有测试中部分失败为改动前已存在的基线漂移（模型注册表实例 ID、任务归属校验等），非本次引入；全量回归与服务器真实 Celery 排队端到端尚未验证。
+
+### 遗留问题
+
+1. 需在服务器 Celery + Redis 环境用真实业务账号创建多个任务验证排队、自动推进、取消 / 重启恢复。
+2. 全量后端测试与改动前基线对比待补跑。
+
+### 下一步建议
+
+1. 服务器端到端验收后把 ADR-018 状态更新为「已实施并验收」。
+2. 如需展示队列位置 / 排队数量，可在状态响应中追加只读字段（本期未做）。

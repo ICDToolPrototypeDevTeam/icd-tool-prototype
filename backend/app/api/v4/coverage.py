@@ -36,7 +36,7 @@ from app.auth.models import User
 from app.auth.security_levels import VALID_SECURITY_LEVELS, security_levels_label
 from app.job_manager import job_manager
 from app.model_registry import InvalidModelConfig, InvalidModelSelection, load_registry
-from app.task_quota import QuotaExceeded, ensure_can_submit, submission_slot
+from app.task_quota import serialize_per_user
 from app.v4.config import get_output_root
 from app.v4.llm.factory import use_mock_llm as mock_mode_enabled
 from app.v4.hlr_schema_store import (
@@ -574,18 +574,16 @@ async def coverage_analysis(
                 detail="通用系统暂不支持追溯预筛，请关闭后重试",
             )
 
-    # —— 账号并发配额（ADR-013）：业务用户同时最多 1 个 pending/running 任务 ——
-    # 先在上传前快速拒绝；真正权威的检查在 launch 前、进程锁内再做一次。
-    ensure_can_submit(user, request=request, task_type="correctness")
-
     # —— 创建 Job 与目录（V4 路径：backend/output/v4/{job_id}/input/ + output/）——
     # 此刻**不登记**进任务列表：下面的保存上传与自动识别都可能抛错（413/422/500），
     # 那样请求就结束了、线程不会启动，登记了就是一条永远停在「等待开始」的幽灵任务。
     # 登记推迟到 launch_v4_pipeline（JobManager.new_job 有详细说明）。
+    # 业务用户按账号串行：允许连续提交多个任务，由 task_queue 排队（见 ADR-013 修订）。
     job = job_manager.new_job(
         task_type="correctness",
         owner_id=str(user.id),
         owner_username=user.email,
+        serialize_per_user=serialize_per_user(user),
     )
     job_dir = get_output_root() / 'v4' / job.job_id
     input_dir = job_dir / 'input'
@@ -753,31 +751,25 @@ async def coverage_analysis(
 
     # —— 后台线程跑 V4 管线（use_mock_llm 由 runner 在线程内绑定运行上下文） ——
     try:
-        with submission_slot(user, request=request, task_type="correctness"):
-            launch_v4_pipeline(
-                job=job,
-                job_dir=job_dir,
-                hlr_path=hlr_path,
-                publisher_path=pub_path,
-                subscriber_path=sub_path,
-                trace_dir=trace_dir,
-                judge_providers=requested_judges,
-                use_mock_llm=use_mock_llm,
-                controller_profile=controller_profile,
-                no_refine=no_refine,
-                hlr_schema=resolved_schema,
-                security_levels=security_level_entries,
-                attachment_files=launch_attachment_records,
-                reference_options=(
-                    resolved_reference_options if new_reference_form else None
-                ),
-                main_snapshot=main_snapshot,
-            )
-    except QuotaExceeded:
-        # 早期检查通过后、上传期间账号可能有另一个任务开始；此时任务尚未登记，
-        # 清掉本次上传目录，避免留下幽灵历史记录。
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise
+        launch_v4_pipeline(
+            job=job,
+            job_dir=job_dir,
+            hlr_path=hlr_path,
+            publisher_path=pub_path,
+            subscriber_path=sub_path,
+            trace_dir=trace_dir,
+            judge_providers=requested_judges,
+            use_mock_llm=use_mock_llm,
+            controller_profile=controller_profile,
+            no_refine=no_refine,
+            hlr_schema=resolved_schema,
+            security_levels=security_level_entries,
+            attachment_files=launch_attachment_records,
+            reference_options=(
+                resolved_reference_options if new_reference_form else None
+            ),
+            main_snapshot=main_snapshot,
+        )
     except Exception as exc:  # noqa: BLE001 — 记录失败后按原逻辑返回 503 等
         record_event(
             request=request,

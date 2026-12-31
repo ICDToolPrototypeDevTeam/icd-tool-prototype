@@ -132,6 +132,7 @@ class Job:
         task_type: str = "correctness",
         owner_id: str | None = None,
         owner_username: str | None = None,
+        serialize_per_user: bool = False,
     ):
         self.job_id: str = str(uuid.uuid4())
         self.task_type: str = task_type          # "correctness" | "completeness"
@@ -140,6 +141,13 @@ class Job:
         # 旧 manifest / CLI 场景没有归属 → None（未归属，后续按管理员可见处理）。
         self.owner_id: Optional[str] = _clean_owner(owner_id)
         self.owner_username: Optional[str] = _clean_owner(owner_username)
+        # —— 按账号串行执行 / 排队（任务队列；随 manifest 持久化）——
+        # 业务用户同一时刻只运行 1 个任务，可继续提交多个进入队列；
+        # 管理员不串行（serialize_per_user=False）。
+        self.serialize_per_user: bool = bool(serialize_per_user)
+        # True = 已在账号队列中等待（尚未投递到 Celery / 执行层），不占用运行槽位。
+        self.user_queue_waiting: bool = False
+        self.queued_at: Optional[datetime] = None
         self.status: JobStatus = JobStatus.PENDING
         self.message: Optional[str] = None
         self.created_at: datetime = datetime.now(timezone.utc)
@@ -240,6 +248,9 @@ class Job:
                     'task_type': self.task_type,
                     'owner_id': self.owner_id,
                     'owner_username': self.owner_username,
+                    'serialize_per_user': self.serialize_per_user,
+                    'user_queue_waiting': self.user_queue_waiting,
+                    'queued_at': self.queued_at.isoformat() if self.queued_at else None,
                     'status': self.status.value,
                     'message': self.message,
                     # 结果必须落盘：Celery 模式下 API 与 Worker 不在同一进程，
@@ -558,6 +569,10 @@ class Job:
 
         self.message = data.get('message', self.message)
         self.updated_at = _parse_dt(data.get('updated_at'), self.updated_at)
+        if 'serialize_per_user' in data:
+            self.serialize_per_user = bool(data.get('serialize_per_user'))
+        self.user_queue_waiting = bool(data.get('user_queue_waiting', False))
+        self.queued_at = _parse_dt(data.get('queued_at'), None)
         if 'result' in data:
             raw_result = data.get('result')
             self.result = raw_result if isinstance(raw_result, dict) else None
@@ -608,14 +623,23 @@ class Job:
         例外：归属字段缺失 / 非法不抛异常 —— 升级前的旧 manifest 没有
         ``owner_id`` / ``owner_username``，必须能按「未归属」正常恢复。
         """
+        owner_id = _clean_owner(data.get('owner_id'))
         job = cls(
             task_type=data.get('task_type', 'correctness'),
-            owner_id=_clean_owner(data.get('owner_id')),
+            owner_id=owner_id,
             owner_username=_clean_owner(data.get('owner_username')),
+            # 旧 manifest 没有该字段：有归属的旧任务一律按串行处理（保守口径，
+            # 避免升级后旧任务仍在跑时又并行启动同账号新任务）；明确写入 false
+            # 的才是管理员/不串行任务。
+            serialize_per_user=bool(
+                data.get('serialize_per_user', owner_id is not None)
+            ),
         )
         job.job_id = data['job_id']
         job.status = JobStatus(data.get('status', 'pending'))
         job.message = data.get('message')
+        job.user_queue_waiting = bool(data.get('user_queue_waiting', False))
+        job.queued_at = _parse_dt(data.get('queued_at'), None)
         job.created_at = datetime.fromisoformat(data['created_at'])
         job.updated_at = datetime.fromisoformat(data['updated_at'])
         job.job_dir = Path(job_dir)
@@ -683,6 +707,7 @@ class JobManager:
         task_type: str = "correctness",
         owner_id: str | None = None,
         owner_username: str | None = None,
+        serialize_per_user: bool = False,
     ) -> Job:
         """构造一个**尚未登记**的任务（不进任务列表）。
 
@@ -693,7 +718,12 @@ class JobManager:
         门槛 —— 用户只能看着它，没有任何操作能去掉它。登记因此推迟到真正要启动
         线程的 :meth:`register`（由 ``launch_*_pipeline`` 调用）。
         """
-        return Job(task_type=task_type, owner_id=owner_id, owner_username=owner_username)
+        return Job(
+            task_type=task_type,
+            owner_id=owner_id,
+            owner_username=owner_username,
+            serialize_per_user=serialize_per_user,
+        )
 
     def register(self, job: Job) -> Job:
         """把任务登记进任务列表（幂等）。"""

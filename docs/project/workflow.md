@@ -232,7 +232,7 @@ Step 4/4: 生成报告
 6. **审计管理员（ADR-010）**：审计管理员只能使用审计中心（登录 / 登出 / 本人信息 / 健康检查 + `/api/v4/audit/*`），不参与任务创建与查看，访问业务接口统一 403；系统管理员不能进入审计中心，访问审计接口 403。登录、账号与组织变更、审批 / 执行 / 撤销、任务创建 / 取消 / 终止 / 放弃 / 续跑、下载、全局设置变更均写入审计日志，**不改变**第 1 节的管线步骤与产物。
 7. **授权管理员与审批（ADR-011）**：授权管理员为严格独立账号，只能访问 `/auth/*`、`/health`、`/api/v4/approvals*` 与 `/api/v4/authorizer/audit-logs*`，不能使用业务功能或管理系统。系统管理员的账号与组织机构写操作提交 `change_requests` 工单，授权管理员通过后才执行；工单支持查看、撤回、驳回与撤销（撤销仍需审批）。审批流是任务管线之外的管理流程，**不改变**第 1 节的任何管线步骤与产物。
 8. **存储边界**：MongoDB 存账号、组织机构、变更工单与审计日志（`users` / `organizations` / `change_requests` / `audit_logs`），不存任务与产物；运行指标存 Redis（短期 TTL）；任务状态仍按第 10 节管理，产物仍落任务目录。
-9. **按账号任务并发（ADR-013）**：业务用户同一时刻最多 1 个 `pending` / `running` 任务；管理员不做每账号限制，同时运行总数由 20 个 Worker 子进程自然限制。正确性、完整性与续跑入口统一校验，超限返回 429 并写审计；`interrupted` / `canceled` 不占用配额，但续跑会重新计数。
+9. **按账号任务串行与排队（ADR-013 修订 / ADR-018）**：业务用户同一时刻最多真正运行 1 个任务（含已投递 Celery、尚未被 Worker 领取的 `pending` 任务）；可继续提交或续跑多个任务进入账号 FIFO 队列，前一个任务结束后自动开始下一个，不再返回 429。排队任务不投递 Celery，manifest 以 `user_queue_waiting=true` / `queued_at` 标记；管理员不做每账号限制，同时运行总数由 20 个 Worker 子进程自然限制。正确性、完整性与续跑入口共用同一排队规则；终止 / 放弃排队任务后自动推进下一个。
 
 ## 3. 输入解析与结构化
 
@@ -300,16 +300,16 @@ Review 自身按冻结角色链调用并审计真实尝试、失败与回退；�
 
 生产部署（`JOB_EXECUTOR=celery`）下，API 进程与 Worker 进程分离，任务状态以任务目录的 `job.json`（manifest）为唯一权威：
 
-1. **创建**：API 保存输入 → 写 manifest（`pending`）→ 投递 Redis 队列 → 返回；Worker 领取后翻为 `running`；
+1. **创建**：API 保存输入 → 写 manifest（`pending`）→ 业务用户按账号串行判定：账号空闲立即投递 Redis 队列，否则写入账号 FIFO 队列（manifest `user_queue_waiting=true`，不投递 Celery）→ 返回；Worker 领取后翻为 `running`，任务结束后自动推进同账号下一个排队任务；
 2. **执行**：Worker 子进程调用反向管线，进度写入 manifest，每 30 秒向 Redis 写心跳；日志写 `job.log`；
 3. **取消 / 强制终止 / 放弃**：API 把控制意图写入 Redis 控制面，Worker 在检查点读取并在收尾时写 manifest；强制终止额外向 Worker 发送 revoke（SIGKILL）；
 4. **失联判定**：API 侧巡检线程每 60 秒检查活跃任务，心跳超过 300 秒未更新时按控制意图收尾（`canceled` / `abandoned`），无意图则 `interrupted`；Redis 不可达时不做判断；
-5. **重启**：API 重启后排队任务保持 `pending`（Redis 消息仍在）；运行中任务按心跳判断是否仍然存活；已中断任务可 `resume`（新 `run_token` 重新投递，旧队列消息被 Worker 丢弃）或 `abandon`；
+5. **重启**：API 重启后已投递 Redis 的排队任务保持 `pending`（消息仍在），账号队列中等待的任务保持 `pending`（`user_queue_waiting=true`），启动扫描后自动推进每个账号的队首且后台每 10 秒兜底巡检；运行中任务按心跳判断是否仍然存活；Worker 结束任务、reaper 收尾失联任务或任务被终止 / 放弃时都会自动推进同账号下一个排队任务；已中断任务可 `resume`（新 `run_token` 重新投递或进入账号队列，旧队列消息被 Worker 丢弃）或 `abandon`；
 6. **长任务**：Celery 消息可见性超时设为 30 天，覆盖 24 小时+ 任务；`worker_max_tasks_per_child=1`，每个任务结束后重建子进程，避免长任务间内存累积。
 7. **任务内动态并发（ADR-012）**：Celery 模式下反向管线 Step 2 / 4 / 5 / 5.5 / 5.6 的 case 并发由全局每模型预算 40 公平分配（单任务保底 2、上限 10），运行中随活跃任务数重分配；全局硬闸限制在飞 case ≤40。inline 模式仍用固定 `REVERSE_CASE_CONCURRENCY` / `REVERSE_LABEL_CONCURRENCY`。
 8. **冻结 Step 4 的进程内池与跨进程边界（F3-04）**：同一 Python 进程内多个任务复用同一个共享裁判执行池及准入状态，各任务只绑定自己的冻结模型／角色限额、请求与生效容量及账本；后续任务请求不同线程数时复用既有物理池，按实际容量收紧并告警，不另建池或静默扩容。Celery 子进程仍由外层 ADR-012 的任务额度与租约约束；冻结路径的目录级诊断、提交后取消转换与恢复复用不改变上述跨进程职责。
 
-inline 模式（pytest / 回滚）继续使用 `job_scheduler.py` 进程内线程池，状态只存内存，进程重启后 `pending` / `running` 一律标记为 `interrupted`。
+inline 模式（pytest / 回滚）继续使用 `job_scheduler.py` 进程内线程池，状态只存内存，进程重启后 `pending` / `running` 一律标记为 `interrupted`；同一调度器对 `serialize_per_user=true` 的业务用户任务按账号串行、FIFO 释放，管理员任务仍受全局 `MAX_CONCURRENT_JOBS` 限制。
 
 ## 11. 关键约束
 

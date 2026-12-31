@@ -57,9 +57,10 @@ from app.auth.security_levels import (
 from app.execution import config as execution_config
 from app.execution import control as job_control
 from app.execution import dispatcher
+from app import task_queue
 from app.job_log import LOG_FILE_NAME, job_log_store
 from app.job_manager import Job, JobStatus, job_manager
-from app.task_quota import ensure_can_submit, submission_slot
+from app.task_quota import serialize_per_user
 from app.v4.config import get_output_root
 from app.v4.reference_integration.report_view import build_safe_reference_summary
 from app.v4.reporting.output_manifest import (
@@ -403,16 +404,12 @@ def resume_v4_job(
             detail='正向完整性分析在当前部署中未启用（仅启用反向管线）',
         )
 
-    # —— 账号并发配额（ADR-013）：续跑同样占用业务用户的同时任务额度 ——
-    # 续跑前任务处于 interrupted / canceled，不占用配额；若账号已有别的
-    # pending / running 任务，这里返回 429。
-    ensure_can_submit(
-        user,
-        request=request,
-        task_type=job.task_type,
-        action='task_resume',
-        target_id=job.job_id,
-    )
+    # 续跑任务同样按账号串行排队：若账号已有任务在运行 / 已在 Celery 排队，
+    # 续跑任务进入账号队列等待自动开始（不再返回 429）。
+    # 串行策略按任务归属账号设置：本人续跑按本人角色；管理员代续跑他人任务
+    # 保持原任务归属账号的策略，避免绕过业务用户的串行限制。
+    if job.owner_id == str(user.id):
+        job.serialize_per_user = serialize_per_user(user)
 
     if execution_config.use_celery():
         ctl = _control_or_503(job_id)
@@ -433,14 +430,7 @@ def resume_v4_job(
 
     job_dir = get_output_root() / 'v4' / job_id
     try:
-        with submission_slot(
-            user,
-            request=request,
-            task_type=job.task_type,
-            action='task_resume',
-            target_id=job.job_id,
-        ):
-            relaunch_from_manifest(job, job_dir)
+        relaunch_from_manifest(job, job_dir)
     except FileNotFoundError as e:
         raise HTTPException(
             status_code=409,
@@ -503,28 +493,35 @@ def abandon_v4_job(
         )
 
     if execution_config.use_celery():
-        ctl = _control_or_503(job_id)
-        if ctl.get('claimed_token') and not job_control.is_fresh(ctl):
-            # 失联 Worker 的旧租约：不先清掉的话 Lua 会一直认为「有人在跑」
-            try:
-                job_control.clear(job_id)
-            except job_control.RedisUnavailable as exc:
-                raise HTTPException(
-                    status_code=503, detail=f'任务控制服务不可用：{exc}',
-                )
         try:
-            recorded = job_control.request_abandon(job_id)
-        except job_control.RedisUnavailable as exc:
-            raise HTTPException(
-                status_code=503, detail=f'任务控制服务不可用：{exc}',
-            )
-        if not recorded:
-            raise HTTPException(
-                status_code=409,
-                detail='job is running; cancel it before abandoning',
-            )
-
-    job.update(JobStatus.ABANDONED, '用户已放弃继续')
+            with task_queue.guard_for(job):
+                ctl = _control_or_503(job_id)
+                if ctl.get('claimed_token') and not job_control.is_fresh(ctl):
+                    # 失联 Worker 的旧租约：不先清掉的话 Lua 会一直认为「有人在跑」
+                    try:
+                        job_control.clear(job_id)
+                    except job_control.RedisUnavailable as exc:
+                        raise HTTPException(
+                            status_code=503, detail=f'任务控制服务不可用：{exc}',
+                        )
+                try:
+                    recorded = job_control.request_abandon(job_id)
+                except job_control.RedisUnavailable as exc:
+                    raise HTTPException(
+                        status_code=503, detail=f'任务控制服务不可用：{exc}',
+                    )
+                if not recorded:
+                    raise HTTPException(
+                        status_code=409,
+                        detail='job is running; cancel it before abandoning',
+                    )
+                job.update(JobStatus.ABANDONED, '用户已放弃继续')
+                # 放掉的是排队中 / 已投递任务时，同账号下一个排队任务自动开始
+                task_queue.on_job_terminal(job)
+        except dispatcher.QueueUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+    else:
+        job.update(JobStatus.ABANDONED, '用户已放弃继续')
     _record_job_action(
         request,
         user,
@@ -574,45 +571,51 @@ def cancel_v4_job(
 
     if execution_config.use_celery():
         try:
-            claimed = job_control.request_cancel(job_id)
-        except job_control.RedisUnavailable as exc:
-            raise HTTPException(
-                status_code=503, detail=f'任务控制服务不可用：{exc}',
-            )
-        if claimed:
-            # Worker 已占用：只写控制面，由心跳/管线检查点消费；manifest 由
-            # Worker 落 canceled。内存标记让本进程的响应立即显示「正在终止」。
-            job.cancel_requested = True
-            _record_job_action(
-                request,
-                user,
-                'task_cancel',
-                job,
-                started,
-                summary='终止运行中的任务（等待检查点停止）',
-                detail={'操作前状态': catalog.task_status_label(previous_status)},
-            )
-            return V4AnalyzeResponse(
-                job_id=job.job_id,
-                status=job.status.value,
-                message='已请求终止，任务将在当前步骤/Case 边界停止（已产出文件保留）',
-            )
-        # 未被占用：消息还在队列里，Worker 的 claim 会因 cancel 标志被拒绝
-        job.update(JobStatus.CANCELED, '任务已被用户终止（排队等待期间，未开始执行）')
-        _record_job_action(
-            request,
-            user,
-            'task_cancel',
-            job,
-            started,
-            summary='终止排队中的任务（未开始执行）',
-            detail={'操作前状态': catalog.task_status_label(previous_status)},
-        )
-        return V4AnalyzeResponse(
-            job_id=job.job_id,
-            status=job.status.value,
-            message='任务尚未开始执行，已直接终止（已产出文件保留）',
-        )
+            with task_queue.guard_for(job):
+                try:
+                    claimed = job_control.request_cancel(job_id)
+                except job_control.RedisUnavailable as exc:
+                    raise HTTPException(
+                        status_code=503, detail=f'任务控制服务不可用：{exc}',
+                    )
+                if claimed:
+                    # Worker 已占用：只写控制面，由心跳/管线检查点消费；manifest 由
+                    # Worker 落 canceled。内存标记让本进程的响应立即显示「正在终止」。
+                    job.cancel_requested = True
+                    _record_job_action(
+                        request,
+                        user,
+                        'task_cancel',
+                        job,
+                        started,
+                        summary='终止运行中的任务（等待检查点停止）',
+                        detail={'操作前状态': catalog.task_status_label(previous_status)},
+                    )
+                    return V4AnalyzeResponse(
+                        job_id=job.job_id,
+                        status=job.status.value,
+                        message='已请求终止，任务将在当前步骤/Case 边界停止（已产出文件保留）',
+                    )
+                # 未被占用：消息还在队列里，Worker 的 claim 会因 cancel 标志被拒绝
+                job.update(JobStatus.CANCELED, '任务已被用户终止（排队等待期间，未开始执行）')
+                # 被终止的是账号当前占用槽位的任务（已投递/排队中）：推进下一个
+                task_queue.on_job_terminal(job)
+                _record_job_action(
+                    request,
+                    user,
+                    'task_cancel',
+                    job,
+                    started,
+                    summary='终止排队中的任务（未开始执行）',
+                    detail={'操作前状态': catalog.task_status_label(previous_status)},
+                )
+                return V4AnalyzeResponse(
+                    job_id=job.job_id,
+                    status=job.status.value,
+                    message='任务尚未开始执行，已直接终止（已产出文件保留）',
+                )
+        except dispatcher.QueueUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
 
     job.request_cancel()
     if job.thread_ident is None:
@@ -682,41 +685,47 @@ def force_cancel_v4_job(
 
     if execution_config.use_celery():
         try:
-            claimed = job_control.request_force(job_id)
-        except job_control.RedisUnavailable as exc:
-            raise HTTPException(
-                status_code=503, detail=f'任务控制服务不可用：{exc}',
-            )
-        if claimed:
-            # 快速路径：让 Celery 直接 SIGKILL 当前 Worker 子进程；
-            # 控制面的 force 是兜底（广播丢失时心跳仍会让子进程退出）。
-            dispatcher.revoke_reverse(job)
-        # force 已原子写入：之后 Worker 的 claim 会被拒绝，不会有新执行。
-        job.update(
-            JobStatus.CANCELED,
-            '已强制终止：Worker 已收到终止指令（已产出文件保留，不支持续跑）',
-        )
-        _record_job_action(
-            request,
-            user,
-            'task_force_cancel',
-            job,
-            started,
-            summary='强制终止运行中的任务',
-            detail={
-                '操作前状态': catalog.task_status_label(previous_status),
-                'Worker 是否已占用': '是' if claimed else '否',
-            },
-        )
-        return V4AnalyzeResponse(
-            job_id=job.job_id,
-            status=job.status.value,
-            message=(
-                '已强制终止：已通知 Worker 立即结束任务（已产出文件保留，不支持续跑）'
-                if claimed
-                else '已强制终止：任务在队列中，已标记终止（已产出文件保留）'
-            ),
-        )
+            with task_queue.guard_for(job):
+                try:
+                    claimed = job_control.request_force(job_id)
+                except job_control.RedisUnavailable as exc:
+                    raise HTTPException(
+                        status_code=503, detail=f'任务控制服务不可用：{exc}',
+                    )
+                if claimed:
+                    # 快速路径：让 Celery 直接 SIGKILL 当前 Worker 子进程；
+                    # 控制面的 force 是兜底（广播丢失时心跳仍会让子进程退出）。
+                    dispatcher.revoke_reverse(job)
+                # force 已原子写入：之后 Worker 的 claim 会被拒绝，不会有新执行。
+                job.update(
+                    JobStatus.CANCELED,
+                    '已强制终止：Worker 已收到终止指令（已产出文件保留，不支持续跑）',
+                )
+                # 被强制终止的任务释放账号槽位后，推进下一个排队任务
+                task_queue.on_job_terminal(job)
+                _record_job_action(
+                    request,
+                    user,
+                    'task_force_cancel',
+                    job,
+                    started,
+                    summary='强制终止运行中的任务',
+                    detail={
+                        '操作前状态': catalog.task_status_label(previous_status),
+                        'Worker 是否已占用': '是' if claimed else '否',
+                    },
+                )
+                return V4AnalyzeResponse(
+                    job_id=job.job_id,
+                    status=job.status.value,
+                    message=(
+                        '已强制终止：已通知 Worker 立即结束任务（已产出文件保留，不支持续跑）'
+                        if claimed
+                        else '已强制终止：任务在队列中，已标记终止（已产出文件保留）'
+                    ),
+                )
+        except dispatcher.QueueUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
 
     injected = job.force_cancel()
     _record_job_action(

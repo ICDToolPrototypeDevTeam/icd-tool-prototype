@@ -115,6 +115,18 @@ def reap_once(v4_root: Path, *, now: Optional[float] = None) -> int:
             continue
         _clear_quietly(job_id)
         reaped += 1
+        # 失联任务释放账号运行槽位后，推进同账号下一个排队任务（失败由周期
+        # 巡检兜底，不影响本轮收尾）。
+        try:
+            from app import task_queue
+
+            task_queue.on_job_terminal(job)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[reaper] queue promote after {job_id} failed: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
 
     return reaped
 
