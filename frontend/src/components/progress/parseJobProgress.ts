@@ -452,7 +452,7 @@ export function parseJobProgress(input: ParseInput): JobProgressModel {
     }
 
     // ---------- 多智能体裁判 ----------
-    const caseBanner = text.match(/\((\d+)\s+(?:cases|judges?),\s*providers=(\[.*?\])\)/)
+    const caseBanner = text.match(/\((\d+)\s+(?:cases|judges?),\s*(?:providers|candidates)=(\[.*?\])\)/)
     if (caseBanner) {
       const bannerCount = Number(caseBanner[1])
       if (pipeline === 'forward') {

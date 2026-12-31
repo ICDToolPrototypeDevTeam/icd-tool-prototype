@@ -4275,3 +4275,56 @@ python -m unittest reference_tests.b.test_aggregate_gate reference_tests.b.test_
 2. **语法收紧的保守取舍**：自然语言没有零歧义；例如带汉字前缀的通用混合名称（如 `这些sheets...!取 A1`）仍可能识别为结构化名称，显式/通用名称一旦含下划线或连接符后的真实名称材料也保留宽尾部。任意特殊名称可用引号明确标注。这些取舍不得为追求数量继续扩大到词表或改动其他引用类型；真名噪声减少不等于自动已覆盖。
 3. 任务 B 的 `REV0006` 另有一路原始模型输出（qwen3.6）状态为 `inconsistent`，但正文摇摆并总结为需要复查，属于模型输出自洽性/复查问题，不在后端缺失门控内强行改判；其原始票不会被本次修复自动提升。任务 A 尚有独立匹配候选待确认项。本次不修改这些模块，不承诺所有待确认都转已覆盖。
 4. 既有 17 项参考测试失败与本次 1 项过期夹具预期保持透明；本次改动仍未提交、未部署，由用户确认后决定提交与真实复跑。
+
+### BUG-20261231-001：F3 冻结反向裁判路径未上报逐需求进度，前端只显示阶段
+
+#### 状态与关联
+
+- 状态：已验证修复（工程外单元测试、真实 F3-04 阶段的隔离集成测试、实际前端解析器和生产构建通过；尚未在真实模型新任务中做浏览器端到端验收）。
+- 发现日期：2026-12-31，用户反馈多智能体裁判过程中前端似乎不显示具体进度。
+- 关联：F3-04 提交 `d5ed75e` 引入的冻结反向裁判尾段；排查时分支 HEAD 为 `d8b1f39`。本次只修复进度观测及启动横幅兼容，不改裁判核心或旧任务产物。
+
+#### 问题现象
+
+带冻结快照的新反向任务进入 Step 4 后仍显示裁判阶段及计时，但不再提供逐案完成数／总数、快速判断的逐项与近期状态、逐裁判实例结果、由完成时间计算的预计剩余时间，以及裁判模型列表。前端状态与日志轮询未失效。
+
+#### 原因定位与复现边界
+
+1. 旧 `_judge_with_degradation` 每完成一案调用 `report_progress(case_index=…, case_total=…)` 并输出 `[multi] … (n/total) {实例: 状态}`，启动横幅使用 `providers=`。F3-04 的 `run_reverse_pipeline` 对带快照任务改走 `_run_frozen_reverse_tail`，调用 `run_fast_judge_stage`；新尾段只上报通用阶段，未提供逐案计数字段，也未传入该阶段已经支持的 `on_result`。阶段自身不打印旧格式的完成行，启动横幅实际输出 `candidates=`。
+2. `parseJobProgress` 原本只识别 `providers=` 的启动横幅，逐案条目和预计剩余时间依赖 `[multi]` 语义行；因此新路径日志只能回落为通用阶段展示。这是 F3-04 接线遗漏，不是轮询或 `d8b1f39` 引入。
+3. 阶段在裁决成功且整套决定持久化，或从已有决定恢复后，于驱动线程调用 `on_result(index, case, multi_result)`。它把回调抛出的异常记作独立裁判失败并中止阶段，所以进度观测必须在自己的边界隔离普通异常。冻结路径的 `MultiJudgeResult.judgments` 只含实际采用的有效成功结果；配置候选及 `failures` 是审计信息，不能当作已采用结果展示。K=0 是成功提交的保守完成结果，不是一次有效模型成功。
+
+#### 最小修复与修改文件
+
+1. `backend/app/v4/pipeline.py`：新增 `_FrozenJudgeProgress` 尽力观测器。启动时沿用原通用进度上报并补 `case_index=0`、`case_total=len(cases)`，沿用 `force_flush=True` 让跨进程状态读取立即看到分母。回调按 `case_id` 防重复，按实际交付顺序递增计数；上报结构化 `case_index/case_total`，同时向日志输出既有格式的 `[multi]` 行，状态映射只取实际采用的 `judgments[*].coverage_status`。进度上报和摘要打印分别捕获普通异常，外层再隔离回调普通异常；不吞 `BaseException`，不向日志输出失败原因、原始响应或密钥，也不修改阶段实现。
+2. 同文件 `_run_frozen_reverse_tail`：创建观测器，并把 `judge_progress.on_result` 传给 `run_fast_judge_stage(on_result=…)`。调度、竞态、准入、票数门槛、采用顺序、恢复、报告、API 字段和前端请求均未改。
+3. `frontend/src/components/progress/parseJobProgress.ts`：启动横幅正则由仅 `providers=` 扩为 `(providers|candidates)=`，捕获组不变；复用既有 `[multi]` 解析、计数与展示逻辑，旧 `providers=` 保持兼容。
+4. `CHANGELOG.md`、本记录同步。无仓库内新增或删除文件，无运行时旧任务改写；新增的核验脚本和日志全部在工程外。
+
+#### 验证方式
+
+在仓库根目录的 Git Bash 中使用本机 Python 3.14.5 与 Node v24.16.0，Python 均带 `PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8`，输出落盘 `C:/tmp/icd_progress_fix/`：
+
+```text
+/c/Python314/python C:/tmp/icd_progress_fix/test_frozen_judge_progress.py
+node C:/tmp/icd_progress_fix/test_progress_parser.cjs
+/c/Python314/python C:/tmp/icd_progress_fix/test_frozen_judge_integration.py
+npm --prefix frontend run build
+PYTHONPATH=backend /c/Python314/python C:/tmp/icd_fast3_tests/test_step4_adapter.py
+PYTHONPATH=backend /c/Python314/python C:/tmp/icd_fast3_tests/test_step4_production_wiring.py
+PYTHONPATH=backend /c/Python314/python C:/tmp/icd_fast3_tests/test_step4_e2e_wiring.py
+PYTHONPATH=backend /c/Python314/python /c/tmp/icd_fast3_tests/test_runtime_boundary.py
+```
+
+#### 验证结果
+
+1. 后端专项先 RED 后 GREEN：修复前 `red_backend.log` 3 项全失败（未传回调、启动 `case_index` 缺失）；修复后 `green_unit_backend.log` 3/3 通过，覆盖启动清单落盘、乱序完成计数 `[1,2,2,3]`（含重复交付去重）、仅输出实际采用状态、K=0 输出 `{}`，以及进度／摘要异常不影响后续计数。
+2. 前端实际解析器先 RED 后 GREEN：`red_frontend.log` 4 项中 2 项失败（`candidates=` 分母缺失、冻结路径完整进度未形成）；`green_unit_frontend.log` 4/4 通过，覆盖启动分母、完成矩阵、近期结果、完成时间采集、实际采用状态、K=0 回退文案、中间持久化日志不重复计数、旧 `providers=` 兼容。
+3. 真实阶段隔离集成 `integration_green.log` 2/2 通过（0.446 秒）。仅注入发明的案例、快照、临时任务目录和假模型客户端，阶段及本次观测器跑真实代码。首次 3 案各 3 个假候选均通过真实提交路径，收到 3 次回调、计数 `[1,2,3]`、总数 3，每案决定标记已存在且 9 次假调用有记录；换新 Job 从同一临时输出恢复时假调用为零、结果与首次相同、仍逐案收到 `[1,2,3]` 并打印 3 条摘要。另注入进度上报 `OSError` 后，启动及后续 3 次回调均被尝试，真实阶段仍返回 3 案全采用结果、9 次假调用完成、3 条摘要齐备，证明观测异常不成为裁判失败。
+4. `npm --prefix frontend run build`（`tsc && vite build`）退出 0，2291 个模块转换并产出 `frontend/dist`；仅有既有单 chunk 大于 500 kB 的提示，无类型或构建错误。后端 `pipeline.py` 另以 Python 3.11 语法模式 `ast.parse` 成功。
+5. 工程外既有回归：Step 4 适配器 67/67、生产接线 28/28 通过。旧 `test_step4_e2e_wiring.py` 15 项中 11 通过、4 失败；三处仍断言旧版应有 6 个 xlsx（实际当前输出 4 个），一处仍要求旧的三份单模型文件名。旧 `test_runtime_boundary.py` 6 项中 5 通过、1 个静态源码断言仍要求 `coverage.py` 使用旧 `select_judges(requested, mock=mock)` 签名。用 `git archive HEAD backend/app` 导出到工程外 `C:/tmp/icd_progress_fix/baseline_head`，确认导入的是其中未含本次改动的 `pipeline.py`，复跑得到完全相同的 E2E 4 项及边界测试 1 项失败（`baseline_head_step4_e2e.log`、`baseline_head_runtime_boundary.log`）；属于既有脚本预期滞后，不顺手修改忽略目录旧测试或无关源码。`git diff --check` 退出 0。
+
+#### 遗留问题与下一步
+
+1. 尚未验证真实模型、真实运行中任务及浏览器点击验收；本次证据为假客户端隔离集成、实际 TypeScript 解析器与构建。建议由用户审阅改动并在实际运行的新反向冻结任务中确认逐案数字和日志滚动显示；已完成的旧任务不补写进度。
+2. 旧外部回归里的 4 项 E2E 预期和 1 项静态签名断言与 HEAD 基线一致，不属本次范围，未修复也不宣称全套回归绿色。本次未暂存、提交、推送或部署。

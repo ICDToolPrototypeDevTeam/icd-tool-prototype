@@ -1599,6 +1599,56 @@ def _review_judge_model_names_by_case(multi_out, snapshot) -> dict[str, dict[str
     return mapping
 
 
+class _FrozenJudgeProgress:
+    """Best-effort UI observer for committed outcomes of the frozen Step 4.
+
+    The stage treats an ``on_result`` exception as a failure, so ordinary
+    progress/logging errors must stop at this boundary and never affect
+    adjudication. The stage delivers results on its driving thread after each
+    case is durably committed or restored; the id guard keeps the displayed
+    count monotonic even if delivery is ever repeated.
+    """
+
+    def __init__(self, total_cases: int) -> None:
+        self.total = max(0, int(total_cases))
+        self.completed = 0
+        self._seen: set[str] = set()
+
+    def on_result(self, _index: int, _case: object, result: object) -> None:
+        try:
+            case_id = result.case_id
+            if not isinstance(case_id, str) or not case_id or case_id in self._seen:
+                return
+            self._seen.add(case_id)
+            self.completed += 1
+            completed = self.completed
+            try:
+                report_progress(case_index=completed, case_total=self.total)
+            except Exception:  # noqa: BLE001 — UI progress is diagnostic only
+                pass
+            try:
+                judgments = result.judgments
+                # On the frozen path judgments contains exactly the actual
+                # adopted successes; configured candidates/failures never vote
+                # and must not be presented here as adopted results.
+                statuses = (
+                    {
+                        provider: judgment.get("coverage_status", "?")
+                        for provider, judgment in judgments.items()
+                    }
+                    if isinstance(judgments, Mapping)
+                    else {}
+                )
+                print(
+                    f"  [multi] {case_id} ({completed}/{self.total}) {statuses}",
+                    file=sys.stderr,
+                )
+            except Exception:  # noqa: BLE001 — UI logging is diagnostic only
+                pass
+        except Exception:  # noqa: BLE001 — observer must never abort the stage
+            pass
+
+
 def _run_frozen_reverse_tail(
     *,
     job: Job,
@@ -1641,6 +1691,7 @@ def _run_frozen_reverse_tail(
     cfg = DegradationConfig.from_env()
     role_cache = LLMCache(output_dir / ROLE_RUNTIME_CACHE_FILENAME)
     frozen_providers = list(snapshot.judge_candidates)
+    judge_progress = _FrozenJudgeProgress(len(cases))
 
     # Step 4: shared fastest-three stage.  W4a owns the process singleton,
     # task group, per-case recovery/commit and the frozen race policy.
@@ -1653,6 +1704,8 @@ def _run_frozen_reverse_tail(
         stage="multi_judge",
         stage_index=4,
         stage_total=6,
+        case_index=0,
+        case_total=judge_progress.total,
         force_flush=True,
     )
     job.update(JobStatus.RUNNING, "Step 4/6: Multi-agent judging")
@@ -1667,6 +1720,7 @@ def _run_frozen_reverse_tail(
             config=cfg,
             dynamic=dynamic,
             tracker=tracker,
+            on_result=judge_progress.on_result,
         )
     except StageDurabilityError as exc:
         # W2 begin/commit durability failure is fatal to this task directory,
