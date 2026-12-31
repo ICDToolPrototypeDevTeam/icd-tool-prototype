@@ -1261,6 +1261,23 @@ class _CaseFailure:
     exc: BaseException
 
 
+@dataclass
+class _LiveCase:
+    """One dispatched case occupying a dispatch slot.
+
+    A slot (and its global case lease) is released only after the case's
+    thread has returned AND every candidate call of that attempt has really
+    settled (abandoned/late calls keep the attempt's scope quota until their
+    worker exits). ``done`` records that the case thread (freeze/commit) has
+    already returned.
+    """
+
+    idx: int
+    case_id: str
+    lease: str | None
+    done: bool = False
+
+
 def _diagnostic_failure(provider: str, category: str, error_type: str, message: str) -> dict[str, Any]:
     failure = Failure(ErrorCategory(category), error_type, message)
     return {
@@ -1389,6 +1406,31 @@ class _StageContext:
         self.outer_runtime_context = outer_runtime_context
         self._preflight_lock = threading.Lock()
         self._preflight_done = False
+        # Per-attempt judge scopes (keyed by case id) so the outer dispatcher
+        # can tell when every candidate call of that case has settled.
+        self._scope_lock = threading.Lock()
+        self._scopes_by_case: dict[str, Any] = {}
+
+    def _register_scope(self, case_id: str, scope: JudgeTaskScope) -> None:
+        with self._scope_lock:
+            self._scopes_by_case[case_id] = scope
+
+    def _case_calls_settled(self, case_id: str) -> bool:
+        """True once all candidate calls of ``case_id`` have really ended.
+
+        No registered scope (restored case / failure before admission) means
+        no call was ever issued. A registered scope's ``used`` counter holds
+        even abandoned calls until their worker finally releases them
+        (ADR-016 D4), so it reaching zero is the settlement point.
+        """
+        with self._scope_lock:
+            scope = self._scopes_by_case.get(case_id)
+        if scope is None:
+            return True
+        try:
+            return int(scope.used) == 0
+        except Exception:  # noqa: BLE001 - unreadable usage: lease TTL is the fallback
+            return True
 
     # -- bindings preflight -------------------------------------------------
     def _binding_issue(self, instance_id: str) -> str | None:
@@ -1718,6 +1760,7 @@ class _StageContext:
         commit_attempted = False
         try:
             scope = self.group.bind_scope(ledger=attempt.ledger)
+            self._register_scope(case_id, scope)
             state = _AttemptState(case_id=case_id, candidates=self.candidates)
             if self.invoke_factory is not None:
                 user_prompt = _build_reverse_user_prompt(case)
@@ -1988,24 +2031,33 @@ def run_fast_judge_stage(
         ``bind_task`` with truthful requested/effective/warnings metadata.
     max_inflight, per_model, max_workers
         Task-requested capacity passed to ``scheduler.bind_task(...)`` exactly
-        once for this stage call.  Defaults: ``max_inflight`` from
-        ``config.max_inflight`` else ``len(candidates)``; ``per_model`` from
-        each frozen model's declared ``max_concurrency``; ``max_workers=None``
-        (task allowance = physical pool size, or on the automatic path an
-        explicitly supplied ``pool_workers`` becomes the requested worker
-        allowance so a smaller existing pool yields an honest clamp warning).
+        once for this stage call.  Defaults: ``max_inflight`` =
+        effective case window × ``len(candidates)`` (the upper bound of live
+        calls while a case occupies its dispatch slot; it sizes the pool and
+        is never a separate throttle); ``per_model`` from each frozen model's
+        declared ``max_concurrency``; ``max_workers=None`` (task allowance =
+        physical pool size, or on the automatic path an explicitly supplied
+        ``pool_workers`` becomes the requested worker allowance so a smaller
+        existing pool yields an honest clamp warning).
         Requested/effective values and clamp warnings are reported truthfully
         in ``output.metadata``; a task never exceeds its explicit logical
         ``max_workers``/``max_inflight`` caps even when the shared physical
         pool is larger.
     config, dynamic, tracker, case_concurrency
         Optional legacy outer helpers: ``config`` only supplies a default
-        ``max_inflight``/``case_concurrency``; ``dynamic`` (duck-typed
-        ``DynamicConcurrency``) controls outer case-dispatch window/leases;
-        ``tracker`` receives ``add(reused=k, rerun=calls)``; effective case
-        concurrency = ``dynamic.max_workers`` else ``case_concurrency`` else
-        ``config.case_concurrency`` else 1.  Model calls always execute only in
-        the W1 shared scheduler pool.
+        ``case_concurrency`` (its legacy ``max_inflight`` no longer sizes this
+        stage); ``dynamic`` (duck-typed ``DynamicConcurrency``) controls the
+        outer case-dispatch window and leases. A dispatched case's dispatch
+        slot and its global lease are released together only after the case
+        thread returned AND all candidate calls of that attempt have really
+        settled (abandoned/late calls keep the attempt's scope quota until
+        their worker exits). Normal completion therefore waits for every
+        attempt to settle before the stage returns; an abort/cancellation
+        releases any remaining leases immediately instead of waiting.
+        ``tracker`` receives ``add(reused=k, rerun=calls)``;
+        effective case concurrency = ``dynamic.max_workers`` else
+        ``case_concurrency`` else ``config.case_concurrency`` else 1.  Model
+        calls always execute only in the W1 shared scheduler pool.
     task_deadline
         Optional absolute monotonic task deadline in ``clock`` domain.  Default
         ``clock() + snapshot.policy.total_budget_seconds``; passed to every
@@ -2104,12 +2156,27 @@ def run_fast_judge_stage(
     if on_result is not None and not callable(on_result):
         raise TypeError("on_result must be callable or None")
 
+    if dynamic is not None:
+        try:
+            case_workers = _positive_int(getattr(dynamic, "max_workers", 1), "dynamic.max_workers")
+        except Exception:
+            case_workers = 1
+    elif case_concurrency is not None:
+        case_workers = _positive_int(case_concurrency, "case_concurrency")
+    else:
+        cfg_workers = getattr(config, "case_concurrency", None) if config is not None else None
+        case_workers = int(cfg_workers) if isinstance(cfg_workers, int) and not isinstance(cfg_workers, bool) and cfg_workers >= 1 else 1
+
+    # Task-level in-flight capacity follows the dispatch window and the frozen
+    # candidate count: every live case may hold up to len(candidates) calls
+    # until its attempt settles (the dispatch slot + global lease are released
+    # only then). It is therefore a pool-sizing upper bound, not an independent
+    # throttle. The legacy DEGRADATION_MAX_INFLIGHT / config.max_inflight value
+    # is not used to size the frozen stage (it only served the old drain path).
     if max_inflight is None:
-        cfg_inflight = getattr(config, "max_inflight", None) if config is not None else None
-        if isinstance(cfg_inflight, int) and not isinstance(cfg_inflight, bool) and cfg_inflight >= 1:
-            requested_inflight = int(cfg_inflight)
-        else:
-            requested_inflight = len(candidates)
+        requested_inflight = _positive_int(
+            case_workers * len(candidates), "max_inflight"
+        )
     else:
         requested_inflight = _positive_int(max_inflight, "max_inflight")
     if max_workers is not None:
@@ -2124,17 +2191,6 @@ def run_fast_judge_stage(
         if not isinstance(per_model, Mapping):
             raise TypeError("per_model must be a mapping of instance id -> int or None")
         requested_per_model = dict(per_model)
-
-    if dynamic is not None:
-        try:
-            case_workers = _positive_int(getattr(dynamic, "max_workers", 1), "dynamic.max_workers")
-        except Exception:
-            case_workers = 1
-    elif case_concurrency is not None:
-        case_workers = _positive_int(case_concurrency, "case_concurrency")
-    else:
-        cfg_workers = getattr(config, "case_concurrency", None) if config is not None else None
-        case_workers = int(cfg_workers) if isinstance(cfg_workers, int) and not isinstance(cfg_workers, bool) and cfg_workers >= 1 else 1
 
     # ---- store (constructed only when not injected) -----------------------
     system_prompt = _build_judge_system_prompt(profile)
@@ -2311,7 +2367,7 @@ def run_fast_judge_stage(
             elif total > 0:
                 executor = ThreadPoolExecutor(max_workers=case_workers, thread_name_prefix=_THREAD_PREFIX_CASE)
                 futures: dict[Future, int] = {}
-                leases: dict[Future, str | None] = {}
+                live: dict[int, _LiveCase] = {}
                 next_idx = 0
                 current_limit = case_workers
                 acquire_lease = getattr(dynamic, "acquire_lease", None) if dynamic is not None else None
@@ -2323,9 +2379,40 @@ def run_fast_judge_stage(
                     release_lease = None
                 if not callable(limit_provider):
                     limit_provider = None
+
+                def _drain_completed(timeout: float) -> None:
+                    done, _pending = wait(
+                        list(futures), timeout=timeout, return_when=FIRST_COMPLETED
+                    )
+                    for future in done:
+                        idx = futures.pop(future)
+                        entry = live.get(idx)
+                        if entry is not None:
+                            entry.done = True
+                        try:
+                            wrapped = future.result()
+                        except BaseException as exc:  # noqa: BLE001
+                            wrapped = _CaseFailure(exc)
+                        _handle_result(idx, case_list[idx], wrapped)
+
+                def _settle_finished() -> None:
+                    # A case keeps its dispatch slot and global lease until its
+                    # thread has returned AND every candidate call of that
+                    # attempt has really settled (abandoned calls keep holding
+                    # the scope quota until their worker finally exits).
+                    for idx in list(live.keys()):
+                        entry = live[idx]
+                        if not entry.done:
+                            continue
+                        if not context._case_calls_settled(entry.case_id):
+                            continue
+                        context._release_lease(release_lease, entry.lease)
+                        live.pop(idx, None)
+
                 try:
-                    while next_idx < total or futures:
+                    while next_idx < total or futures or live:
                         bridge.poll_now()
+                        _settle_finished()
                         stopping = bool(errors) or bridge.token.cancelled
                         if not stopping:
                             if limit_provider is not None:
@@ -2338,7 +2425,7 @@ def run_fast_judge_stage(
                                 current_limit = case_workers
                             while (
                                 next_idx < total
-                                and len(futures) < current_limit
+                                and len(live) < current_limit
                                 and not errors
                                 and not bridge.token.cancelled
                             ):
@@ -2360,28 +2447,33 @@ def run_fast_judge_stage(
                                     bridge.token.cancel("stage_aborted")
                                     break
                                 futures[future] = next_idx
-                                leases[future] = lease
+                                live[next_idx] = _LiveCase(
+                                    idx=next_idx,
+                                    case_id=case_list[next_idx].case_id,
+                                    lease=lease,
+                                )
                                 next_idx += 1
                         if not futures:
-                            if next_idx >= total or stopping:
-                                break
-                            # All submissions blocked by global leases: retry shortly.
+                            if stopping or next_idx >= total:
+                                # Aborted, or every case was submitted and only
+                                # unsettled candidate calls remain: stop dispatching.
+                                # Abort path: the finally below releases remaining
+                                # leases immediately; normal path: keep polling until
+                                # every attempt settles and its lease is released.
+                                if stopping or not live:
+                                    break
+                                time.sleep(0.05)
+                                continue
+                            # All submissions blocked by the global lease gate or
+                            # by slots still held by unsettled attempts.
                             time.sleep(0.05)
                             continue
-                        timeout = 0.05 if limit_provider is not None else None
-                        done, _pending = wait(list(futures), timeout=timeout, return_when=FIRST_COMPLETED)
-                        for future in done:
-                            idx = futures.pop(future)
-                            lease = leases.pop(future, None)
-                            context._release_lease(release_lease, lease)
-                            try:
-                                wrapped = future.result()
-                            except BaseException as exc:  # noqa: BLE001
-                                wrapped = _CaseFailure(exc)
-                            _handle_result(idx, case_list[idx], wrapped)
+                        _drain_completed(0.05)
                 finally:
-                    for lease in list(leases.values()):
-                        context._release_lease(release_lease, lease)
+                    _settle_finished()
+                    for entry in list(live.values()):
+                        context._release_lease(release_lease, entry.lease)
+                    live.clear()
                     if errors or bridge.token.cancelled:
                         bridge.token.cancel("stage_aborted")
                     executor.shutdown(wait=True, cancel_futures=False)

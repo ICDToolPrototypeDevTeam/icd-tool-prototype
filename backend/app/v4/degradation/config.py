@@ -96,11 +96,13 @@ class DegradationConfig:
     case_total_timeout: float = 300.0       # seconds, extreme fallback ceiling
     extra_wait: float = EXTRA_WAIT_DEFAULT  # extra wait for third provider after t2 (F3-02: 240)
     drain_budget: float = 300.0            # total wait for late (timed-out) judgments
-    # ADR-012：单任务额度上限 10 × 3 个 provider = 30，40 留余量。这两个闸门
-    # 只限制单任务提交量，全局在飞 case 数由 execution/control.py 的硬闸控制。
+    # 旧的每任务 LLM 提交闸门：仅服务无冻结快照的旧 Step 4 路径（超时占位后
+    # drain 补回，10 × 3 个 provider = 30 再留 10 余量）。新的冻结快照路径
+    # （step4.run_fast_judge_stage）任务内容量由 分发窗口 × 候选数 推导，且
+    # 槽位/租约随该案所有候选调用结算释放，不再使用本值。
     drain_max_workers: int = 40            # background thread pool size for drained tasks
     drain_max_tasks: int = 60              # max timed-out tasks kept for draining; excess cancelled
-    max_inflight: int = 40                 # max tasks submitted to executor simultaneously
+    max_inflight: int = 40                 # legacy per-task submission gate (old drain path)
     # 反向管线任务内并行度（inline / CLI / 回滚路径）。Celery 模式下由 ADR-012
     # 的全局每模型预算动态分配；同一任务同一时刻只处于一个阶段。
     case_concurrency: int = 1              # Step 4 / 5 / 5.5 / 5.6 同时处理的 case 数
